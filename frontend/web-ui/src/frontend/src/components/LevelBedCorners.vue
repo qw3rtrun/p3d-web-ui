@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import {computed, onMounted, onUnmounted, ref} from 'vue'
+import TemperatureControl, {BED_PRESETS, HOTEND_PRESETS} from './TemperatureControl.vue'
 import {printer, RequestFailed, watchPrinter, type Subscription} from '../api/client'
 import type {
     ConnectionState,
     ConnectionStateChanged,
     EventMessage,
     FarmRole,
+    HeaterReading,
     PositionRs,
+    TemperatureRs,
 } from '../api/types'
-import {isUsable} from '../api/types'
+import {isTemperature, isUsable} from '../api/types'
 import {useSessionScope} from '../session'
 
 /**
@@ -20,6 +23,30 @@ import {useSessionScope} from '../session'
  * (issue #174 owns that). In particular the Z jog below is an ordinary relative `move`, not
  * babystepping: a real axis move is what judging a nozzle-to-bed gap needs, and it is also the only
  * one this firmware has.
+ *
+ * **Preheat is fire-and-forget, and the sequence is deliberately not gated on it.** Levelling is
+ * done hot: cold metal expands as it heats, so screws set cold are wrong at printing temperature -
+ * which is why the two heater controls carry the same material presets the monitor page uses
+ * (`TemperatureControl.vue` owns them now), the temperature to level at being the temperature the
+ * material prints at. They send `M104`/`M140` through `setHotendTarget`/`setBedTarget`, which set a
+ * target and return; the operator watches the live readout climb. `M109`/`M190`, which block until
+ * the target is reached, were considered and **rejected**: neither appears anywhere in
+ * `frontend/command`, so each would be a new command record, a new endpoint and a transport question
+ * nothing in this repository has ever exercised - `M109` stops Marlin acknowledging anything at all
+ * until the heater arrives, which collides directly with the send window and with the `M105`/`M27`
+ * this farm polls on a timer. So nothing here waits, and Go to this corner, Next and Previous stay
+ * enabled whatever the heaters read: a deliberate cold check is a legitimate thing to do, and what a
+ * cold-but-targeted machine gets is a warning rather than a disabled button.
+ *
+ * **The 3 °C readiness tolerance is UNMEASURED**, exactly as the 30 mm indent below is. It is
+ * Marlin's own `TEMP_HYSTERESIS` default - "(°C) Temperature proximity considered 'close enough' to
+ * the target" in `Configuration.h` - documentation rather than anything observed against a machine
+ * here. A target of null or 0 raises no warning at all: nagging about a machine somebody chose to
+ * keep cold is noise.
+ *
+ * **Tool 0, always.** `setHotendTarget` takes a hotend index and `PrinterState` refuses one past the
+ * machine's extruder count, so a multi-tool machine levels with tool 0 from here rather than being
+ * offered a choice that is valid only on some machines.
  *
  * **Homing is enforced, because the machine cannot be asked whether it is homed.** `M114` answers a
  * plausible-looking position before any `G28`, with no flag saying it is untrusted -
@@ -115,6 +142,43 @@ const live = computed(() => isUsable(state.value))
 const controlsEnabled = computed(() => mayControl.value && live.value)
 
 const failure = ref<string | null>(null)
+
+// ---------------------------------------------------------------- the heaters
+
+// `bedHeater` rather than `bed`, which below is the bed's *size* - a different thing entirely.
+const unknown: HeaterReading = {current: 0, target: null, power: null}
+const hotend = ref<HeaterReading>(unknown)
+const bedHeater = ref<HeaterReading>(unknown)
+
+// Marlin's TEMP_HYSTERESIS default - documentation, unmeasured here; see the class doc.
+const TOLERANCE = 3
+
+interface Lag {
+    what: string
+    verb: string
+    current: number
+    target: number
+}
+
+// A heater that was asked for something and has not got there yet. A null or zero target yields
+// nothing: that is a machine nobody asked to heat, which is a legitimate choice (see the class doc).
+const lagging = computed<Lag[]>(() => {
+    const found: Lag[] = []
+    const check = (what: string, reading: HeaterReading) => {
+        const target = reading.target
+        if (target !== null && target > 0 && Math.abs(reading.current - target) > TOLERANCE) {
+            found.push({
+                what,
+                verb: reading.current < target ? 'heating' : 'cooling',
+                current: reading.current,
+                target,
+            })
+        }
+    }
+    check('nozzle', hotend.value)
+    check('bed', bedHeater.value)
+    return found
+})
 
 // ---------------------------------------------------------------- the bed
 
@@ -216,6 +280,10 @@ const {observe} = useSessionScope(props.uuid, () => {
     sending.value = false
     at.value = 0
     position.value = {}
+    // A power-cycled machine's last temperatures are not current ones, and a stale 210 °C reading
+    // next to a cold nozzle is worse than no reading.
+    hotend.value = unknown
+    bedHeater.value = unknown
 })
 
 function onMessage(message: EventMessage) {
@@ -223,6 +291,13 @@ function onMessage(message: EventMessage) {
         return
     }
     observe(message)
+    // Two type strings for one reading, so the family is matched by helper and not by name.
+    if (isTemperature(message.type)) {
+        const event = message.event as TemperatureRs
+        hotend.value = event.hotend ?? unknown
+        bedHeater.value = event.bed ?? unknown
+        return
+    }
     switch (message.type) {
         case 'ConnectionStateChanged':
             state.value = (message.event as ConnectionStateChanged).to
@@ -269,6 +344,10 @@ async function guarded(work: () => Promise<unknown>) {
         }
     }
 }
+
+// `M104` and `M140`: a target is set and the call returns. Tool 0 - see the class doc.
+const preheatNozzle = (temp: number) => guarded(() => api.setHotendTarget(0, temp))
+const preheatBed = (temp: number) => guarded(() => api.setBedTarget(temp))
 
 // Pressed by a person, never issued on their behalf: homing drags the nozzle across the bed.
 function home() {
@@ -374,8 +453,55 @@ onUnmounted(() => {
         gap matches at every one. This moves the axes; it is not automatic bed levelling.
       </p>
 
-      <!-- 1. Home -->
-      <div class="d-flex align-items-center gap-3 flex-wrap mb-3">
+      <!-- 1. Preheat, first because it takes minutes and nothing below waits for it. -->
+      <div class="mb-3">
+        <h6 class="mb-1">Preheat</h6>
+        <p class="text-muted small mb-0">
+          Level at the temperature you print at: the bed and the nozzle expand as they heat, so
+          screws set cold are out once the machine is hot. Setting a target does not wait for it -
+          watch the reading and start homing meanwhile.
+        </p>
+
+        <!-- Both heaters, unconditionally, exactly as the monitor page's overview renders them.
+             Gating the bed on one actually being reported is a follow-up: the only honest signal is
+             a null `bed`, and MarlinSim reports one in every `M105` -
+             `ok T:25.00 /0.00 B:25.00 /0.00 @:0 B@:0` - so the no-bed branch has no machine to test
+             a gate against, and a gate that wrongly hid the bed control would be worse than a spare
+             one on a bedless machine. -->
+        <TemperatureControl
+            name="Nozzle"
+            :current="hotend.current"
+            :target="hotend.target"
+            :power="hotend.power"
+            :presets="HOTEND_PRESETS"
+            :max="350"
+            :can-control="controlsEnabled"
+            @change="preheatNozzle"
+        />
+
+        <TemperatureControl
+            name="Bed"
+            :current="bedHeater.current"
+            :target="bedHeater.target"
+            :power="bedHeater.power"
+            :presets="BED_PRESETS"
+            :max="120"
+            :can-control="controlsEnabled"
+            @change="preheatBed"
+        />
+
+        <!-- Nothing below is disabled by this; it is the gap that matters, not the obedience. -->
+        <div v-if="lagging.length > 0" class="alert alert-warning py-2 mt-2 mb-0" role="alert">
+          <span v-for="lag in lagging" :key="lag.what">
+            The {{ lag.what }} is still {{ lag.verb }}
+            ({{ lag.current.toFixed(0) }} of {{ lag.target }} °C).
+          </span>
+          Screws set now will be slightly off once the machine reaches temperature.
+        </div>
+      </div>
+
+      <!-- 2. Home -->
+      <div class="d-flex align-items-center gap-3 flex-wrap mb-3 pt-3 border-top">
         <button type="button" class="btn btn-sm btn-primary text-white"
                 :disabled="!controlsEnabled || homing" @click="home()">
           {{ homing ? 'Homing…' : 'Home all axes' }}
@@ -391,7 +517,7 @@ onUnmounted(() => {
         </span>
       </div>
 
-      <!-- 2. Where in the sequence -->
+      <!-- 3. Where in the sequence -->
       <div class="d-flex align-items-center gap-3 flex-wrap mb-2 pt-3 border-top">
         <h5 v-if="current" class="mb-0">
           {{ at + 1 }} of {{ stops.length }} — {{ current.label }}
@@ -420,7 +546,7 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- 3. Confirming the gap. Relative, so nothing here needs to know where the machine is. -->
+      <!-- 4. Confirming the gap. Relative, so nothing here needs to know where the machine is. -->
       <div v-if="mayControl" class="mb-3">
         <label class="form-label mb-1">Nudge Z</label>
         <div class="d-flex gap-3 flex-wrap">
@@ -435,7 +561,7 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 4. Where the machine says it is -->
+      <!-- 5. Where the machine says it is -->
       <div class="d-flex align-items-center gap-3 flex-wrap mb-3">
         <template v-if="axes.length > 0">
           <div v-for="a in axes" :key="a.axis">

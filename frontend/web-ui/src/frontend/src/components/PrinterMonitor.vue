@@ -3,7 +3,7 @@ import {computed, onMounted, onUnmounted, ref} from 'vue'
 import ConnectionBadge from './ConnectionBadge.vue'
 import FanControl from './FanControl.vue'
 import MotionControl from './MotionControl.vue'
-import TemperatureControl, {type Preset} from './TemperatureControl.vue'
+import TemperatureControl, {BED_PRESETS, HOTEND_PRESETS} from './TemperatureControl.vue'
 import {printer, RequestFailed, watchPrinter, type Subscription} from '../api/client'
 import type {
     ConnectionState,
@@ -81,17 +81,6 @@ const controlsEnabled = computed(() => mayControl.value && live.value)
 // "paused" - do not invent the distinction, and do not gate the one control that undoes a pause on a
 // signal the wire never sends.
 const printControlsEnabled = computed(() => controlsEnabled.value && sdPrinting.value !== null)
-
-const hotendPresets: Preset[] = [
-    {label: 'PLA', value: 210},
-    {label: 'PETG', value: 230},
-    {label: 'ABS', value: 250},
-]
-const bedPresets: Preset[] = [
-    {label: 'PLA', value: 60},
-    {label: 'PETG', value: 75},
-    {label: 'ABS', value: 80},
-]
 
 const percent = computed(() => {
     const progress = sdPrinting.value
@@ -367,7 +356,7 @@ onUnmounted(() => {
         :current="hotend.current"
         :target="hotend.target"
         :power="hotend.power"
-        :presets="hotendPresets"
+        :presets="HOTEND_PRESETS"
         :max="350"
         :can-control="controlsEnabled"
         @change="setHotend"
@@ -378,7 +367,7 @@ onUnmounted(() => {
         :current="bed.current"
         :target="bed.target"
         :power="bed.power"
-        :presets="bedPresets"
+        :presets="BED_PRESETS"
         :max="120"
         :can-control="controlsEnabled"
         @change="setBed"

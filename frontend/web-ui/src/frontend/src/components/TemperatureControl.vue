@@ -1,3 +1,33 @@
+<script lang="ts">
+/**
+ * The shape of a preset button, and the material presets themselves.
+ *
+ * A plain `<script>` rather than `<script setup>`, which may not carry a value export.
+ *
+ * The presets are shared because two surfaces need the same numbers: the monitor page's overview and
+ * `LevelBedCorners`, which preheats before levelling - screws set on cold metal are wrong once the
+ * bed and nozzle expand, so the temperature to level at *is* the printing temperature for the
+ * material, which is what these are.
+ */
+
+export interface Preset {
+    label: string
+    value: number
+}
+
+export const HOTEND_PRESETS: Preset[] = [
+    {label: 'PLA', value: 210},
+    {label: 'PETG', value: 230},
+    {label: 'ABS', value: 250},
+]
+
+export const BED_PRESETS: Preset[] = [
+    {label: 'PLA', value: 60},
+    {label: 'PETG', value: 75},
+    {label: 'ABS', value: 80},
+]
+</script>
+
 <script setup lang="ts">
 import {computed, ref, watch} from 'vue'
 
@@ -14,11 +44,6 @@ import {computed, ref, watch} from 'vue'
  * `target` is nullable and null is not zero: a build reporting no target at all is not a heater told
  * to cool, a distinction `:gcode`'s reading keeps that the record it replaced used to flatten away.
  */
-
-export interface Preset {
-    label: string
-    value: number
-}
 
 const props = withDefaults(defineProps<{
     name: string

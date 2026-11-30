@@ -35,7 +35,7 @@ import java.util.function.Predicate;
  *
  * <p>Usage: {@code BedLevelingProbe [host] [port]}, defaulting to {@code localhost 8099}.
  *
- * <h2>The three questions this exists to answer</h2>
+ * <h2>The four questions this exists to answer</h2>
  *
  * <ol>
  *   <li><b>Which {@code Cap:} lines report leveling, and do any of them name <em>which</em> of
@@ -47,7 +47,61 @@ import java.util.function.Predicate;
  *       takes is what decides whether the send window can carry it.</li>
  *   <li><b>What does {@code M290} require and what does it answer?</b> Measured un-homed first (the
  *       control), then homed.</li>
+ *   <li><b>Does this firmware report a bed, and do {@code M104}/{@code M140} block?</b> The
+ *       Calibration tab preheats before a pass, because levelling is done hot - cold metal expands,
+ *       so screws set cold are wrong at printing temperature. Both answers are below.</li>
  * </ol>
+ *
+ * <h2>The preheat capture, 2026-11-27</h2>
+ *
+ * <pre>
+ * baseline:        ok T:25.00 /0.00  B:25.00 /0.00  &#64;:0   B&#64;:0
+ * after M104 S60:  ok T:30.73 /60.00 B:25.00 /0.00  &#64;:127 B&#64;:0
+ * after M140 S50:  ok T:41.27 /60.00 B:25.00 /50.00 &#64;:127 B&#64;:0
+ * +6s, unasked:    ok T:52.91 /60.00 B:26.82 /50.00 &#64;:41  B&#64;:127
+ * </pre>
+ *
+ * <p>Three things the Calibration tab depends on, all visible there:
+ *
+ * <ul>
+ *   <li><b>This firmware reports a bed</b> - {@code B:} and {@code B@:} are in every reading. So the
+ *       "machine with no bed" branch is <em>unexercised</em> here, and a bed control gated on a
+ *       reported bed would be a gate nobody can test. {@code LevelBedCorners.vue} renders both
+ *       heaters unconditionally for that reason, as the monitor page's overview already did.</li>
+ *   <li><b>{@code M104} and {@code M140} do not block.</b> Each answered {@code ok P15 B3}
+ *       immediately - the block buffer unstalled - and the target appears in the very next
+ *       {@code M105} as {@code /60.00} and {@code /50.00}. That is what makes the tab's preheat
+ *       fire-and-forget rather than a waiting flow; {@code M109}/{@code M190} were rejected without
+ *       ever being sent, since they stop Marlin acknowledging anything until the heater arrives.</li>
+ *   <li><b>The reading climbs on its own</b> - 25.00 to 52.91 toward a 60 target with nothing asked
+ *       in between, the bed 25.00 to 26.82 toward 50 - and the PWM throttles back as it closes
+ *       ({@code @:127} falling to {@code @:41}). So a readout the operator watches is enough, and the
+ *       tab's readiness warning clears itself.</li>
+ * </ul>
+ *
+ * <p><b>The baseline line is exact; the heating figures are not, and must not be reconciled.</b> A
+ * re-run on 2026-11-27 reproduced {@code ok T:25.00 /0.00 B:25.00 /0.00 @:0 B@:0} byte for byte, and
+ * printed {@code 30.96}, {@code 40.39} and {@code 52.27} where the capture above has {@code 30.73},
+ * {@code 41.27} and {@code 52.91}. Those are wall-clock dependent - how long the pause before each
+ * reading actually took - so whatever a re-run prints is correct for the conditions it ran in, the
+ * same rule {@link SettingsProbe} records for its line counts. What has to keep reproducing is the
+ * <em>shape</em>: a target that was absent and is now present, and a current that moves between two
+ * readings nobody asked between.
+ *
+ * <p>Every reading above decodes to {@code OkTemperatureRs} - the form that rides in on an
+ * acknowledgement - and that is only because this probe sends {@code M155 S0} first. The same
+ * numbers arrive as {@code BareTemperatureRs} when auto-reporting is left on, which is how a farm
+ * normally receives them and which {@link #isAutoReport} here deliberately suppresses. <b>Those two
+ * are the only {@code EventMessage.type} strings a temperature ever arrives under</b>
+ * ({@code TEMPERATURES} in {@code api/types.ts}, pinned server-side by
+ * {@code EventStreamContractTest}), which is why {@code LevelBedCorners.vue} matches with
+ * {@code isTemperature(message.type)} rather than on a name: a panel keyed on one string sees
+ * readings only in whichever mode it was not written for.
+ *
+ * <p>Marlin also volunteers {@code //action:notification} lines around heating on this build -
+ * {@code E1 Heating...}, {@code Bed Heating...}, {@code Bed Cooling...}, {@code MarlinSim Ready.} -
+ * which already reach the browser as {@code ActionRs}. Nothing in the tab reads them; noted because
+ * they are the only other heating signal on the wire.
  *
  * <h2>Why {@code M420 V1 T1} is in the battery three times</h2>
  *
@@ -116,6 +170,7 @@ public final class BedLevelingProbe {
 
             capabilities(out, in);
             unhomedControls(out, in);
+            preheat(out, in);
             levelingState(out, in);
             levelingPass(out, in);
             babystepControls(out, in);
@@ -188,6 +243,73 @@ public final class BedLevelingProbe {
 
         send(out, in, "C1. M290 Z0.01 - babystep before homing", enc(new Babystep(null, null, new BigDecimal("0.01"), null, null)));
         send(out, in, "C2. M114 - where does the firmware think it is?", "M114");
+    }
+
+    // ----- question 4: the preheat the Calibration tab offers before a pass -------------------
+
+    /**
+     * What {@code M105} reports and what {@code M104}/{@code M140} do to it - the two facts the
+     * Calibration tab's preheat rests on, since levelling is done hot (cold metal expands, so screws
+     * set cold are wrong at printing temperature).
+     *
+     * <p>Two questions, and a control for each. <b>Does this firmware report a bed at all?</b> The
+     * baseline {@code M105} answers it, and it decides whether a bed control can be gated on a
+     * reported bed or has to be rendered unconditionally. <b>Do the set commands block?</b> Each is
+     * followed by an {@code M105}, so the target appearing in the very next reading - with the
+     * acknowledgement having come back immediately and the block buffer not stalled - is what makes
+     * "fire and forget" a measurement rather than an assumption. A third reading after a pause shows
+     * the current temperature climbing on its own, which is the whole premise of a readout the
+     * operator watches instead of a command that waits.
+     *
+     * <p>Sent as raw strings rather than through the generated command classes: what is being
+     * measured here is the <em>reply</em>, and the request bytes are already pinned elsewhere -
+     * {@code PrinterCommandTranslationTest} asserts the farm sends {@code M104 S60.0 T0} and
+     * {@code M140 S60.0}. The shorter forms here draw the same answers.
+     *
+     * <p>Leaves both heaters at zero, so a re-run starts cold and the baseline means something.
+     */
+    private static void preheat(OutputStream out, BufferedReader in) throws Exception {
+        System.out.println();
+        System.out.println("##### QUESTION 4: M105's shape, and whether M104/M140 block #####");
+
+        var baseline = send(out, in, "H1. M105 - baseline, before anything is asked to heat", "M105");
+
+        send(out, in, "H2. M104 S60 - set the nozzle (non-waiting?)", "M104 S60");
+        Thread.sleep(2000);
+        var afterNozzle = send(out, in, "H3. M105 - did a nozzle target appear?", "M105");
+
+        send(out, in, "H4. M140 S50 - set the bed (non-waiting?)", "M140 S50");
+        Thread.sleep(3000);
+        var afterBed = send(out, in, "H5. M105 - did a bed target appear?", "M105");
+
+        // Long enough for the reading to move visibly on this simulator, which heats far faster than
+        // real hardware - the point is only that it climbs without being asked again.
+        Thread.sleep(6000);
+        var climbing = send(out, in, "H6. M105 - six seconds later, unasked", "M105");
+
+        System.out.println();
+        System.out.println("  --- does this firmware report a bed? ---");
+        var bedField = pick(baseline, " B:");
+        System.out.printf("  baseline: %s%n", bedField);
+        System.out.println("  verdict: " + (bedField.contains(" B:")
+                ? "YES - B: is present, so a no-bed machine is UNMEASURABLE here and a bed gate"
+                        + " would be untestable"
+                : "NO B: field - this build reports no bed"));
+
+        System.out.println();
+        System.out.println("  --- did the targets take effect without blocking? ---");
+        System.out.printf("  H1 baseline      %s%n", pick(baseline, "T:"));
+        System.out.printf("  H3 after M104    %s%n", pick(afterNozzle, "T:"));
+        System.out.printf("  H5 after M140    %s%n", pick(afterBed, "T:"));
+        System.out.printf("  H6 six sec later %s%n", pick(climbing, "T:"));
+        System.out.println("  --- a target in H3/H5 that was absent in H1, with every ok having come");
+        System.out.println("      back at once, is what proves M104/M140 do not wait; a current that");
+        System.out.println("      differs between H5 and H6 is what the operator watches ---");
+
+        System.out.println();
+        System.out.println("=== restore: both heaters back to zero, so a re-run starts cold ===");
+        send(out, in, "H7. M104 S0", "M104 S0");
+        send(out, in, "H8. M140 S0", "M140 S0");
     }
 
     // ----- question 1 fallback + question 2 pre-state ----------------------------------------

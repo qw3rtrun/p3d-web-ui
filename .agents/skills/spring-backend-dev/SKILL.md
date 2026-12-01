@@ -342,7 +342,14 @@ times.
 
 ### Refusal is a decision and looks different in the log
 
-Four commands are declined rather than sent, each because this route cannot carry them correctly:
+Four commands are declined **outright**, each because this route cannot carry them correctly, and
+three more are declined **conditionally** - `M503` on a firmware that has refused one (see
+*the handshake's tail*), and `M303`/`M301`, whose four and one conditions are the PID autotune
+contract under *What the farm can tell a machine to do*. A conditional refusal is the same
+`refuse(command, why)` and the same reading: *this is the wrong way to ask*, with the right route or
+the missing precondition named in the sentence.
+
+The four outright ones:
 
 - **`M28`/`M29`** (`StartSDWrite`, `StopSDWrite`) - `M28` makes the wire a file sink until `M29`, so
   anything queued behind it is written into the file instead of run. An upload goes through
@@ -392,7 +399,9 @@ reconcile and it should not have to.
 `SdWritingToFile`, `SdDoneSaving`, `SdDonePrinting`, `SdFreshFile` and the three `SdStatusRs` - a
 reply added to that family in `:gcode` arrives here already routed. That is the same rule
 `reactive-transport-dev` states for `OkRs` and `BusyRs`, and it is the difference between one arm
-and eleven that each have to be remembered.
+and eleven that each have to be remembered. `SettingsRs`, `EndstopRs` and `PidTuneRs` (#178 -
+`PidTuneStarted`, `PidTuneCycle`, `PidTuneResult`, `PidTuneFinished`, `PidTuneFailed`) are the same
+shape.
 
 ### Republishing is not keeping
 
@@ -575,6 +584,16 @@ Five rules fall out, each paid for by a measurement:
   emits every card reply - and it must subscribe the `Mono` `PrinterReactor.handle` returns, not
   merely compose it, or the dead-feature failure below fires silently (`SdStatusPollTest` is built
   to catch exactly that).
+  **It skips a machine that cannot answer right now rather than queueing behind it, and there are
+  two such cases.** Both hold the wire for minutes, so an `M27` queued meanwhile waits and every
+  pass adds another: an **upload**, measured 2026-11-26 as an 8.5-minute binary transfer releasing
+  **178 queued `M27`s in the three seconds after its `M21`** - a burst a printer behind ESP3D has no
+  reason to survive - and an **autotune** (#178, finding 8), which blocks the command queue for its
+  whole duration (58,839 ms at three cycles, 95,740 ms at ten on the simulator, minutes per cycle on
+  hardware) and *queues* rather than loses what is written into one. Verified live on 2026-12-01:
+  **107 `M27` polls before a run and zero during it**, the `M303` being the only host write in the
+  whole run window. **A third operation that takes the wire for more than a pass owes this skip a
+  third condition**, and the measurement above is the precedent to cite for it.
 - **The spelling on the wire is `AUTOREPORT_POS`.** Marlin's build macro is `AUTOREPORT_POSITION`
   and the G-code is `M154`; no line under any longer spelling appears among the simulator's 38, so a
   host keyed on the macro name finds nothing and says nothing.
@@ -760,17 +779,33 @@ The rules that follow, each paid for:
   on a farm nobody is watching; anything else says something real and the wording has to say so.
 - **A late subscriber gets a snapshot, never a replay.** `PrinterReactor.updates` is a multicast
   `directBestEffort` sink that keeps nothing; `updates()` opens with `PrinterState.snapshot()` -
-  connection state first, then firmware, capabilities, the card, the EEPROM settings, the endstops and
+  connection state first, then firmware, capabilities, the card, the EEPROM settings, the endstops,
+  the PID autotune and
   the last temperature - built from what
   the aggregate *holds*. It answers *"where is this machine"*; a replay answers *"what did it last
   say"*, which hands a position or a `BlocksAbandoned` from an earlier job to a new watcher as if it
   had just happened (#85), and a backlog is every temperature since boot handed to the first page
   that opens. A new fact for the snapshot belongs in a `*Control` beside `TemperatureControl`,
-  `ProfileControl`, `SdCardControl`, `EEPROMSettingsControl` and `EndstopsControl`, with an
+  `ProfileControl`, `SdCardControl`, `EEPROMSettingsControl`, `EndstopsControl` and
+  `PidAutotuneControl`, with an
   `on(report)` and a `snapshot()`, never in a field nothing hands out. Whether a repeat is
   re-announced is the reply's business: a temperature that did not move is suppressed, a card reply
   never is - someone asked for it and is waiting. `SdCardControl` forgets everything on a new
   session and on `M22`.
+  **A control may hold state a *command* is gated on, and then that gate is the control's reason to
+  exist rather than the snapshot.** `PidAutotuneControl` (#178) is the one so far: `M303` reports
+  constants and stores nothing (measured - `M503`'s `echo:  M301 P22.20 I1.08 D114.00` byte-identical
+  before and after a finished run), so the measurement has to live between the run and the operator's
+  `M301`, and `applicable()` - a result that is final *and* unapplied - is what
+  `PrinterState.handle(SetHotendPID)` refuses on. Two properties of it generalise to the next such
+  gate: **a result is final only once the completion notice arrives**, because `PidTuneResult` is
+  emitted once per cycle from cycle 3 onward and *converges* (a measured C10 run emitted eight, `Kp`
+  falling 44.56 to 33.28), so holding "the latest result" without holding "and the run finished"
+  would let an operator apply a working value; and **applying is recorded**, because the server is
+  the authority on what a user may do and the browser's disabled button is advice - a replayed
+  `POST` must not write a thermal loop twice from one measurement. Its `snapshot()` carries
+  `PidTuneStarted` while a run is going and the result plus the notice afterwards, and carries
+  *nothing* for a failed run: a refusal is something that happened, not a fact about the machine now.
   **A control's entry point is the family interface, and a reply that spans several lines on the
   wire crosses this boundary as one value, never as a run of lines (#35).** `:backend:terminal`
   folds a whole `M119` answer into one `EndstopReport` and a whole `M503` burst (or a lone `M92`
@@ -901,24 +936,32 @@ Issues #54 and #80. Three properties, three mechanisms, and they are separate on
   `publishOn(executor)` sits between the dial and the `retryWhen` - so the thread is this machine's
   own. `PrinterReactorThreadingTest.theRetryChainTouchesTheAggregateOnTheAggregatesThread` asserts
   it by thread name, because the next person to reshuffle that chain will have no other way to know.
-- **Three reads are deliberately answered from the caller's thread, and each is one `volatile`
+- **Five reads are deliberately answered from the caller's thread, and each is one `volatile`
   read.** `blocksInFlight()` (a progress poll on `JobFeeder`'s timer - putting it on the executor
   would queue a progress question behind every reply), `linked()` (an upload asking whether there is
-  a link at all) and `snapshot()` (built from volatile references, so a subscriber attaching does
+  a link at all), `busyWith()` and `autotuning()` (both asked by the three-second `SdStatusPoll`,
+  and `busyWith()` also by an upload) and `snapshot()` (built from volatile references, so a
+  subscriber attaching does
   not wait for the machine to be quiet). **`blocksInFlight` is the shape to copy** when the same
   question comes up again: a value the aggregate *publishes* beats a question *asked* of it.
-  **Three is the whole list, and the javadoc has to keep saying so** (#138): naming exceptions is
+  **Five is the whole list, and the javadoc has to keep saying so** (#138): naming exceptions is
   what makes "everything, in both directions" checkable, so a method that reads the aggregate off
   the executor and is *not* on it leaves the next reader believing a guarantee they do not have.
   The discriminator is whether the read answers **synchronously to something on a hot path** -
-  these three return a value to a progress timer, a transfer and every attaching subscriber, where
+  these five return a value to a progress timer, a transfer, a poll and every attaching subscriber,
+  where
   `connection()`/`state()` hand back a `Mono` no caller can get a value out of without going
   through `executor` anyway, asked once per page load and once per five-second scheduling sweep.
+  **A question the aggregate asks of *itself* lives on the aggregate and the reactor delegates**
+  (#178): `busyWith()` is `PrinterState`'s, because `handle(PIDAutotune)` has to ask it the same
+  question an upload does - *is this machine free for something that holds the wire for minutes* -
+  and two spellings of one question are two answers that drift.
 - **IMPORTANT - state shared between a machine's aggregate thread and anything else needs its edge
   written down: which field, which thread writes, which thread reads, and what makes the write
   visible.** What is left after #80 is `blocksInFlight`, `ConnectionLifecycle`'s five transition
   fields, and the one immutable value behind each of `ProfileControl`, `TemperatureControl`,
-  `SdCardControl`, `EEPROMSettingsControl` and `EndstopsControl` - one reference assignment each way, no
+  `SdCardControl`, `EEPROMSettingsControl`, `EndstopsControl` and `PidAutotuneControl` - one
+  reference assignment each way, no
   read-modify-write anywhere, so `volatile` is the whole edge and a lock would buy nothing.
   **And two fields have no edge at all**: `PrinterReactor.terminal` and `commandQueue` are written
   on the executor but read by `feed`, `uploadToCard` and `interject` from whatever thread is feeding
@@ -1760,7 +1803,8 @@ re-stated.
 
 ### What the farm can tell a machine to do
 
-Homing, moving, one bed corner, the fan, `M500`, a position request, an endstop read and the four
+Homing, moving, one bed corner, the fan, `M500`, a position request, an endstop read, a hotend PID
+autotune and its apply, and the four
 temperature commands - the payload records in `frontend/command`, one endpoint each. Three notes
 that are easy to get wrong and were verified on the wire:
 
@@ -1785,6 +1829,52 @@ with no G-code entry point, which is why the host orchestrates the sequence at a
 coordinates are not validated against `MachineSpec.bedVolume`** - the only gate is the template's
 `th:if`, so this is the sharpest instance of the known debt *a move is not validated against the
 machine*.
+
+**`POST /api-printer/{id}/pid/autotune` and `POST /api-printer/{id}/pid/apply` are the contract for
+hotend PID autotune** (#178): bodies `{heater, target, cycles}` and `{kp, ki, kd}`, both answering
+`Mono<Void>`, `OPERATOR` like every other `POST` here. `StartPidAutotune.toMarlin()` is **one**
+`PIDAutotune` (`M303 E0 C3 S200`, measured on the wire as `N24 M303 E0 C3 S200*81`) and
+`ApplyPidConstants.toMarlin()` is **two in one list** - `SetHotendPID(0, kp, ki, kd)` then
+`SaveSettings()`, `M301 E0 P33.28 I10.95 D25.29` then `M500`. Five things about it are contracts:
+
+- **It is two requests for one operation, and that is the feature.** A completed autotune *stores
+  nothing* - `M503`'s `echo:  M301 P22.20 I1.08 D114.00` was byte-identical before and after a
+  finished `M303 E0 C3 S200` - so an operator reviews the constants and applies them explicitly.
+  **Marlin's `U1` auto-apply flag must never be set**: it was measured to store, and the review is
+  what stands between a bad thermal loop and a runaway heater. No field on `StartPidAutotune` can
+  produce the word, `handle(PIDAutotune)` refuses one that carries it, and
+  `PrinterCommandTranslationTest` asserts no `M303` carries a `U` across every shape of request.
+- **Hotend only, permanently.** `M303 E-1` (bed), `E-2` (chamber) and `E5` all answer
+  `PID Autotune failed! Bad heater id`, announced *once* as prose with no `//action:` line at all,
+  and `M304` answers `echo:Unknown command:`. The host refuses a negative or out-of-range index
+  itself, reusing `handle(SetHotendTemperature)`'s `extruderCount()` check. The bed is issue #180;
+  **do not add a bed path and do not stub one.**
+- **There is no cancel, and there must not be an endpoint for one.** `M108` and `M104 S0` were each
+  written into a live `C10` run and neither aborted it - both were *queued* and acknowledged within
+  5 ms of the run's own `ok`, 66 s and 81 s later. `/emergency-stop` is the only way out and it
+  halts the machine. The host therefore refuses a *second* run while one is in flight, since it
+  would start minutes later unasked, and refuses one on a machine `busyWith()` says is printing,
+  busy or not yet acknowledging.
+- **Nothing gates it on a capability**, because there is none: no `Cap:` line in the simulator's
+  38-line roster mentions PID under any spelling. Asking and reading the refusal is the only test.
+- **The apply's `M500` is refused with its `M301`.** The pair travels as one list and each element
+  still crosses `onCommand` separately, so a refused write would otherwise leave a bare `M500`
+  storing whatever happens to be live. `PrinterState` carries the refusal **exactly one command
+  forward** - a plain confined field, read and cleared per command, and the list is one task on the
+  aggregate's thread so the `M500` behind a refused `M301` is the next command there can be. Any
+  other command clears the carry unused, so an independent `/store-settings` is never swallowed.
+
+The five reply types reach the browser as `PidTuneStarted`, `PidTuneCycle`, `PidTuneResult`,
+`PidTuneFinished` and `PidTuneFailed`, one family arm (`on(PidTuneRs<?>)`) and five strings the
+TypeScript side re-states; `EventStreamContractTest` pins them. **Every member is republished** - a
+run says nothing for its first 40 s and then reports for another 19, so a swallowed reply is a blank
+panel for a minute. Verified live against MarlinSim on 2026-12-01: `PidTuneStarted` and three
+`PidTuneCycle` reached an open SSE stream with the glued `max: 209.37` and its `cycle 1/of 3` tail
+intact, the four refusals fired with nothing on the wire, and **the simulator closed the socket
+after ` Classic PID` and before the ` Kp:` line on 2 of 2 runs** - which narrows the probe's open
+"why did the firmware go silent" item and is why `PidTuneResult`/`PidTuneFinished` and the apply
+behind them are proved by `PidAutotuneIntegrationTest` against `MockPrinter` rather than by that
+session.
 
 **`POST /api-printer/{id}/endstops/read` is the contract for `M119`**, and it is the plainest read
 on this surface: no body, no capability gate, no refusal branch, `Mono<Void>`, `OPERATOR` like every

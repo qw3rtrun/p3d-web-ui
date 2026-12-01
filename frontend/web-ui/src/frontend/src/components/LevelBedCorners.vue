@@ -438,8 +438,10 @@ onUnmounted(() => {
 
 <template>
   <div>
-    <!-- Nothing to compute corners from. The pane is already gated on a declared bed server-side;
-         this covers a mount point that forgot the attributes. -->
+    <!-- Nothing to compute corners from, and since #178 this is the real path rather than a guard
+         against a mount point that forgot its attributes: the Calibration pane and its nav link used
+         to be gated on a declared bed server-side, and are not any more, because PID autotune in the
+         row below needs no bed. So an undeclared machine reaches this branch for real. -->
     <p v-if="bed === null" class="text-muted mb-0">
       This machine's bed size is not known, so there are no corner positions to move to. Declare it
       on the printer's Edit page and reload.

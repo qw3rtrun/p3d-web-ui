@@ -218,6 +218,14 @@ page simply stopped updating. Nothing in the build noticed.
 **Add a case to that test whenever the UI starts depending on a new `type` string.** It is the only
 thing that will fail when somebody renames an event class.
 
+**The five `PidTune*` strings are the worked example of doing that** (#178):
+`theAutotuneRepliesCarryTheirNamesAndTheFieldsTheUiReads` and the three tests beside it pin all five
+type strings and every field `PidAutotune.vue` reads, including which of `ku`/`tu` and `cycle`/`of`
+are null and when. Note the order it happened in - the UI was written against a contract fixed in
+the issue, *ahead* of the `:gcode` decoder, so for a while those strings existed only in `types.ts`
+and in one component's `case` labels. **That gap is the window in which a rename is free and
+silent**; the rows close it, and a UI built ahead of its decoder is not finished until they exist.
+
 **A reply arrives under `:gcode`'s own class name (no duplicate model, per above), and one reading
 can have two of them.** The stream carries `BareTemperatureRs` (an `M155` auto-report) and
 `OkTemperatureRs` (the answer to an `M105`) for the same thing, plus `PositionRs`, `ErrorRs` and so
@@ -310,7 +318,8 @@ where fresh data lands, and `<PreviousSession v-if="stale" what="…"/>`.
 
 `client.ts` carries the whole command surface, and it is the application's vocabulary rather than
 G-code: temperature (hotend, bed, on-demand read, auto-report), `home`, `move`, `moveToBedCorner`,
-`setFanSpeed`, `storeSettings` and `requestPosition`.
+`setFanSpeed`, `storeSettings`, `requestPosition`, and the two halves of a PID autotune -
+`startPidAutotune` and `applyPidConstants`.
 
 Three things a control has to get right, because the browser is where the unit is chosen:
 
@@ -333,6 +342,35 @@ leaving the nozzle crossing the bed at the check height. So when a sequence is o
 order, it belongs in one endpoint; a browser cannot hold that lock. Send whole numbers whole - the
 server stringifies the bound `BigDecimal` straight into the G-code, so `5` becomes `Z5` where `5.0`
 becomes `Z5.0`.
+
+**A long-running operation with no cancel is a thing this surface now has, and `startPidAutotune` is
+the shape of it** (#178). `POST /pid/autotune` with `{heater, target, cycles}` begins an `M303`; the
+POST resolving means accepted-and-queued, and everything it has to say arrives on the printer stream
+as `PidTuneStarted`, `PidTuneCycle`, `PidTuneResult` and then `PidTuneFinished` or `PidTuneFailed`
+(all five declared in `types.ts`). Four facts a control over it must respect, each measured by
+`PidAutotuneProbe` against MarlinSim on 2026-11-30:
+
+- **Nothing cancels it.** `M108` and `M104 S0` were both written into a live run; neither aborted it,
+  and both were queued and acknowledged *after* it ended. So **do not render a Cancel button** - warn
+  beforehand and name `emergencyStop()` (`M112`, out of band past the send window), which halts the
+  whole machine and needs a reconnect. A run also blocks the queue for its whole duration, so other
+  controls are gated while one is open.
+- **A result is not applied by itself.** `M503`'s stored `M301` was byte-identical before and after a
+  *completed* run, so `POST /pid/apply` with `{kp, ki, kd}` is a separate, explicit operator action -
+  and one that must disable again once used, since the constants describe the thermal state they were
+  measured in. That endpoint carries the `M500` as well as the `M301`, measured through it: `M503`
+  before read `M301 P46.30 I15.23 D35.19`, the POST was answered `Settings Stored`, and `M503` after
+  read `M301 P44.56 I14.28 D34.75` - so a control over it may honestly say "and save".
+- **Count the events, do not read the counters.** `PidTuneCycle.cycle`/`of` are null on the later
+  cycles (the numbering comes from an `//action:` notice glued to the `bias:` line, which the last
+  cycle does not carry), and `PidTuneResult` arrives once per cycle from cycle 3 onward, converging -
+  the latest is the estimate, and only `PidTuneFinished` makes it applicable.
+- **The hotend and nothing else, permanently** (#180): `M303 E-1` answers `Bad heater id` and `M304`
+  is an unknown command on this firmware, so there is no heater selector and no stubbed bed option.
+
+`PidAutotune.vue` is the worked example, and the one panel whose own progress readout shows a
+**current temperature with no target**: an autotune drives the heater without setting one, so the
+reading says `/0.00` for the whole run and a "current of target" bar has nothing to draw.
 
 **There is no homed flag on this wire.** `M114` answers a plausible-looking position before any
 `G28` with nothing saying it is untrusted, so a panel that issues *absolute* moves has to track

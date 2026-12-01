@@ -41,7 +41,17 @@ import org.qw3rtrun.p3d.g.protocol.BaseRsDecoder
  * echo:  M92 X80.00 Y80.00              SettingsValue   - M503, one setting
  *   M92 X80.00 Y80.00                   SettingsValue   - M503 S0, the unprefixed shape
  * echo:EEPROM OK                        EepromReport    - M504
+ * PID Autotune start                    PidTuneStarted  - M303
+ *  bias: 22 d: 22 min: 199.55
+ *       max: 200.56 Ku: 55.46 Tu: 6.08  PidTuneCycle    - M303, one tuning cycle
+ *  Kp: 33.28 Ki: 10.95 Kd: 25.29        PidTuneResult   - M303, the constants
+ * PID Autotune finished! Put the ...    PidTuneFinished - M303
+ * PID Autotune failed! timeout          PidTuneFailed   - M303
  * ```
+ *
+ * **`#define DEFAULT_KP 33.28` and ` Classic PID` are deliberately absent**, the second place the
+ * registry does not cover a reply it has measured: the `#define` trio repeats the `Kp:` line's own
+ * numbers, and ` Classic PID` has one observed value. `PidTuneRs`' doc carries the evidence.
  *
  * **The `M20` entries between those two markers are deliberately absent**, and that is the one
  * place the registry does not cover a reply: `TEST.GCO 47` is `<word> <number>`, a shape far too
@@ -72,6 +82,7 @@ object MarlinRsDecoder : GRsDecoder<GRs<*>> {
         FirmwareInfoRs,
         CapabilityRs,
         SettingsRsDecoder,
+        PidTuneRsDecoder,
         EchoRsDecoder,
         EndstopRsDecoder,
         BaseRsDecoder,

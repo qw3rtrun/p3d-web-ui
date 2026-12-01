@@ -247,6 +247,58 @@ class PrinterCommandBindingTest {
         assertEquals(List.of("G1 Z5 F600", "G1 X30 Y30 F3000", "G1 Z0.2 F600"), received.get());
     }
 
+    /**
+     * {@code POST /pid/autotune} - the body {@code client.ts} sends, {@code {heater, target, cycles}}
+     * (issue #178). The figures are the operator's: a host that clamped or substituted either would
+     * make the browser's inputs a decoration.
+     */
+    @Test
+    void thePidAutotunePayloadBinds() {
+        post("/pid/autotune", "{\"heater\":0,\"target\":200,\"cycles\":3}");
+        assertEquals("M303 E0 C3 S200", sent());
+
+        post("/pid/autotune", "{\"heater\":0,\"target\":240,\"cycles\":8}");
+        assertEquals("M303 E0 C8 S240", sent());
+    }
+
+    /**
+     * The optional field, which is the one that fails. {@code cycles} omitted must leave the
+     * {@code C} word out - Marlin's own default is five, and omitting the word is how a request asks
+     * for it. Boxed, so Jackson 3's {@code FAIL_ON_NULL_FOR_PRIMITIVES} does not turn an absent field
+     * into a 400 the way a declared {@code int} would.
+     */
+    @Test
+    void anAutotuneWithNoCycleCountStillBinds() {
+        post("/pid/autotune", "{\"heater\":0,\"target\":200}");
+
+        assertEquals("M303 E0 S200", sent());
+    }
+
+    /**
+     * {@code POST /pid/apply} - {@code {kp, ki, kd}}, becoming the {@code M301} and the {@code M500}
+     * as one list, in that order and adjacent. The {@code M500} is the half worth asserting: without
+     * it the constants are lost at the next power cycle, and the machine prints correctly until it is
+     * switched off.
+     */
+    @Test
+    void thePidApplyPayloadBindsAsTheWriteAndTheSave() {
+        post("/pid/apply", "{\"kp\":33.28,\"ki\":10.95,\"kd\":25.29}");
+
+        assertEquals(List.of("M301 E0 P33.28 I10.95 D25.29", "M500"), received.get());
+    }
+
+    /**
+     * A body with a gain missing reaches no machine rather than becoming a 500 or an {@code M301}
+     * with a word left out - the record binds straight from the body, so a partial set is a harmless
+     * omission by construction.
+     */
+    @Test
+    void anIncompletePidApplyBindsAndSendsNothing() {
+        post("/pid/apply", "{\"kp\":33.28}");
+
+        assertEquals(List.of(), received.get());
+    }
+
     /** {@code POST /fan} on Marlin's 0..255 scale, not a percentage. */
     @Test
     void theFanPayloadBinds() {

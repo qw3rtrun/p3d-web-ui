@@ -5,6 +5,7 @@ import org.qw3rtrun.p3d.api.control.PrinterControl;
 import org.qw3rtrun.p3d.api.model.ConnectionStatus;
 import org.qw3rtrun.p3d.api.msg.ConnectCmd;
 import org.qw3rtrun.p3d.api.msg.EventMessage;
+import org.qw3rtrun.p3d.frontend.command.ApplyPidConstants;
 import org.qw3rtrun.p3d.frontend.command.DeleteFile;
 import org.qw3rtrun.p3d.frontend.command.HomeAxes;
 import org.qw3rtrun.p3d.frontend.command.ListFiles;
@@ -34,6 +35,7 @@ import org.qw3rtrun.p3d.frontend.command.SetMaxAccelerations;
 import org.qw3rtrun.p3d.frontend.command.SetMaxFeedrates;
 import org.qw3rtrun.p3d.frontend.command.SetStepsPerUnit;
 import org.qw3rtrun.p3d.frontend.command.SetTemperatureAutoReport;
+import org.qw3rtrun.p3d.frontend.command.StartPidAutotune;
 import org.qw3rtrun.p3d.frontend.command.StoreSettings;
 import org.qw3rtrun.p3d.frontend.command.ValidateSettings;
 import org.qw3rtrun.p3d.frontend.command.UploadToCard;
@@ -73,6 +75,19 @@ import java.util.UUID;
  * own {@code UnknownCommand} naming {@code M503} - there is no capability line for it. {@code
  * /settings/validate} ({@code M504}) reports {@code echo:EEPROM OK} verbatim on success; the failure
  * text has not been observed, which is why nothing here renders a boolean for it.
+ *
+ * <p><strong>{@code /pid/autotune} and {@code /pid/apply}</strong> ({@code M303}, then {@code M301}
+ * plus {@code M500}) are two requests for one operation on purpose, and that is the feature rather
+ * than an omission: a completed autotune <strong>stores nothing</strong> - {@code M503} reported the
+ * same {@code M301 P22.20 I1.08 D114.00} before and after a finished run - so an operator reviews the
+ * constants and applies them explicitly, and Marlin's {@code U1} auto-apply flag is never sent.
+ * Bodies are {@code {heater, target, cycles}} and {@code {kp, ki, kd}}; both answer
+ * {@code Mono<Void>}, so a run that the aggregate refuses (a heater this machine does not have, a run
+ * already going, a busy machine) is a 200 and a WARN, like every other command on this surface.
+ * <strong>Hotend only, permanently</strong> - {@code M303 E-1} answers
+ * {@code PID Autotune failed! Bad heater id} and {@code M304} answers {@code echo:Unknown command:},
+ * so the bed is issue #180. There is no cancel: a run cannot be interrupted and blocks the send
+ * window for minutes, which is also why {@code SdStatusPoll} skips a machine that is autotuning.
  *
  * <p><strong>{@code /endstops/read}</strong> ({@code M119}) is the plainest shape on this surface and
  * is worth naming as the one with no gate and no refusal: no {@code Cap:} line reports it and no
@@ -196,6 +211,31 @@ public class PrinterController {
     @PostMapping("/bed-corner")
     public Mono<Void> moveToBedCorner(@PathVariable UUID id,
                                       @RequestBody Mono<MoveToBedCorner> command) {
+        return send(id, command);
+    }
+
+    // M303 (#178). One POST is one M303 and nothing else - nothing preheats, polls or reads settings
+    // alongside it. 200 means the run was accepted, not that it finished: it takes 59 s for three
+    // cycles on the simulator and minutes per cycle on real hardware, blocking the send window
+    // throughout, and everything it has to say arrives on /stream as PidTuneStarted, a PidTuneCycle
+    // per cycle, a converging PidTuneResult and then PidTuneFinished or PidTuneFailed. There is no
+    // cancel endpoint and there must not be one: M108 and M104 S0 were each written into a live run
+    // and neither aborted it (both were queued and answered after it ended), so /emergency-stop is
+    // the only way out and it halts the whole machine.
+    @PostMapping("/pid/autotune")
+    public Mono<Void> startPidAutotune(@PathVariable UUID id,
+                                       @RequestBody Mono<StartPidAutotune> command) {
+        return send(id, command);
+    }
+
+    // M301 then M500 (#178), as one list so nothing lands between the write and the save - see
+    // ApplyPidConstants. A measurement is not a change: a completed autotune stores nothing, so this
+    // is the operator's explicit second action and the only thing that makes a tuned loop take
+    // effect. Refused by the aggregate when no finished run is waiting, or when its result has
+    // already been written; the browser's disabled button is advice, not the gate.
+    @PostMapping("/pid/apply")
+    public Mono<Void> applyPidConstants(@PathVariable UUID id,
+                                        @RequestBody Mono<ApplyPidConstants> command) {
         return send(id, command);
     }
 

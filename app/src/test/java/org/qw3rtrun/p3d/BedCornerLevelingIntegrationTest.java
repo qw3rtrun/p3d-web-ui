@@ -261,20 +261,31 @@ class BedCornerLevelingIntegrationTest extends FarmIntegrationTest {
      * The gate, at the only level it is observable from: the rendered page.
      *
      * <p>Corner coordinates are computed from the declared bed, so <strong>a machine with no declared
-     * bed has no corners</strong> - and that, not a firmware capability, is what gates the tab.
-     * Deliberately not a {@code MachineProfile} flag: every machine can home and move, so a
-     * capability for this would be true everywhere and would gate on nothing.
+     * bed has no corners</strong>. Deliberately not a {@code MachineProfile} flag: every machine can
+     * home and move, so a capability for this would be true everywhere and would gate on nothing.
      *
      * <p>Note the gate is a different <em>kind</em> from Storage's and Settings': those ask what the
      * firmware reported ({@code MachineProfile}), this asks what a human typed
      * ({@code MachineSpec}), so {@code printer.profile.isKnown()} is the wrong question here and
      * must not appear in the template.
      *
+     * <p><strong>What changed in #178, and why.</strong> This test used to assert the whole
+     * Calibration <em>tab</em> was absent without a declared bed, and that was correct while the tab
+     * held one row and that row computed bed corners. #178 added a second row - hotend PID autotune -
+     * which has nothing to do with a bed, so gating the tab on one would have hidden it on every
+     * machine whose bed nobody typed in. The gate moved into this row, where
+     * {@code LevelBedCorners.vue} already had the branch for it ("This machine's bed size is not
+     * known, so there are no corner positions to move to"), until then dead code. So the island now
+     * mounts either way and the <em>row</em> explains itself - which is why the second assertion
+     * below is about the bed row's own message rather than about the island.
+     * {@code PidAutotuneIntegrationTest.theCalibrationIslandMountsWithoutADeclaredBed} is the other
+     * half of this statement.
+     *
      * <p>Asserted on the island's mount point rather than on markup, since {@code data-p3d} is the
      * contract between the page and {@code main.ts} while the surrounding classes are styling.
      */
     @Test
-    void theCalibrationIslandIsMountedOnlyWhenABedIsDeclared() {
+    void theCalibrationIslandIsMountedWhetherOrNotABedIsDeclared() {
         var withBed = machine(MockPrinter.marlin());
         var declared = register("has a bed", withBed, BED_220);
 
@@ -283,9 +294,14 @@ class BedCornerLevelingIntegrationTest extends FarmIntegrationTest {
 
         assertTrue(page(declared).contains("data-p3d=\"calibration-tab\""),
                 "a machine with a declared bed has corners to move to, so the wizard mounts");
-        assertFalse(page(undeclared).contains("data-p3d=\"calibration-tab\""),
-                "with no declared bed there are no corner positions, so no island may mount -"
-                        + " a mounted one would compute its corners from NaN");
+        assertTrue(page(undeclared).contains("data-p3d=\"calibration-tab\""),
+                "and one without still has a hotend to tune, so the tab must mount anyway -"
+                        + " the corner row is what reports the missing bed, not the server");
+
+        assertTrue(page(declared).contains("data-bed-x=\"220\""),
+                "the declared bed still reaches the island, since the corner row computes from it");
+        assertFalse(page(undeclared).contains("data-bed-x=\"220\""),
+                "and an undeclared one hands down no size for the row to compute from");
     }
 
     // ------------------------------------------------------------------- helpers

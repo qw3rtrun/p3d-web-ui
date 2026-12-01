@@ -241,6 +241,31 @@ export function printer(uuid: string) {
         setHomeOffset: (axes: { x?: number; y?: number; z?: number }) =>
             send(at('/settings/home-offset'), axes),
 
+        // M303, the PID autotune - `/pid/autotune`, body {heater, target, cycles}. `heater` is 0 and
+        // nothing else: this firmware has no bed PID (M304 answers Unknown command, E-1 answers
+        // `Bad heater id`), so there is no selector to offer.
+        //
+        // Resolving means the run was accepted, not that it finished or that it will: it takes 59 s
+        // for 3 cycles on the simulator and minutes per cycle on hardware, and everything it has to
+        // say arrives on the stream as PidTuneStarted/PidTuneCycle/PidTuneResult and then
+        // PidTuneFinished or PidTuneFailed. **There is no cancel**, here or anywhere - M108 and
+        // M104 S0 were both written into a live run and neither aborted it; both were queued and
+        // acknowledged after it ended. emergencyStop (M112) is the only way out and it halts the
+        // whole machine. A run also blocks the command queue for its whole duration, so nothing else
+        // should be sent to this machine while one is open.
+        startPidAutotune: (run: { heater: number; target: number; cycles: number }) =>
+            send(at('/pid/autotune'), run),
+
+        // M301 and then M500 - `/pid/apply`, body {kp, ki, kd}: what makes a tuned result take
+        // effect, because an autotune changes nothing by itself (M503 reported the same stored M301
+        // before and after a completed run). Both halves measured through this endpoint against the
+        // simulator: M503 read `M301 P46.30 I15.23 D35.19`, a POST of {44.56, 14.28, 34.75} was
+        // answered `//action:notification Settings Stored`, and the next M503 read
+        // `M301 P44.56 I14.28 D34.75`. So this persists - it is not the live-memory-only write the
+        // settings setters above are, and a control over it may honestly say "and save".
+        applyPidConstants: (pid: { kp: number; ki: number; kd: number }) =>
+            send(at('/pid/apply'), pid),
+
         // M114. The answer arrives on the stream as PositionRs, not from this call - ask on demand
         // and after a move, never on a timer, which fills a busy printer's queue with questions.
         requestPosition: () => send(at('/position'), {}),

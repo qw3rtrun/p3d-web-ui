@@ -465,6 +465,94 @@ export interface ActionRs {
 }
 
 /**
+ * `type: "PidTuneStarted"` - an `M303` has entered the autotune routine. Carries nothing: that it
+ * began is the whole content, and the envelope's `id` already says which machine.
+ *
+ * Not every run produces one. A refusal that never entered the routine - `Bad heater id`, or a
+ * target the build will not take - answers {@link PidTuneFailed} with no start line at all (measured:
+ * `M303 E5 C3 S200` failed in 4 ms with no `PID Autotune start`), so a page must not wait for this
+ * before considering a run under way. `PidAutotune.vue` says which signal it uses and why.
+ */
+export type PidTuneStarted = Record<string, never>
+
+/**
+ * `type: "PidTuneCycle"` - one autotune cycle completed, as the firmware's own working figures:
+ * ` bias: 22 d: 22 min: 199.55 max: 200.56 Ku: 55.46 Tu: 6.08`.
+ *
+ * **The two nullable pairs are complementary, and the numbering is the one missing at the end.**
+ * `ku`/`tu` are computed on the last cycle only; `cycle`/`of` come from an `//action:` notice glued to
+ * the end of the same line (`max: 209.37//action:notification PID Cycles 1/3`), which the last cycle
+ * does not carry because it carries `Ku:`/`Tu:` instead. Measured on this stream, a 3-cycle run:
+ *
+ * ```
+ * {"bias":23,"d":23,"min":199.72,"max":209.37,"ku":null,"tu":null,"cycle":1,"of":3}
+ * {"bias":22,"d":22,"min":199.69,"max":200.56,"ku":null,"tu":null,"cycle":2,"of":3}
+ * {"bias":21,"d":21,"min":199.57,"max":200.56,"ku":54.47,"tu":6.24,"cycle":null,"of":null}
+ * ```
+ *
+ * So **count these events rather than reading `cycle`/`of`**: the final cycle - the one a progress
+ * readout most needs to show as done - is the one with no number on it.
+ */
+export interface PidTuneCycle {
+    bias: number
+    d: number
+    min: number
+    max: number
+    ku: number | null
+    tu: number | null
+    cycle: number | null
+    of: number | null
+}
+
+/**
+ * `type: "PidTuneResult"` - the constants a cycle arrived at, complete on one event:
+ * ` Kp: 33.28 Ki: 10.95 Kd: 25.29`.
+ *
+ * **Arrives once per cycle from cycle 3 onward and converges** - a measured C10 run emitted eight of
+ * these, `Kp` falling 44.56, 40.03, 36.34, 33.28 and then steady - so the latest is the current best
+ * estimate and the earlier ones are working values, not alternatives. It is only applicable once
+ * {@link PidTuneFinished} has arrived; a {@link PidTuneFailed} leaves no applicable result at all.
+ *
+ * Nothing is stored by the firmware either way: `M503`'s `M301 P22.20 I1.08 D114.00` was
+ * byte-identical before and after a completed run. Applying is a separate operator action - see
+ * `printer().applyPidConstants`.
+ */
+export interface PidTuneResult {
+    kp: number
+    ki: number
+    kd: number
+}
+
+/**
+ * `type: "PidTuneFinished"` - the run completed. `message` is the firmware's own sentence with the
+ * `PID Autotune finished! ` prefix already off it, rendered verbatim - measured on this stream:
+ * `Put the last Kp, Ki and Kd constants from below into Configuration.h`. "Below" is this build's own
+ * wording where Marlin's source says "above", and it is literally below: three `#define DEFAULT_K*`
+ * lines follow, repeating {@link PidTuneResult}'s numbers.
+ */
+export interface PidTuneFinished {
+    message: string
+}
+
+/**
+ * `type: "PidTuneFailed"` - the run did not produce constants. `reason` is the firmware's words
+ * after `PID Autotune failed! `, rendered verbatim: `Temperature too high`, `Bad heater id`,
+ * `timeout` (lower case, where its own `//action:` notice capitalises it).
+ *
+ * `Temperature too high` is a refusal of the **current** temperature, not of the requested one -
+ * measured twice over, `S200` refused at 230 C and run at 218 C, and `S20` refused outright at 200 C -
+ * so the action it calls for is letting the hotend cool and asking again.
+ *
+ * **Whether a {@link PidTuneStarted} came first tells the two kinds of refusal apart**, measured on
+ * this stream: `M303 E5` and `M303 E-1` each answered `Bad heater id` with no start event at all,
+ * while the `Temperature too high` above arrived after one. A page must therefore not treat
+ * `PidTuneStarted` as the thing that opens a run.
+ */
+export interface PidTuneFailed {
+    reason: string
+}
+
+/**
  * Which way a line crossed the wire. Two values and no more - a third would be a case the Terminal
  * tab has no arm for, which `EventStreamContractTest.theTwoDirectionsReachTheBrowserByName` pins.
  */

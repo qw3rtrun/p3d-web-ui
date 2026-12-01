@@ -2,15 +2,16 @@
 import {ref} from 'vue'
 import type {FarmRole} from '../api/types'
 import LevelBedCorners from './LevelBedCorners.vue'
+import PidAutotune from './PidAutotune.vue'
 
 /**
  * The Calibration tab: a list of the calibrations this farm can drive, one row each.
  *
- * Today there is exactly one row. The accordion is the shape because more are coming (issue #174's
- * `G29`, and whatever follows), and adding one must mean adding a row and a child component rather
- * than rearranging this file. The rows are written out rather than driven from a registry on
- * purpose: each calibration takes the props it needs - this one takes a bed size - and a registry
- * would force every future one into a single prop shape.
+ * Two rows today, and the second one is the evidence the shape works: adding PID autotune (#178) was
+ * a row and a child component, with nothing here restructured. More are coming (issue #174's `G29`,
+ * and whatever follows). The rows are written out rather than driven from a registry on purpose:
+ * each calibration takes the props it needs - bed levelling takes a bed size, autotune takes none -
+ * and a registry would force every future one into a single prop shape.
  *
  * **A row's body mounts only while that row is open** - `v-if`, not `v-show`. A calibration panel is
  * not inert markup: `LevelBedCorners` subscribes to the printer's stream and asks the machine where
@@ -60,6 +61,24 @@ const toggle = (row: string) => open.value = open.value === row ? null : row
             <LevelBedCorners v-if="open === 'bed-corners'"
                              :uuid="props.uuid" :role="props.role"
                              :bed-x="props.bedX" :bed-y="props.bedY" :bed-z="props.bedZ"/>
+          </div>
+        </div>
+      </div>
+
+      <div class="accordion-item">
+        <h2 class="accordion-header">
+          <button class="accordion-button" type="button"
+                  :class="{collapsed: open !== 'pid-autotune'}"
+                  :aria-expanded="open === 'pid-autotune'" aria-controls="calibration-pid-autotune"
+                  @click="toggle('pid-autotune')">
+            PID Autotune (hotend)
+          </button>
+        </h2>
+        <div id="calibration-pid-autotune" class="accordion-collapse collapse"
+             :class="{show: open === 'pid-autotune'}">
+          <div class="accordion-body">
+            <!-- No bed dimensions: this one tunes a heater, not a geometry. -->
+            <PidAutotune v-if="open === 'pid-autotune'" :uuid="props.uuid" :role="props.role"/>
           </div>
         </div>
       </div>

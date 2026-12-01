@@ -3,6 +3,7 @@ package org.qw3rtrun.p3d.core;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.qw3rtrun.p3d.api.model.ConnectionStatus;
+import org.qw3rtrun.p3d.api.model.MachineConnectionState;
 import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.model.MachineSpec;
 import org.qw3rtrun.p3d.api.msg.BlockAcknowledged;
@@ -22,6 +23,7 @@ import org.qw3rtrun.p3d.g.marlin.command.GetCurrentPosition;
 import org.qw3rtrun.p3d.g.marlin.command.InitSDCard;
 import org.qw3rtrun.p3d.g.marlin.command.LinearMoveG1;
 import org.qw3rtrun.p3d.g.marlin.command.ListSDCard;
+import org.qw3rtrun.p3d.g.marlin.command.PIDAutotune;
 import org.qw3rtrun.p3d.g.marlin.command.PauseSDPrint;
 import org.qw3rtrun.p3d.g.marlin.command.PositionAutoReport;
 import org.qw3rtrun.p3d.g.marlin.command.PrintTravelMoveLimits;
@@ -39,6 +41,7 @@ import org.qw3rtrun.p3d.g.marlin.command.SetBedTemperature;
 import org.qw3rtrun.p3d.g.marlin.command.SetFanSpeed;
 import org.qw3rtrun.p3d.g.marlin.command.SetGetLineNumber;
 import org.qw3rtrun.p3d.g.marlin.command.SetHomeOffsets;
+import org.qw3rtrun.p3d.g.marlin.command.SetHotendPID;
 import org.qw3rtrun.p3d.g.marlin.command.SetHotendTemperature;
 import org.qw3rtrun.p3d.g.marlin.command.SetMaxFeedrate;
 import org.qw3rtrun.p3d.g.marlin.command.SetStartingAcceleration;
@@ -53,6 +56,7 @@ import org.qw3rtrun.p3d.g.marlin.event.EepromReport;
 import org.qw3rtrun.p3d.g.marlin.event.EndstopRs;
 import org.qw3rtrun.p3d.g.marlin.event.FirmwareInfoRs;
 import org.qw3rtrun.p3d.g.marlin.event.HeaterReading;
+import org.qw3rtrun.p3d.g.marlin.event.PidTuneRs;
 import org.qw3rtrun.p3d.g.marlin.event.PositionRs;
 import org.qw3rtrun.p3d.g.marlin.event.SdCardRs;
 import org.qw3rtrun.p3d.g.marlin.event.SdPrinting;
@@ -73,8 +77,8 @@ import java.util.function.Consumer;
 
 /**
  * The printer aggregate: one machine's connection, firmware/capability profile, declared spec,
- * EEPROM settings, SD card state, endstops, last temperature and the auto-reports this session
- * started, plus the dispatch that routes every command and reply through it. One instance per
+ * EEPROM settings, SD card state, endstops, PID autotune, last temperature and the auto-reports this
+ * session started, plus the dispatch that routes every command and reply through it. One instance per
  * printer, holding no scheduler of its own.
  *
  * <h3>The conversation it opens and closes</h3>
@@ -97,9 +101,11 @@ import java.util.function.Consumer;
  * {@code connect()}'s "is an attempt already in flight" is serialised rather than merely visible.
  * Three things are still read off another thread and each is published behind one {@code volatile}
  * reference, never read-modify-written: {@link #blocksInFlight} (a progress poll),
- * {@link ConnectionLifecycle}'s transition fields ({@code PrinterReactor.linked()}), and the one
- * immutable value apiece in the five controls that {@link #snapshot()} reads, which a subscriber
- * attaching does on its own thread. {@link AutoReportControl} is the sixth control and is
+ * {@link ConnectionLifecycle}'s transition fields ({@code PrinterReactor.linked()} and
+ * {@code busyWith()}), and the one immutable value apiece in the six controls that
+ * {@link #snapshot()} reads, which a subscriber attaching does on its own thread -
+ * {@link PidAutotuneControl} is read off this thread twice over, by {@code snapshot()} and by
+ * {@code PrinterReactor.autotuning()}. {@link AutoReportControl} is the seventh control and is
  * <em>not</em> one of them: nothing reads it off this thread, so it is a plain field - see its own
  * javadoc.
  *
@@ -154,7 +160,16 @@ public class PrinterState implements PrinterAggregate {
 
     private final EndstopsControl endstops = new EndstopsControl();
 
+    private final PidAutotuneControl pid = new PidAutotuneControl();
+
     private final AutoReportControl autoReports = new AutoReportControl();
+
+    // confined to this machine's aggregate thread, like handshakeTailStarted below. One command
+    // wide and no wider: #178's apply is an M301 and an M500 in one list, so a refused M301 would
+    // otherwise leave its own M500 to store whatever happens to be live. onCommand reads and clears
+    // it per command, and the whole list is one task on this thread - so the M500 behind a refused
+    // M301 is the next command there can be, and anything else clears the carry unused.
+    private boolean applyRefused;
 
     // confined to this machine's aggregate thread, like every other mutator (#80). Reset in
     // onOnline alongside the controls' own sessionStarted(), so a genuine reconnect runs the tail
@@ -235,6 +250,38 @@ public class PrinterState implements PrinterAggregate {
         return card.state().printing() instanceof SdPrinting;
     }
 
+    /** Whether an {@code M303} is outstanding on this machine - see {@link PidAutotuneControl}. */
+    public boolean isAutotuning() {
+        return pid.running() != null;
+    }
+
+    /**
+     * What this machine is in the middle of that an operation holding the wire must not interrupt,
+     * or null when it is free for one - a card print (running or paused), firmware that said
+     * {@code busy:} and has not stopped saying so, or a session the firmware has not acknowledged a
+     * single block of ({@code ONLINE}), where a transfer could hold the wire without ever reaching
+     * it.
+     *
+     * <p>Asked by two callers for the same reason and deliberately not two questions:
+     * {@code SdUploader} in front of a card write, and {@link #handle(PIDAutotune)} in front of a run
+     * that blocks the send window for 59 s at three cycles and minutes per cycle on real hardware.
+     * Volatile reads throughout, so {@code PrinterReactor.busyWith()} can answer it from the caller's
+     * thread.
+     */
+    public String busyWith() {
+        if (isSdPrinting()) {
+            return "it is printing from its card";
+        }
+        var state = connection.state();
+        if (state == MachineConnectionState.BUSY) {
+            return "its firmware reports it is busy";
+        }
+        if (state == MachineConnectionState.ONLINE) {
+            return "it has not acknowledged anything this session yet";
+        }
+        return null;
+    }
+
     /** The current connection state as the event that would have announced it. */
     public ConnectionStateChanged connectionAsEvent() {
         return connection.current();
@@ -290,6 +337,10 @@ public class PrinterState implements PrinterAggregate {
                 heard();
                 on(e);
             }
+            case PidTuneRs<?> e -> {
+                heard();
+                on(e);
+            }
             case UnknownCommand e -> {
                 heard();
                 on(e);
@@ -312,6 +363,10 @@ public class PrinterState implements PrinterAggregate {
             log.warn("{} is {}, so {} was not sent", id, connection.state(), command);
             return;
         }
+        // #178: read and cleared per command, so a refused M301 suppresses exactly the M500 behind
+        // it in the same list and nothing further. See the field's own comment.
+        var orphanedSave = applyRefused;
+        applyRefused = false;
         switch (command) {
             // decided: refused if incomplete, checked against extruderCount(), scaled for the wire.
             case SetHotendTemperature c -> handle(c);
@@ -335,10 +390,23 @@ public class PrinterState implements PrinterAggregate {
             case GetCurrentPosition c -> handle(c);
             case EndstopStates c -> handle(c);
 
-            // EEPROM (#88): only M503 needs a decision (see handle(ReportSettings)). M301/M200/
-            // M145/M149/G21 are deliberately not named here and reach the machine through the
-            // default pass-through.
-            case SaveSettings c -> handle(c);
+            // PID autotune (#178). Both are decided: M303 has four refusals and M301 may only write
+            // a measurement this machine actually produced - see their handlers.
+            case PIDAutotune c -> handle(c);
+            case SetHotendPID c -> handle(c);
+
+            // EEPROM (#88): M503 needs a decision of its own (see handle(ReportSettings)) and M500
+            // needs one only as the second half of #178's apply. M200/M145/M149/G21 are deliberately
+            // not named here and reach the machine through the default pass-through.
+            case SaveSettings c -> {
+                if (orphanedSave) {
+                    refuse(c, "the M301 this M500 would have stored was refused, so there is "
+                            + "nothing to save and storing what happens to be live is not what "
+                            + "anybody asked for");
+                } else {
+                    handle(c);
+                }
+            }
             case RestoreSettings c -> handle(c);
             case FactoryReset c -> handle(c);
             case ReportSettings c -> handle(c);
@@ -390,8 +458,8 @@ public class PrinterState implements PrinterAggregate {
      * Everything this aggregate holds, as the events that would have announced it - handed to a
      * late subscriber before anything live (see {@code PrinterReactor.updates()}). Facts only, in a
      * fixed order (connection, profile, card, settings, endstops, last temperature); nothing that
-     * merely <em>happened</em> - a position, a card listing, an acknowledged or abandoned block - is
-     * here, or a late subscriber would see it as having just happened.
+     * merely <em>happened</em> - a position, a card listing, an acknowledged or abandoned block, a
+     * refused autotune - is here, or a late subscriber would see it as having just happened.
      *
      * <p><strong>Everything this method carries is invalidated by {@link SessionStarted}</strong>,
      * which {@link #onOnline} states where it forgets - so a control added here is covered without
@@ -405,6 +473,7 @@ public class PrinterState implements PrinterAggregate {
         facts.addAll(card.snapshot());
         facts.addAll(settings.snapshot());
         facts.addAll(endstops.snapshot());
+        facts.addAll(pid.snapshot());
         temperature.current().ifPresent(facts::add);
         return facts;
     }
@@ -493,6 +562,98 @@ public class PrinterState implements PrinterAggregate {
     /** {@code M107} - fan off. */
     public void handle(FanOff fan) {
         passThrough(fan);
+    }
+
+    // ------------------------------------------------------------------------- the PID autotune
+
+    /**
+     * {@code M303} - measure a hotend's thermal loop over several cycles. Four refusals, each
+     * measured by {@code PidAutotuneProbe} against MarlinSim on 2026-11-30 (issue #178).
+     *
+     * <ul>
+     *   <li><strong>An index this machine does not have.</strong> {@code M303 E-1} (Marlin's bed),
+     *       {@code E-2} (its chamber) and {@code E5} all answer
+     *       {@code PID Autotune failed! Bad heater id} - identical wording, and announced
+     *       <em>once</em>, as prose with no {@code //action:} line of any kind. So the host refuses
+     *       the index itself rather than spending a round trip to be told something
+     *       {@code EXTRUDER_COUNT} already says, using the same {@link #extruderCount()} check
+     *       {@link #handle(SetHotendTemperature)} makes. <strong>This feature is hotend-only,
+     *       permanently</strong> - the bed is deferred as issue #180, and on a machine that
+     *       <em>does</em> have {@code PIDTEMPBED} an {@code E-1} would start a bed autotune nothing
+     *       here has ever measured.</li>
+     *   <li><strong>A run already in flight.</strong> A run cannot be interrupted: {@code M108} and
+     *       {@code M104 S0} were each written into a live {@code C10} run and neither aborted it -
+     *       both were queued and acknowledged after it ended, 66 s later. So a second {@code M303}
+     *       would not overtake the first, it would start minutes later and unasked.</li>
+     *   <li><strong>A machine that is printing or says it is busy</strong> - {@link #busyWith()},
+     *       the same question a card write asks, because a run holds the send window for its whole
+     *       duration exactly as an exclusive transfer does: 58,839 ms for three cycles and 95,740 ms
+     *       for ten on the simulator, minutes per cycle on real hardware.</li>
+     *   <li><strong>{@code U1}, Marlin's auto-apply flag.</strong> Refused rather than silently
+     *       cleared, so a caller that asked for it learns. The review is the feature: a completed
+     *       autotune stores nothing by itself (measured - see {@link PidAutotuneControl}), and a
+     *       thermal loop written without anybody looking at it is how a heater runs away.</li>
+     * </ul>
+     *
+     * <p>Nothing gates this on a capability, because there is none: no {@code Cap:} line in the
+     * simulator's 38-line roster mentions PID under any spelling, so asking and reading the refusal
+     * is the only test there is.
+     */
+    public void handle(PIDAutotune autotune) {
+        if (Boolean.TRUE.equals(autotune.getU())) {
+            refuse(autotune, "M303's U flag asks the firmware to apply what it measures without "
+                    + "anybody reviewing it; this farm applies constants with an explicit M301, so "
+                    + "the run is refused rather than being sent with the flag quietly cleared");
+            return;
+        }
+        int heater = autotune.getIndex() == null ? 0 : autotune.getIndex();
+        if (heater < 0 || heater >= extruderCount()) {
+            refuse(autotune, "this machine has " + extruderCount() + " extruder(s), so heater index "
+                    + heater + " is one the firmware would answer 'PID Autotune failed! Bad heater "
+                    + "id' to - a bed or chamber autotune is issue #180 and not this route");
+            return;
+        }
+        var inFlight = pid.running();
+        if (inFlight != null) {
+            refuse(autotune, "an autotune is already running on this machine (" + inFlight + ") and "
+                    + "a run cannot be interrupted, so a second M303 would not replace it - it "
+                    + "would start minutes later, unasked");
+            return;
+        }
+        var busy = busyWith();
+        if (busy != null) {
+            refuse(autotune, "a run holds the send window for its whole duration - minutes per "
+                    + "cycle on real hardware - and " + busy);
+            return;
+        }
+        pid.started(heater, autotune.getCount());
+        passThrough(autotune);
+    }
+
+    /**
+     * {@code M301} - write a hotend's PID constants into live memory. Sent only when a run has
+     * finished on this machine and its result has not already been written; the {@code M500} the
+     * apply carries behind it is refused with it, since storing whatever happens to be live is not
+     * what anybody asked for.
+     *
+     * <p>This is the server-side half of the browser's disabled Apply button, and it exists because
+     * the server is the authority on what an operator may do: the constants arrive on an HTTP body,
+     * so a stale tab or a replayed {@code POST} must not write a thermal loop a second time from one
+     * measurement. What it does <strong>not</strong> check is that the numbers posted are the ones
+     * the machine reported - the gate is that a measurement is outstanding, not that it is being
+     * copied faithfully.
+     */
+    public void handle(SetHotendPID constants) {
+        var measured = pid.applicable();
+        if (measured == null) {
+            applyRefused = true;
+            refuse(constants, "no finished autotune is waiting to be applied on this machine - a "
+                    + "run that has not finished reports converging working values, a failed one "
+                    + "measured nothing, and one already applied must not be written twice");
+            return;
+        }
+        passThrough(constants);
+        pid.applied();
     }
 
     // ----------------------------------------------------------------------------- the EEPROM
@@ -702,8 +863,10 @@ public class PrinterState implements PrinterAggregate {
         card.sessionStarted();
         settings.sessionStarted();
         endstops.sessionStarted();
+        pid.sessionStarted();
         autoReports.sessionStarted();
         handshakeTailStarted = false;
+        applyRefused = false;
         emitter.accept(new SessionStarted());
         var change = connection.linkEstablished();
         if (change == null) {
@@ -855,6 +1018,20 @@ public class PrinterState implements PrinterAggregate {
      */
     public void on(EndstopRs<?> reply) {
         endstops.on(reply);
+        emitter.accept(reply);
+    }
+
+    /**
+     * Any line of an autotune - one arm for the whole {@link PidTuneRs} family, so a member added to
+     * it in {@code :gcode} arrives already routed. Kept in {@link PidAutotuneControl} for
+     * {@link #snapshot()} and the apply gate, and <strong>every member is republished</strong>: the
+     * start, each cycle's working figures, each converging result, the completion notice and the
+     * refusal are the whole of what a progress readout has to show, and a run reports for 59 s at
+     * three cycles and minutes per cycle on real hardware - a reply swallowed here is a page watching
+     * a blank panel for the duration.
+     */
+    public void on(PidTuneRs<?> reply) {
+        pid.on(reply);
         emitter.accept(reply);
     }
 

@@ -16,6 +16,11 @@ import org.qw3rtrun.p3d.g.marlin.event.EndstopReport;
 import org.qw3rtrun.p3d.g.marlin.event.EndstopStateRs;
 import org.qw3rtrun.p3d.g.marlin.event.HeaterReading;
 import org.qw3rtrun.p3d.g.marlin.event.OkTemperatureRs;
+import org.qw3rtrun.p3d.g.marlin.event.PidTuneCycle;
+import org.qw3rtrun.p3d.g.marlin.event.PidTuneFailed;
+import org.qw3rtrun.p3d.g.marlin.event.PidTuneFinished;
+import org.qw3rtrun.p3d.g.marlin.event.PidTuneResult;
+import org.qw3rtrun.p3d.g.marlin.event.PidTuneStarted;
 import org.qw3rtrun.p3d.g.marlin.event.PositionRs;
 import org.qw3rtrun.p3d.g.marlin.event.SdCardOk;
 import org.qw3rtrun.p3d.g.marlin.event.SdFile;
@@ -549,6 +554,99 @@ class EventStreamContractTest {
         assertEquals("EndstopReport", payload.get("type").asString());
         assertTrue(payload.get("event").get("states").isArray());
         assertEquals(0, payload.get("event").get("states").size());
+    }
+
+    // ---------------------------------------------------------------- the PID autotune
+
+    /**
+     * The five type strings the Calibration tab's autotune row switches on (#178), and the fields
+     * behind each - declared in {@code api/types.ts} as {@code PidTuneStarted},
+     * {@code PidTuneCycle}, {@code PidTuneResult}, {@code PidTuneFinished} and
+     * {@code PidTuneFailed}, and matched there as a family the way temperatures are.
+     *
+     * <p>{@code PidTuneStarted} is a Kotlin {@code object} and has to serialise as an empty
+     * <em>object</em>, for the reason {@code SessionStarted} and {@code SdNotPrinting} do: the type
+     * string is the whole content.
+     */
+    @Test
+    void theAutotuneRepliesCarryTheirNamesAndTheFieldsTheUiReads() {
+        var started = mapper.readTree(streamed(PidTuneStarted.INSTANCE));
+        assertEquals("PidTuneStarted", started.get("type").asString());
+        assertTrue(started.get("event").isObject(), "an object, not a null or a string");
+
+        var finished = mapper.readTree(streamed(new PidTuneFinished(
+                "Put the last Kp, Ki and Kd constants from below into Configuration.h")));
+        assertEquals("PidTuneFinished", finished.get("type").asString());
+        assertEquals("Put the last Kp, Ki and Kd constants from below into Configuration.h",
+                finished.get("event").get("message").asString());
+    }
+
+    /**
+     * The constants, as JSON numbers a page can show and post straight back to {@code /pid/apply}.
+     * All three are always present - the firmware writes them with one call, so there is no partial
+     * result and Apply can never fire on half a measurement.
+     */
+    @Test
+    void theAutotuneResultCarriesAllThreeGains() {
+        var payload = mapper.readTree(streamed(new PidTuneResult(
+                new BigDecimal("33.28"), new BigDecimal("10.95"), new BigDecimal("25.29"))));
+
+        assertEquals("PidTuneResult", payload.get("type").asString());
+        assertEquals(33.28, payload.get("event").get("kp").asDouble());
+        assertEquals(10.95, payload.get("event").get("ki").asDouble());
+        assertEquals(25.29, payload.get("event").get("kd").asDouble());
+    }
+
+    /**
+     * A cycle's working figures, and the four fields that are null for most of a run.
+     *
+     * <p>{@code cycle}/{@code of} come from an {@code //action:} notice <strong>glued to the end of
+     * the same line</strong> - {@code max: 209.37//action:notification PID Cycles 1/3} is one framed
+     * line, measured - which the later cycles do not carry, and {@code ku}/{@code tu} appear only
+     * from cycle three. So all four are null somewhere in every run and the browser counts these
+     * events rather than reading the numbering; pinned here because a page that trusted
+     * {@code cycle}/{@code of} would read {@code null/null} for most of a run and show nothing.
+     */
+    @Test
+    void anAutotuneCycleCarriesItsBandAndNullsWhereTheFirmwareSaidNothing() {
+        var glued = mapper.readTree(streamed(new PidTuneCycle(23, 23,
+                new BigDecimal("199.69"), new BigDecimal("209.37"), null, null, 1, 3)));
+
+        assertEquals("PidTuneCycle", glued.get("type").asString());
+        assertEquals(23, glued.get("event").get("bias").asInt());
+        assertEquals(23, glued.get("event").get("d").asInt());
+        assertEquals(199.69, glued.get("event").get("min").asDouble());
+        assertEquals(209.37, glued.get("event").get("max").asDouble(),
+                "the glued notification must not have leaked into the number");
+        assertTrue(glued.get("event").get("ku").isNull(), "no Ku before cycle three");
+        assertEquals(1, glued.get("event").get("cycle").asInt());
+        assertEquals(3, glued.get("event").get("of").asInt());
+
+        var late = mapper.readTree(streamed(new PidTuneCycle(22, 22,
+                new BigDecimal("199.55"), new BigDecimal("200.56"),
+                new BigDecimal("55.46"), new BigDecimal("6.08"), null, null)));
+
+        assertEquals(55.46, late.get("event").get("ku").asDouble());
+        assertEquals(6.08, late.get("event").get("tu").asDouble());
+        assertTrue(late.get("event").get("cycle").isNull(),
+                "the unglued form carries no counter, which is why the browser counts events");
+        assertTrue(late.get("event").get("of").isNull());
+    }
+
+    /**
+     * The refusal reason is the firmware's own words, case included: {@code timeout} is lower case
+     * where {@code Temperature too high} and {@code Bad heater id} are capitalised, all three
+     * measured. Rendered verbatim rather than mapped through a fixed set - there are more reasons in
+     * the firmware than have ever been on this wire.
+     */
+    @Test
+    void anAutotuneFailureCarriesTheFirmwaresOwnWording() {
+        for (var reason : List.of("timeout", "Temperature too high", "Bad heater id")) {
+            var payload = mapper.readTree(streamed(new PidTuneFailed(reason)));
+
+            assertEquals("PidTuneFailed", payload.get("type").asString());
+            assertEquals(reason, payload.get("event").get("reason").asString());
+        }
     }
 
     // M500's confirmation is a //action: line, not a reply of its own, and the whole of the

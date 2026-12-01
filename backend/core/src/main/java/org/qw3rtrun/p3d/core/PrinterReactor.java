@@ -2,7 +2,6 @@ package org.qw3rtrun.p3d.core;
 
 import lombok.extern.slf4j.Slf4j;
 import org.qw3rtrun.p3d.api.model.ConnectionStatus;
-import org.qw3rtrun.p3d.api.model.MachineConnectionState;
 import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.model.MachineSpec;
 import org.qw3rtrun.p3d.api.msg.ConnectCmd;
@@ -73,9 +72,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>So {@code attempts} is a plain field and its "is an attempt already in flight" check-then-act
  * is serialised rather than merely visible - it was {@code volatile}, which bought the
  * happens-before and not the atomicity, and a concurrent connect and disconnect could both decide
- * to act. <strong>Three things are answered from the caller's thread, deliberately, and they are
- * the whole list</strong>: {@link #blocksInFlight()} and {@link #linked()}, both single volatile
- * reads a progress timer and an upload make often enough that queueing them behind a reply backlog
+ * to act. <strong>Five things are answered from the caller's thread, deliberately, and they are
+ * the whole list</strong>: {@link #blocksInFlight()}, {@link #linked()}, {@link #busyWith()} and
+ * {@link #autotuning()}, each a single volatile read a progress timer, an upload or the
+ * three-second {@link SdStatusPoll} makes often enough that queueing them behind a reply backlog
  * would be the wrong trade, and {@link #snapshot()}, built from volatile references so a subscriber
  * attaching does not wait for the machine to be quiet. What puts a read on that list is answering
  * <em>synchronously</em> to something on a hot path; {@link #connection()} and {@link #state()}
@@ -795,24 +795,25 @@ public class PrinterReactor {
     }
 
     /**
-     * What this machine is in the middle of that a card write must not interrupt, or null when it
-     * is free for one - a card print (running or paused), firmware that said {@code busy:} and
-     * has not stopped saying so, or a session the firmware has not acknowledged a single block of
-     * ({@code ONLINE}), where an exclusive transfer could hold the wire without ever reaching it. Volatile reads from the caller's thread, like {@link #linked()}, so
-     * it can be asked in front of a blocking store lookup.
+     * What this machine is in the middle of that an operation holding the wire must not interrupt,
+     * or null when it is free for one - the aggregate's own answer, since
+     * {@code PrinterState.handle(PIDAutotune)} asks the identical question of itself and two
+     * spellings of it would be two answers (#178). Volatile reads from the caller's thread, like
+     * {@link #linked()}, so it can be asked in front of a blocking store lookup.
      */
     public String busyWith() {
-        if (printer.isSdPrinting()) {
-            return "it is printing from its card";
-        }
-        var state = printer.getConnection().state();
-        if (state == MachineConnectionState.BUSY) {
-            return "its firmware reports it is busy";
-        }
-        if (state == MachineConnectionState.ONLINE) {
-            return "it has not acknowledged anything this session yet";
-        }
-        return null;
+        return printer.busyWith();
+    }
+
+    /**
+     * Whether an {@code M303} is outstanding on this machine. One volatile read from the caller's
+     * thread, on the same terms as {@link #linked()} and {@link #busyWith()} - its caller is
+     * {@link SdStatusPoll}, a three-second timer, and routing a "may I ask this machine something"
+     * question through {@code executor} would queue it behind every reply an autotune is producing,
+     * which is the backlog it exists to avoid adding to.
+     */
+    public boolean autotuning() {
+        return printer.isAutotuning();
     }
 
     public Flux<EventMessage> updates() {

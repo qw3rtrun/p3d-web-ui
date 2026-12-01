@@ -200,6 +200,97 @@ class PrinterCommandTranslationTest {
                 new BigDecimal("3000"), new BigDecimal("600"));
     }
 
+    // ------------------------------------------------------- the PID autotune (#178)
+
+    /** The run the probe captured end to end: three cycles at 200 C, one command, nothing else. */
+    @Test
+    void anAutotuneIsOneM303WithTheOperatorsFigures() {
+        assertEquals("M303 E0 C3 S200",
+                one(new StartPidAutotune(0, new BigDecimal("200"), 3)));
+        assertEquals("M303 E0 C8 S240",
+                one(new StartPidAutotune(0, new BigDecimal("240"), 8)));
+    }
+
+    /**
+     * No {@code C} word rather than {@code C0} or a hardcoded five: Marlin's own default is five and
+     * omitting the word is how a request asks for it, so a browser that leaves the field out gets the
+     * firmware's behaviour instead of this host's opinion of it.
+     */
+    @Test
+    void anAutotuneWithNoCycleCountOmitsC() {
+        var line = one(new StartPidAutotune(0, new BigDecimal("200"), null));
+
+        assertEquals("M303 E0 S200", line);
+        assertFalse(line.contains("C"), () -> "a cycle count nobody asked for: " + line);
+    }
+
+    /** As SetHotendTarget does, so the aggregate's extruder-count check has a number to work with. */
+    @Test
+    void anAutotuneWithNoHeaterMeansTheFirst() {
+        assertEquals("M303 E0 C3 S200",
+                one(new StartPidAutotune(null, new BigDecimal("200"), 3)));
+    }
+
+    /**
+     * <strong>No {@code M303} may ever carry a {@code U} word.</strong> {@code U1} is Marlin's "apply
+     * what you measure" flag - measured, it <em>does</em> store - and the review is the whole feature,
+     * because a thermal loop written with nobody looking at it is how a heater runs away. There is no
+     * field on the record that can produce the word, and this asserts that across every shape a
+     * request can take rather than on one example.
+     */
+    @Test
+    void noAutotuneRequestCanCarryTheAutoApplyFlag() {
+        var requests = List.of(
+                new StartPidAutotune(0, new BigDecimal("200"), 3),
+                new StartPidAutotune(0, new BigDecimal("200"), null),
+                new StartPidAutotune(null, null, null),
+                new StartPidAutotune(1, new BigDecimal("240"), 10));
+
+        for (var request : requests) {
+            for (var line : wire(request)) {
+                assertFalse(line.contains("U"),
+                        () -> "an M303 asking the firmware to apply its own result: " + line);
+            }
+        }
+    }
+
+    /**
+     * Apply is exactly two commands, in that order and adjacent - the second is the point. Without
+     * the {@code M500} the constants are lost at the next power cycle, which is the quietest failure
+     * available: the machine prints correctly until it is switched off. One list because the runtime
+     * applies a list as one task, so nothing can land between the write and the save.
+     */
+    @Test
+    void applyingConstantsWritesThemAndThenSavesThem() {
+        assertEquals(
+                List.of("M301 E0 P33.28 I10.95 D25.29", "M500"),
+                wire(new ApplyPidConstants(new BigDecimal("33.28"), new BigDecimal("10.95"),
+                        new BigDecimal("25.29"))));
+    }
+
+    /**
+     * A partial set reaches no machine at all. {@code PidTuneResult} carries all three gains on one
+     * line because the firmware writes all three at once, so there is no half-measurement to apply -
+     * and an {@code M301} with a word missing is not "leave that gain alone", it is a request nothing
+     * here has measured. An empty list rather than a throw, because the record binds from an HTTP
+     * body.
+     */
+    @Test
+    void applyingAnIncompleteSetSendsNothing() {
+        assertEquals(List.of(), wire(new ApplyPidConstants(
+                new BigDecimal("33.28"), null, new BigDecimal("25.29"))));
+        assertEquals(List.of(), wire(new ApplyPidConstants(null, null, null)));
+    }
+
+    /** The scale the operator was shown is the scale that reaches the wire - no rounding, no padding. */
+    @Test
+    void theConstantsReachTheWireExactlyAsMeasured() {
+        assertEquals(
+                List.of("M301 E0 P22.2 I1.08 D114", "M500"),
+                wire(new ApplyPidConstants(new BigDecimal("22.2"), new BigDecimal("1.08"),
+                        new BigDecimal("114"))));
+    }
+
     // --------------------------------------------------------------- the fan
 
     @Test

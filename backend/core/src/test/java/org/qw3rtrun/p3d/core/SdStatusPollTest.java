@@ -22,10 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Which machines a pass of {@link SdStatusPoll} asks, and what it asks them. The three gates and
+ * Which machines a pass of {@link SdStatusPoll} asks, and what it asks them. The five gates and
  * the one byte sequence, with no socket anywhere: {@code SdStatusPoll} decides entirely from
- * {@link PrinterDirectory#all()}, {@link PrinterReactorManager#runtimeOf}, {@code linked()} and
- * {@code profile().hasSdCard()}, all four of which a stand-in runtime can answer.
+ * {@link PrinterDirectory#all()}, {@link PrinterReactorManager#runtimeOf}, {@code linked()},
+ * {@code profile().hasSdCard()}, {@code SdUploader.writing} and {@code autotuning()} (#178), all of
+ * which a stand-in runtime can answer.
  *
  * <p>What this cannot see is the thing most worth seeing - that an {@code M27} actually leaves the
  * host every three seconds - because a stand-in for {@code handle(List)} is a stand-in for the hop
@@ -73,6 +74,9 @@ class SdStatusPollTest {
         private final MachineProfile profile;
         private final List<GRq<?>> asked = new ArrayList<>();
 
+        /** Whether this machine is in the middle of an {@code M303} (#178). */
+        private boolean autotuning;
+
         Runtime(UUID id, boolean linked, MachineProfile profile) {
             super(null, new PrinterState(id));
             this.linked = linked;
@@ -87,6 +91,11 @@ class SdStatusPollTest {
         @Override
         public MachineProfile profile() {
             return profile;
+        }
+
+        @Override
+        public boolean autotuning() {
+            return autotuning;
         }
 
         @Override
@@ -213,6 +222,33 @@ class SdStatusPollTest {
     }
 
     /**
+     * A machine running an autotune is not asked either, for the identical reason and on the
+     * identical measurement - issue #178's finding 8. An {@code M303} blocks the command queue for
+     * its whole duration (58,839 ms for three cycles and 95,740 ms for ten on the simulator, minutes
+     * per cycle on real hardware) and what is written into one is <em>queued, not lost</em>: an
+     * {@code M105} and an {@code M108} written 81 s and 66 s before a {@code C10} run ended were both
+     * acknowledged within 5 ms of its own {@code ok}. So at a three-second period a ten-cycle run
+     * would release some thirty {@code M27}s at once - the same burst the 178-deep upload one above
+     * measured, which is the precedent this skip is built on. Asked again on the first pass after it.
+     */
+    @Test
+    void aMachineRunningAnAutotuneIsNotPolledUntilTheRunIsOver() {
+        var runtime = linkedWithACard();
+        machine(runtime);
+        runtime.autotuning = true;
+
+        poll.askEveryCard();
+        poll.askEveryCard();
+
+        assertEquals(List.of(), runtime.asked, "polled while the autotune held the wire");
+
+        runtime.autotuning = false;
+        poll.askEveryCard();
+
+        assertEquals(1, runtime.asked.size(), "not polled again once the run ended");
+    }
+
+    /**
      * One pass over a farm, not one machine: a gate that returned instead of continuing would ask
      * the first eligible machine and silently stop at the first skipped one. Ordered so the skips
      * come first, which is the arrangement that fails under that mistake.
@@ -221,19 +257,23 @@ class SdStatusPollTest {
     void onePassCoversEveryEligibleMachineInTheFarm() {
         var offline = new Runtime(UUID.randomUUID(), false, withCard());
         var cardless = new Runtime(UUID.randomUUID(), true, withoutCard());
+        var tuning = linkedWithACard();
+        tuning.autotuning = true;
         var first = linkedWithACard();
         var second = linkedWithACard();
         machine(offline);
         machine(cardless);
         machine(null);
+        machine(tuning);
         machine(first);
         machine(second);
 
         poll.askEveryCard();
 
         assertEquals(1, first.asked.size(), "the first eligible machine");
-        assertEquals(1, second.asked.size(), "the second eligible machine, behind three skips");
+        assertEquals(1, second.asked.size(), "the second eligible machine, behind four skips");
         assertEquals(List.of(), offline.asked);
         assertEquals(List.of(), cardless.asked);
+        assertEquals(List.of(), tuning.asked);
     }
 }

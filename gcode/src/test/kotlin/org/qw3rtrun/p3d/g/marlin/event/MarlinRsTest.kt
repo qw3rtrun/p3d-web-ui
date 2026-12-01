@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import org.qw3rtrun.p3d.g.protocol.ActionRs
 import org.qw3rtrun.p3d.g.protocol.BaseRsDecoder
 import org.qw3rtrun.p3d.g.protocol.BusyRs
 import org.qw3rtrun.p3d.g.protocol.SimpleBusyRs
@@ -826,6 +827,226 @@ class MarlinRsTest {
     }
 
     @Nested
+    inner class PidTune {
+
+        /**
+         * `M303 E0 C3 S200` off MarlinSim `Marlin bugfix-2.1.x (Nov 18 2026 11:55:10)`,
+         * `localhost:8099`, 2026-11-30 - 58,839 ms, three cycles. Every literal below is a line that
+         * really arrived; `PidAutotuneProbe`'s javadoc holds the capture with its offsets.
+         */
+        private val gluedFirst =
+            " bias: 23 d: 23 min: 199.69 max: 209.37//action:notification PID Cycles 1/3"
+
+        private val gluedSecond =
+            " bias: 22 d: 22 min: 199.63 max: 200.56//action:notification PID Cycles 2/3"
+
+        private val lastCycle = " bias: 22 d: 22 min: 199.55 max: 200.56 Ku: 55.46 Tu: 6.08"
+
+        private val finished = "PID Autotune finished! Put the last Kp, Ki and Kd constants " +
+            "from below into Configuration.h"
+
+        @Test
+        fun `every line of the measured C3 run decodes to its own type`() {
+            assertEquals(PidTuneStarted, MarlinRsDecoder.decode("PID Autotune start"))
+            assertEquals(
+                PidTuneCycle(23, 23, dec("199.69"), dec("209.37"), cycle = 1, of = 3),
+                MarlinRsDecoder.decode(gluedFirst),
+            )
+            assertEquals(
+                PidTuneCycle(22, 22, dec("199.63"), dec("200.56"), cycle = 2, of = 3),
+                MarlinRsDecoder.decode(gluedSecond),
+            )
+            assertEquals(
+                PidTuneCycle(22, 22, dec("199.55"), dec("200.56"), dec("55.46"), dec("6.08")),
+                MarlinRsDecoder.decode(lastCycle),
+            )
+            assertEquals(
+                PidTuneResult(dec("33.28"), dec("10.95"), dec("25.29")),
+                MarlinRsDecoder.decode(" Kp: 33.28 Ki: 10.95 Kd: 25.29"),
+            )
+            assertEquals(
+                PidTuneFinished("Put the last Kp, Ki and Kd constants from below into Configuration.h"),
+                MarlinRsDecoder.decode(finished),
+            )
+        }
+
+        @Test
+        fun `the glued action tail does not corrupt the maximum`() {
+            // Trap 1. The notification is glued on with no newline, so `max` ends at the `/` of
+            // `//` - a decoder reading to the end of the line gets `209.37//action:notification`.
+            val first = PidTuneCycle.decode(gluedFirst)!!
+            assertEquals(dec("209.37"), first.max)
+            assertEquals(1, first.cycle)
+            assertEquals(3, first.of)
+
+            val second = PidTuneCycle.decode(gluedSecond)!!
+            assertEquals(dec("200.56"), second.max)
+            assertEquals(2, second.cycle)
+            assertEquals(3, second.of)
+
+            // And the glued line is not an action line to anyone else: ActionRs needs the `//` at
+            // the front, which is why cycles 1 and 2 produce no ActionRs on this wire at all.
+            assertNull(BaseRsDecoder.decode(gluedFirst))
+        }
+
+        @Test
+        fun `the unglued cycle carries Ku and Tu and no cycle number`() {
+            val cycle = PidTuneCycle.decode(lastCycle)!!
+            assertEquals(dec("55.46"), cycle.ku)
+            assertEquals(dec("6.08"), cycle.tu)
+            assertNull(cycle.cycle)
+            assertNull(cycle.of)
+
+            // The glued form is the other way round.
+            assertNull(PidTuneCycle.decode(gluedFirst)!!.ku)
+            assertNull(PidTuneCycle.decode(gluedFirst)!!.tu)
+        }
+
+        @Test
+        fun `a C10 run reports Ku, Tu and the constants from cycle 3 onward`() {
+            // Measured: the Ku/Tu form is not the last cycle's privilege. 95,740 ms, cycle 3 of 10.
+            assertEquals(
+                PidTuneCycle(22, 22, dec("199.80"), dec("200.56"), dec("74.26"), dec("6.40")),
+                MarlinRsDecoder.decode(" bias: 22 d: 22 min: 199.80 max: 200.56 Ku: 74.26 Tu: 6.40"),
+            )
+            assertEquals(
+                PidTuneResult(dec("44.56"), dec("13.92"), dec("35.64")),
+                MarlinRsDecoder.decode(" Kp: 44.56 Ki: 13.92 Kd: 35.64"),
+            )
+        }
+
+        @Test
+        fun `all three measured failures keep their reason verbatim`() {
+            // Trap 3: `timeout` is lower case where the other two are capitalised, and the
+            // //action: twin of the same failure says `Timeout.` - which is why the reason is a
+            // string and not an enum.
+            assertEquals(
+                PidTuneFailed("Bad heater id"),
+                MarlinRsDecoder.decode("PID Autotune failed! Bad heater id"),
+            )
+            assertEquals(
+                PidTuneFailed("Temperature too high"),
+                MarlinRsDecoder.decode("PID Autotune failed! Temperature too high"),
+            )
+            assertEquals(
+                PidTuneFailed("timeout"),
+                MarlinRsDecoder.decode("PID Autotune failed! timeout"),
+            )
+        }
+
+        @Test
+        fun `the completion notice keeps from below, which is not what Marlin's source says`() {
+            // Trap 2. Marlin writes "from above"; this build writes "from below" and the constants
+            // really are below it. Verbatim, so the wording survives.
+            val message = PidTuneFinished.decode(finished)!!.message
+            assertTrue(message.contains("from below")) { "lost the measured wording: $message" }
+            assertEquals(finished, PidTuneFinished.decode(finished)!!.encode())
+        }
+
+        @Test
+        fun `every type round-trips`() {
+            val values = listOf(
+                PidTuneStarted,
+                PidTuneCycle(23, 23, dec("199.69"), dec("209.37"), cycle = 1, of = 3),
+                PidTuneCycle(22, 22, dec("199.55"), dec("200.56"), dec("55.46"), dec("6.08")),
+                PidTuneCycle(22, 22, dec("199.55"), dec("200.56")),
+                PidTuneResult(dec("33.28"), dec("10.95"), dec("25.29")),
+                PidTuneFinished("Put the last Kp, Ki and Kd constants from below into Configuration.h"),
+                PidTuneFailed("Bad heater id"),
+                PidTuneFailed("timeout"),
+            )
+            for (value in values) {
+                assertEquals(value, MarlinRsDecoder.decode(value.encode())) {
+                    "round trip failed for " + value.encode()
+                }
+            }
+        }
+
+        @Test
+        fun `encode writes the bytes the firmware wrote`() {
+            assertEquals(gluedFirst,
+                PidTuneCycle(23, 23, dec("199.69"), dec("209.37"), cycle = 1, of = 3).encode())
+            assertEquals(lastCycle,
+                PidTuneCycle(22, 22, dec("199.55"), dec("200.56"), dec("55.46"), dec("6.08")).encode())
+            assertEquals(" Kp: 33.28 Ki: 10.95 Kd: 25.29",
+                PidTuneResult(dec("33.28"), dec("10.95"), dec("25.29")).encode())
+            assertEquals("PID Autotune start", PidTuneStarted.encode())
+            assertEquals("PID Autotune failed! timeout", PidTuneFailed("timeout").encode())
+        }
+
+        @Test
+        fun `the two deliberate non-decodes stay undecoded`() {
+            // ` Classic PID` names the tuning rule and has one observed value - Marlin's
+            // ` No overshoot` alternative needs a bed or chamber this build has not got (#180).
+            // The #define trio repeats the Kp: line verbatim: 33.28 / 10.95 / 25.29 in the C3 run
+            // and the same three again at the end of the C10 run.
+            for (line in listOf(" Classic PID", "#define DEFAULT_KP 33.28",
+                                "#define DEFAULT_KI 10.95", "#define DEFAULT_KD 25.29")) {
+                assertNull(PidTuneRsDecoder.decode(line)) { "should not decode: $line" }
+                assertNull(MarlinRsDecoder.decode(line)) { "should not decode: $line" }
+            }
+        }
+
+        @Test
+        fun `the autotune's own heater-state line is still a temperature report`() {
+            // ` bias:` and ` Kp:` share the leading blank of this line and nothing else. An
+            // autotune drives the heater without setting a target, hence /0.00 throughout.
+            val line = " T:200.00 /0.00 B:25.00 /0.00 @:0 B@:0"
+            assertTrue(MarlinRsDecoder.decode(line) is BareTemperatureRs) {
+                "not a temperature report: " + MarlinRsDecoder.decode(line)
+            }
+            assertNull(PidTuneRsDecoder.decode(line))
+        }
+
+        @Test
+        fun `the neighbours of an autotune keep their own types`() {
+            assertEquals(
+                SettingsValue("M301", "M301 P22.20 I1.08 D114.00"),
+                MarlinRsDecoder.decode("echo:  M301 P22.20 I1.08 D114.00"),
+            )
+            assertTrue(MarlinRsDecoder.decode("ok P15 B3") is OkRs<*>) {
+                "not an ok: " + MarlinRsDecoder.decode("ok P15 B3")
+            }
+            assertNull(PidTuneRsDecoder.decode("echo:  M301 P22.20 I1.08 D114.00"))
+            assertNull(PidTuneRsDecoder.decode("ok P15 B3"))
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = [
+            " bias: 23 d: 23 min: 199.69",
+            " bias: 23 d: 23 min: 199.69 max: 209.37 Ku: 55.46",
+            " bias: 23 d: 23 min: 199.69 max: 209.37 nonsense",
+            " bias: 23 d: 23 min: 199.69 max: 209.37//action:notification Heating...",
+            " bias: 23 d: 23 min: 199.69 max: 209.37//action:notification PID Cycles 1",
+            " bias: x d: 23 min: 199.69 max: 209.37",
+            " bias: 23 d: 23 min: 199. max: 209.37",
+            " Kp: 33.28 Ki: 10.95",
+            " Kp: 33.28 Ki: 10.95 Kd: 25.29 extra",
+            "PID Autotune",
+            "echo:PID Autotune start",
+            "",
+            "   ",
+        ])
+        fun `a line this family does not own decodes to absence and never throws`(line: String) {
+            assertNull(PidTuneRsDecoder.decode(line), "should not decode: $line")
+        }
+
+        @Test
+        fun `the leading blank is tolerated on the way in, measured on the way out`() {
+            // The three prose lines were measured with no leading blank and the cycle, result and
+            // ` Classic PID` lines with one, although Marlin's own language.h gives the whole family
+            // a leading space. Both spellings read to the same value; encode writes what arrived.
+            assertEquals(PidTuneStarted, PidTuneStarted.decode(" PID Autotune start"))
+            assertEquals(PidTuneFailed("timeout"), PidTuneFailed.decode(" PID Autotune failed! timeout"))
+            assertEquals(
+                PidTuneResult(dec("33.28"), dec("10.95"), dec("25.29")),
+                PidTuneResult.decode("Kp: 33.28 Ki: 10.95 Kd: 25.29"),
+            )
+            assertEquals("PID Autotune start", PidTuneStarted.decode(" PID Autotune start")!!.encode())
+        }
+    }
+
+    @Nested
     inner class TheWholeSet {
 
         private val examples: Map<String, GRs<*>> = mapOf(
@@ -854,6 +1075,21 @@ class MarlinRsTest {
             "echo:Unknown command: \"M9999\"" to UnknownCommand("M9999"),
             "echo:Switching to Binary Protocol" to BinaryModeSwitched,
             "ok" to SimpleOkRs,
+            "PID Autotune start" to PidTuneStarted,
+            " bias: 23 d: 23 min: 199.69 max: 209.37//action:notification PID Cycles 1/3" to
+                PidTuneCycle(23, 23, BigDecimal("199.69"), BigDecimal("209.37"), cycle = 1, of = 3),
+            " bias: 22 d: 22 min: 199.55 max: 200.56 Ku: 55.46 Tu: 6.08" to PidTuneCycle(
+                22, 22, BigDecimal("199.55"), BigDecimal("200.56"),
+                BigDecimal("55.46"), BigDecimal("6.08"),
+            ),
+            " Kp: 33.28 Ki: 10.95 Kd: 25.29" to
+                PidTuneResult(BigDecimal("33.28"), BigDecimal("10.95"), BigDecimal("25.29")),
+            "PID Autotune finished! Put the last Kp, Ki and Kd constants from below into Configuration.h" to
+                PidTuneFinished("Put the last Kp, Ki and Kd constants from below into Configuration.h"),
+            "PID Autotune failed! timeout" to PidTuneFailed("timeout"),
+            // The unglued half of trap 1: the same notice on a line of its own is an ActionRs, and
+            // the glued line above is not claimed by it.
+            "//action:notification PID Cycles 3/3" to ActionRs("notification", "PID Cycles 3/3"),
         )
 
         @Test
@@ -881,10 +1117,13 @@ class MarlinRsTest {
         }
 
         // Tiers 2 to 4 are not implemented, so these are absence rather than a wrong answer.
+        // `PID Autotune start` used to be on this list and is a PidTuneStarted now; the two lines
+        // of an autotune that are still absent are here on purpose, not by omission - see
+        // `PidTuneRs`' doc for the numbers that prove the #define trio is a duplicate.
         @ParameterizedTest
         @ValueSource(
             strings = [
-                "PID Autotune start", "Bilinear Leveling Grid:",
+                " Classic PID", "#define DEFAULT_KP 33.28", "Bilinear Leveling Grid:",
                 "Marlin 2.1.2", "  Free Memory: 2048  PlannerBufferBytes: 1232", "", "   ",
             ]
         )

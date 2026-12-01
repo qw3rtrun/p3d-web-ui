@@ -1657,6 +1657,66 @@ public final class MockPrinter implements AutoCloseable {
                 lines.add(ok());
             }
 
+            // M301 - hotend PID. Measured: it answers a bare ok, and the constants appear in the
+            // next M503 with the E word DROPPED, since the report describes hotend 0:
+            //
+            //   >> M301 E0 P33.28 I10.95 D25.29   << ok P15 B3
+            //   >> M503                           << echo:  M301 P33.28 I10.95 D25.29
+            //
+            // So it joins the setter family rather than the Unknown-command default it used to fall
+            // to - but with its own arm, because applySetting merges by letter and would otherwise
+            // leave an E0.00 word in a line the firmware never prints.
+            case "M301" -> {
+                var words = argument(command);
+                if (words.isEmpty()) {
+                    lines.add("  " + liveSettings.getOrDefault(word, word));
+                } else {
+                    applySetting(word, withoutExtruderWord(words));
+                }
+                lines.add(ok());
+            }
+
+            // M303 - PID autotune. Every line below is verbatim from PidAutotuneProbe against
+            // MarlinSim bugfix-2.1.x on 2026-11-30; see that probe's class doc for the full runs.
+            //
+            // Three measured properties this arm reproduces, each of which a test depends on:
+            //
+            //  1. The cycle line for cycles 1 and 2 has an //action:notification GLUED to it with no
+            //     newline - ` bias: 23 d: 23 min: 199.69 max: 209.37//action:notification PID Cycles
+            //     1/3`. One line, not two. It is reproduced exactly, because it is the hardest thing
+            //     in the family to decode and a mock that split it would hide a real defect.
+            //  2. From cycle 3 onward every cycle also emits ` Ku:`/` Tu:` on the bias line, then
+            //     ` Classic PID`, then ` Kp: ... Ki: ... Kd: ...` - established by the C10 run, which
+            //     emitted that triple eight times with converging values. So the rule is implemented
+            //     rather than the C3 shape being frozen.
+            //  3. A bad heater id answers TWO lines and no //action: at all, where the other refusals
+            //     carry notifications. Measured identically for E-1, E-2 and E5.
+            //
+            // The constants are the C3 run's final ones, and the #define triple repeats them because
+            // the firmware does - measured identical in both runs, which is why :gcode decodes only
+            // the ` Kp:` line.
+            //
+            // UNMEASURED and therefore not reproduced: a C1 or C2 run (whether a run shorter than
+            // three cycles emits a ` Kp:` line at all is unknown), M303's U1 and D flags, and a
+            // PIDTEMP-off build that would answer Unknown command. Nothing here invents them.
+            //
+            // Deterministic, as §4.3 requires: the whole burst is written at once with no thermal
+            // model and no delay. The 59 s a real C3 run took is not imitated - what is asserted is
+            // the shape and the ordering, not the timing.
+            case "M303" -> {
+                var heater = wordValue(command, 'E');
+                var cycles = wordValue(command, 'C');
+                if (autotuneRefusal != null) {
+                    lines.addAll(autotuneFailure(autotuneRefusal));
+                } else if (heater != null && (heater < 0 || heater >= extruderCount())) {
+                    // No notification line on this path - measured.
+                    lines.add("PID Autotune failed! Bad heater id");
+                } else {
+                    lines.addAll(autotuneRun(cycles == null ? 5 : cycles));
+                }
+                lines.add(ok());
+            }
+
             case "M110", "M22", "M83", "M84", "M104", "M140", "M155", "M106", "M107",
                  "G21", "G28", "G1", "G0", "G90", "G91" -> lines.add(ok());
             default -> {
@@ -1824,6 +1884,155 @@ public final class MockPrinter implements AutoCloseable {
     private static String argument(String command) {
         var space = command.indexOf(' ');
         return space < 0 ? "" : command.substring(space + 1).trim();
+    }
+
+    // ------------------------------------------------------------------- PID autotune, issue #178
+
+    /**
+     * The reason every {@code M303} is refused with, or null while this machine autotunes normally.
+     * Set by {@link #refuseAutotune(String)} before the machine is dialled; plain, because a test
+     * sets it on its own thread before the acceptor is reading.
+     */
+    private String autotuneRefusal;
+
+    /**
+     * Makes every later {@code M303} fail with one of the measured reasons.
+     *
+     * <p>Two were captured on 2026-11-30 and both are worth driving from a test: {@code Temperature
+     * too high}, which refuses the <em>current</em> temperature rather than the requested one
+     * ({@code S200} was refused at 230 C and the identical {@code S200} ran at 218 C), and
+     * {@code timeout}, whose lowercase spelling differs from its siblings and is what proves the
+     * reason is carried verbatim rather than through an enum.
+     *
+     * <p>{@code Bad heater id} is <strong>not</strong> set this way - it is reached by asking for a
+     * heater this machine does not have, which is the real cause and is what the bed row's deferral
+     * rests on (issue #180).
+     *
+     * @param reason the text behind {@code PID Autotune failed! }, exactly as the firmware writes it
+     */
+    public MockPrinter refuseAutotune(String reason) {
+        this.autotuneRefusal = reason;
+        return this;
+    }
+
+    /**
+     * A failed autotune: the notice, the refusal, and the two notifications around it.
+     *
+     * <p>Measured for {@code Temperature too high}; the notification's own wording capitalises and
+     * punctuates where the prose line does not - {@code Autotune failed! Temperature too high.}
+     * against {@code PID Autotune failed! Temperature too high} - so both spellings are reproduced
+     * rather than one being derived from the other.
+     */
+    private static List<String> autotuneFailure(String reason) {
+        var notice = Character.toUpperCase(reason.charAt(0)) + reason.substring(1);
+        return List.of(
+                "//action:notification PID Autotune",
+                "PID Autotune failed! " + reason,
+                "//action:notification Autotune failed! " + notice + ".",
+                "//action:notification MarlinSim Ready.");
+    }
+
+    /**
+     * One completed autotune, as the lines the firmware writes - see the {@code M303} arm in
+     * {@link #respond(String)} for what is measured and what is deliberately not reproduced.
+     *
+     * @param cycles the {@code C} word, echoed in the notifications and deciding how many cycle
+     *               lines are written
+     */
+    private static List<String> autotuneRun(int cycles) {
+        var lines = new ArrayList<String>();
+        lines.add("//action:notification PID Autotune");
+        // No leading blank on the three prose lines, and one on ` bias:`/` Classic PID`/` Kp:` -
+        // measured, and the asymmetry is the firmware's: Marlin composes "PID Autotune" + " start"
+        // with SERIAL_ECHOPGM, while STR_BIAS and STR_KP each begin with their own space.
+        lines.add("PID Autotune start");
+        lines.add("//action:notification Heating...");
+        lines.add("//action:notification PID Cycles 0/" + cycles);
+        for (var cycle = 1; cycle <= cycles; cycle++) {
+            var notification = "//action:notification PID Cycles " + cycle + "/" + cycles;
+            if (cycle < 3) {
+                // Glued, with no newline between the two - measured. See property 1 in the arm.
+                // The two differ as the C3 capture's do: the first cycle's maximum is the overshoot
+                // of the initial climb (209.37), the second's has settled (200.56). Identical
+                // values here would let a host that dropped one of them pass.
+                lines.add(cycle == 1
+                        ? " bias: 23 d: 23 min: 199.69 max: 209.37" + notification
+                        : " bias: 22 d: 22 min: 199.63 max: 200.56" + notification);
+                continue;
+            }
+            lines.add(" bias: 22 d: 22 min: 199.55 max: 200.56 Ku: 55.46 Tu: 6.08");
+            lines.add(" Classic PID");
+            lines.add(" Kp: 33.28 Ki: 10.95 Kd: 25.29");
+            lines.add(notification);
+        }
+        // "from below", not Marlin's documented "from above" - this build says below, and the
+        // constants genuinely are below it. Not corrected to match the documentation.
+        lines.add("PID Autotune finished! Put the last Kp, Ki and Kd constants from below into"
+                + " Configuration.h");
+        lines.add("//action:notification PID tuning done");
+        lines.add("#define DEFAULT_KP 33.28");
+        lines.add("#define DEFAULT_KI 10.95");
+        lines.add("#define DEFAULT_KD 25.29");
+        lines.add("//action:notification MarlinSim Ready.");
+        return lines;
+    }
+
+    /** The constants a completed run reports here, which is what a test may then apply. */
+    public static final String AUTOTUNE_KP = "33.28";
+
+    public static final String AUTOTUNE_KI = "10.95";
+
+    public static final String AUTOTUNE_KD = "25.29";
+
+    /** This machine's {@code EXTRUDER_COUNT}, which is what decides a valid {@code M303 E} index. */
+    private int extruderCount() {
+        var firmware = profile.firmware();
+        if (firmware == null) {
+            return 1;
+        }
+        var at = firmware.indexOf("EXTRUDER_COUNT:");
+        if (at < 0) {
+            return 1;
+        }
+        var from = at + "EXTRUDER_COUNT:".length();
+        var i = from;
+        while (i < firmware.length() && Character.isDigit(firmware.charAt(i))) {
+            i++;
+        }
+        return i == from ? 1 : Integer.parseInt(firmware.substring(from, i));
+    }
+
+    /** One signed integer word out of a command - {@code E-1} out of {@code M303 E-1 C3 S60}. */
+    private static Integer wordValue(String command, char letter) {
+        for (var token : argument(command).split(" ")) {
+            if (token.length() < 2 || token.charAt(0) != letter) {
+                continue;
+            }
+            try {
+                return Integer.valueOf(new java.math.BigDecimal(token.substring(1)).intValue());
+            } catch (NumberFormatException notANumber) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The words of an {@code M301} without its {@code E} selector, which the firmware's own report
+     * drops - see the {@code M301} arm in {@link #respond(String)}.
+     */
+    private static String withoutExtruderWord(String words) {
+        var kept = new StringBuilder();
+        for (var token : words.split(" ")) {
+            if (token.isEmpty() || token.charAt(0) == 'E') {
+                continue;
+            }
+            if (!kept.isEmpty()) {
+                kept.append(' ');
+            }
+            kept.append(token);
+        }
+        return kept.toString();
     }
 
     // ----------------------------------------------------------------- the settings, observable

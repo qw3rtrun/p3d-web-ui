@@ -439,6 +439,50 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- No extension required: the server adds a printable one if missing, since M20 lists nothing
+         else; the name actually used comes back with the first progress event. -->
+    <div v-if="mayControl" class="row align-items-end pb-3 border-bottom mb-3">
+      <div class="col-md-6">
+        <!-- Not "to the card": where it ends up is the third checkbox's business. -->
+        <label for="storage-upload" class="form-label mb-1">Upload a file</label>
+        <input id="storage-upload" type="file" class="form-control form-control-sm"
+               accept=".gcode,.gco,.g" :disabled="!canAct" @change="choose"/>
+      </div>
+      <!-- Each title hangs on the wrapper, not the input: a disabled control fires no events, the
+           same reason the monitor page's dead tab wraps its anchor. Native rather than a Bootstrap
+           tooltip, since startTheme() constructs those once before any island has rendered. -->
+      <div class="col-auto">
+        <div class="d-flex flex-wrap gap-3">
+          <div class="form-check mb-2"
+               :title="mayUseBinary ? undefined
+                       : 'Unavailable: this firmware did not report BINARY_FILE_TRANSFER.'">
+            <input id="storage-binary" v-model="binary" class="form-check-input" type="checkbox"
+                   :disabled="!canAct || !mayUseBinary"/>
+            <label class="form-check-label" for="storage-binary">Binary Transfer</label>
+          </div>
+          <!-- Not gated on the binary capability, though it only changes a binary transfer: the
+               tooltip says which, since a label that fits in the space cannot. -->
+          <div class="form-check mb-2"
+               title="A binary transfer copies the file byte for byte unless this is ticked. An ASCII transfer leaves comments out either way.">
+            <input id="storage-trim" v-model="trim" class="form-check-input" type="checkbox"
+                   :disabled="!canAct"/>
+            <label class="form-check-label" for="storage-trim">Trim GCode</label>
+          </div>
+          <div class="form-check mb-2"
+               title="Unticked, the file is only kept on the server - Transfer to Printer in the table below puts it on the card whenever the machine is free.">
+            <input id="storage-to-card" v-model="toCard" class="form-check-input" type="checkbox"
+                   :disabled="!canAct"/>
+            <label class="form-check-label" for="storage-to-card">Send to card now</label>
+          </div>
+        </div>
+      </div>
+      <div class="col-auto">
+        <button type="button" class="btn btn-sm btn-primary text-white"
+                :disabled="!canAct || !chosen" @click="send()">Upload
+        </button>
+      </div>
+    </div>
+
     <div v-if="failure" class="alert alert-warning py-2" role="alert">{{ failure }}</div>
 
     <!-- Nothing to call stale before anything is known about the card. -->
@@ -639,48 +683,5 @@ onUnmounted(() => {
       </table>
     </div>
 
-    <!-- No extension required: the server adds a printable one if missing, since M20 lists nothing
-         else; the name actually used comes back with the first progress event. -->
-    <div v-if="mayControl" class="row align-items-end pt-3 border-top">
-      <div class="col-md-6">
-        <!-- Not "to the card": where it ends up is the third checkbox's business. -->
-        <label for="storage-upload" class="form-label mb-1">Upload a file</label>
-        <input id="storage-upload" type="file" class="form-control form-control-sm"
-               accept=".gcode,.gco,.g" :disabled="!canAct" @change="choose"/>
-      </div>
-      <!-- Each title hangs on the wrapper, not the input: a disabled control fires no events, the
-           same reason the monitor page's dead tab wraps its anchor. Native rather than a Bootstrap
-           tooltip, since startTheme() constructs those once before any island has rendered. -->
-      <div class="col-auto">
-        <div class="d-flex flex-wrap gap-3">
-          <div class="form-check mb-2"
-               :title="mayUseBinary ? undefined
-                       : 'Unavailable: this firmware did not report BINARY_FILE_TRANSFER.'">
-            <input id="storage-binary" v-model="binary" class="form-check-input" type="checkbox"
-                   :disabled="!canAct || !mayUseBinary"/>
-            <label class="form-check-label" for="storage-binary">Binary Transfer</label>
-          </div>
-          <!-- Not gated on the binary capability, though it only changes a binary transfer: the
-               tooltip says which, since a label that fits in the space cannot. -->
-          <div class="form-check mb-2"
-               title="A binary transfer copies the file byte for byte unless this is ticked. An ASCII transfer leaves comments out either way.">
-            <input id="storage-trim" v-model="trim" class="form-check-input" type="checkbox"
-                   :disabled="!canAct"/>
-            <label class="form-check-label" for="storage-trim">Trim GCode</label>
-          </div>
-          <div class="form-check mb-2"
-               title="Unticked, the file is only kept on the server - Transfer to Printer in the table above puts it on the card whenever the machine is free.">
-            <input id="storage-to-card" v-model="toCard" class="form-check-input" type="checkbox"
-                   :disabled="!canAct"/>
-            <label class="form-check-label" for="storage-to-card">Send to card now</label>
-          </div>
-        </div>
-      </div>
-      <div class="col-auto">
-        <button type="button" class="btn btn-sm btn-primary text-white"
-                :disabled="!canAct || !chosen" @click="send()">Upload
-        </button>
-      </div>
-    </div>
   </div>
 </template>

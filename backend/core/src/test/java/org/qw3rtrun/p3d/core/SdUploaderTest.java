@@ -445,13 +445,13 @@ class SdUploaderTest {
 
         static OneFile of(String name, String content) {
             var bytes = content.getBytes(StandardCharsets.UTF_8);
-            return new OneFile(new GcodeFile(UUID.randomUUID(), name, "hash", bytes.length,
+            return new OneFile(new GcodeFile(UUID.randomUUID(), name, null, "hash", bytes.length,
                     0, LocalDateTime.now(), null), bytes);
         }
 
         /** A record claiming {@code sizeBytes} without holding that many - what the ceiling is checked against. */
         static OneFile claiming(String name, long sizeBytes) {
-            return new OneFile(new GcodeFile(UUID.randomUUID(), name, "hash", sizeBytes,
+            return new OneFile(new GcodeFile(UUID.randomUUID(), name, null, "hash", sizeBytes,
                     0, LocalDateTime.now(), null), new byte[0]);
         }
 

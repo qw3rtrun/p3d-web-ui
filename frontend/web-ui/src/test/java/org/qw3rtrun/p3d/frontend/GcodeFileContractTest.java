@@ -35,14 +35,18 @@ class GcodeFileContractTest {
     private final ObjectMapper mapper = JsonMapper.builder().build();
 
     private static GcodeFile file(SliceInfo slice) {
-        return new GcodeFile(UUID.randomUUID(), "benchy.gcode", "a".repeat(64),
+        return file(null, slice);
+    }
+
+    private static GcodeFile file(String shortName, SliceInfo slice) {
+        return new GcodeFile(UUID.randomUUID(), "benchy.gcode", shortName, "a".repeat(64),
                 2_847_561L, 73_204L, LocalDateTime.of(2026, 11, 2, 16, 45, 26), slice);
     }
 
-    // The seven components, under the names the browser's GcodeFile declares. sizeBytes is the
+    // The eight components, under the names the browser's GcodeFile declares. sizeBytes is the
     // denominator an SD transfer's progress bar divides by; slice is the field that was missing.
     @Test
-    void aStoredFileCarriesAllSevenOfItsComponents() {
+    void aStoredFileCarriesAllEightOfItsComponents() {
         var payload = mapper.readTree(mapper.writeValueAsString(file(SliceInfo.unknown())));
 
         assertEquals("benchy.gcode", payload.get("name").asString());
@@ -53,6 +57,27 @@ class GcodeFileContractTest {
         assertTrue(payload.get("uploadedAt").asString().startsWith("2026-11-02T"),
                 "a timestamp as an ISO string, not an array of numbers");
         assertTrue(payload.has("slice"), "what the slicer said reaches the browser at all");
+        assertTrue(payload.has("shortName"), "the other name this file goes by, on a card");
+    }
+
+    // The field is present and null rather than absent, so a page matching a stored file against an
+    // M20 listing reads one shape either way. Null is "never generated", not "the name fits": a
+    // name is recorded only when a machine without Cap:LFN_WRITE has actually needed one.
+    @Test
+    void theCardNameIsNullUntilOneHasBeenGenerated() {
+        var payload = mapper.readTree(mapper.writeValueAsString(file(SliceInfo.unknown())));
+
+        assertTrue(payload.has("shortName"), "present, so the browser need not treat it as optional");
+        assertTrue(payload.get("shortName").isNull());
+    }
+
+    @Test
+    void aGeneratedCardNameTravelsAsItWasRecorded() {
+        var payload = mapper.readTree(mapper.writeValueAsString(
+                file("BENC~A1F.GCO", SliceInfo.unknown())));
+
+        assertEquals("BENC~A1F.GCO", payload.get("shortName").asString(),
+                "upper case and un-truncated - this is what M20 lists it as");
     }
 
     // ;TIME:3661 and ;Filament used: 1.2345m in the file become 3661 and 1234.5000 here. The length

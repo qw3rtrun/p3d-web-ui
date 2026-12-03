@@ -5,6 +5,7 @@ import {files as fileStore, printer, RequestFailed, watchPrinter, type Subscript
 import type {EventMessage, FarmRole, GcodeFile, SdFile, SdFileList, SdUploadProgressed} from '../api/types'
 import {clock, estimate, fileSize, filamentUsed, sliceDetail, transferRate} from '../format'
 import {useSessionScope} from '../session'
+import {groupStorage} from '../storage'
 import PreviousSession from './PreviousSession.vue'
 
 /**
@@ -21,6 +22,12 @@ import PreviousSession from './PreviousSession.vue'
  * one produces nothing, not a short list), distinct from an empty array, which is a card with
  * nothing printable - rendering both as the same empty table would claim knowledge nobody has. The
  * same distinction applies to the server's own file store (`storedKnown`) below it.
+ *
+ * Two stores, one table: a stored file and the card's entry for it are the same file, so they are one
+ * row - the card's own Print and Delete beside the slicer summary only the server has - and a card
+ * entry nothing stored accounts for is listed separately as untracked. `storage.ts` owns which is
+ * which (both names, since a machine without `Cap:LFN_WRITE` lists the short one) and the invariant
+ * that every card entry appears exactly once across the two tables.
  *
  * Uploading is two requests: `/api-files` takes the bytes first, so the same stored file can reach a
  * second machine without a second upload, and the second request only names the result to the card.
@@ -90,11 +97,24 @@ const waitingForList = ref(false)
 // Named rather than reached through a nullable in the template.
 const unknownContents = computed(() => listed.value === null && !waitingForList.value)
 const emptyCard = computed(() => listed.value !== null && listed.value.length === 0)
-const onTheCard = computed<SdFile[]>(() => listed.value ?? [])
 
 // What the server holds, a different store from the card above it - see the class doc above.
 const stored = ref<GcodeFile[]>([])
 const storedKnown = ref(false)
+
+// Nothing to match against until a real listing has arrived. `release()` drops the listing with the
+// card, so an absent card is already a null listing - said again here because the grouping's claim
+// ("this file is on the card") must not outlive the card by so much as a render.
+const cardListing = computed<SdFile[] | null>(() => card.value === 'absent' ? null : listed.value)
+
+// One row per stored file, carrying the card entry that is the same file where there is one; plus
+// the card entries no stored file accounted for. See `storage.ts`.
+const groups = computed(() => groupStorage(stored.value, cardListing.value))
+const rows = computed(() => groups.value.rows)
+
+// Only once both halves are known: with the server's own files still arriving, every card entry
+// would momentarily look untracked.
+const untracked = computed(() => storedKnown.value ? groups.value.untracked : [])
 
 const upload = ref<SdUploadProgressed | null>(null)
 const chosen = ref<File | null>(null)
@@ -490,55 +510,29 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- Nothing is known about the card yet, or there is none in the slot. -->
+    <!-- What the card has to contribute to the table below: nothing, nothing yet, or nothing
+         printable. The three say different things and have to keep saying them - see the class doc.
+         None of them stops the table rendering now, since the server's own files are still there. -->
     <p v-if="card === 'absent'" class="text-muted">
       No card is mounted. Insert one and press Mount.
     </p>
-
-    <template v-else>
-      <p v-if="waitingForList" class="text-muted">Reading the card…</p>
-      <p v-else-if="unknownContents" class="text-muted">
-        The card's contents are unknown - nothing answered the last listing.
-      </p>
-      <p v-else-if="emptyCard" class="text-muted">
-        There is nothing printable on this card.
-      </p>
-
-      <table v-else class="table table-sm align-middle">
-        <thead>
-        <tr>
-          <th scope="col">Name</th>
-          <th scope="col">Size</th>
-          <th scope="col" class="text-end"></th>
-        </tr>
-        </thead>
-        <tbody>
-        <tr v-for="file in onTheCard" :key="file.name">
-          <td>{{ file.name }}</td>
-          <td class="text-muted">{{ fileSize(file.size) }}</td>
-          <td class="text-end">
-            <div v-if="mayControl" class="btn-group btn-group-sm">
-              <button type="button" class="btn btn-outline-primary"
-                      :disabled="!canAct" @click="print(file.name)">Print
-              </button>
-              <button type="button" class="btn btn-outline-danger"
-                      :disabled="!canAct" @click="remove(file.name)">Delete
-              </button>
-            </div>
-          </td>
-        </tr>
-        </tbody>
-      </table>
-    </template>
+    <p v-else-if="waitingForList" class="text-muted">Reading the card…</p>
+    <p v-else-if="unknownContents" class="text-muted">
+      The card's contents are unknown - nothing answered the last listing.
+    </p>
+    <p v-else-if="emptyCard" class="text-muted">
+      There is nothing printable on this card.
+    </p>
 
     <!-- The one place a GcodeFile is shown, so where what the slicer said belongs: estimated time
          and filament earn columns, since those are what somebody picking a file actually compares;
          slicer name and layer height are detail and ride in the row's title. A file with nothing
          read says "not stated", not "0 min" (which would claim the print is instant). -->
     <div class="pt-3 border-top">
-      <h5 class="mb-1">On the server</h5>
+      <h5 class="mb-1">Files</h5>
       <p class="text-muted small">
-        Stored once and sendable to any machine - a file here needs no second upload.
+        Stored once and sendable to any machine - a file here needs no second upload. One that is
+        already on the card is a single row, printable where it sits.
       </p>
 
       <p v-if="!storedKnown" class="text-muted">Reading the server's files…</p>
@@ -557,22 +551,88 @@ onUnmounted(() => {
         </tr>
         </thead>
         <tbody>
-        <tr v-for="file in stored" :key="file.id" :title="sliceDetail(file.slice)">
-          <td>{{ file.name }}</td>
-          <td class="text-muted">{{ fileSize(file.sizeBytes) }}</td>
-          <td :class="file.slice.estimatedSeconds === null ? 'text-muted fst-italic' : ''">
-            {{ estimate(file.slice) }}
+        <tr v-for="row in rows" :key="row.stored.id" :title="sliceDetail(row.stored.slice)">
+          <td>
+            {{ row.stored.name }}
+            <!-- The badge and not the buttons is what tells a viewer which files are on the card:
+                 `mayControl` is false for them, so the whole action cell is empty. -->
+            <span v-if="row.card" class="badge bg-light text-dark ms-1"
+                  :title="row.card.name === row.stored.name
+                          ? 'This file is on the card.'
+                          : `On the card as ${row.card.name} - this firmware lists DOS 8.3 names, so that is what the card calls it.`">
+              on card
+            </span>
           </td>
-          <td :class="file.slice.filamentMillimetres === null ? 'text-muted fst-italic' : ''">
-            {{ filamentUsed(file.slice) }}
+          <td class="text-muted">
+            {{ fileSize(row.stored.sizeBytes) }}
+            <!-- An ASCII transfer leaves comments out and a trimmed binary one does too, so the copy
+                 on the card is routinely smaller - and one much smaller than this is a transfer that
+                 did not finish. Both numbers were readable when these were two tables. -->
+            <span v-if="row.card && row.card.size !== row.stored.sizeBytes">
+              ({{ fileSize(row.card.size) }} on the card)
+            </span>
+          </td>
+          <td :class="row.stored.slice.estimatedSeconds === null ? 'text-muted fst-italic' : ''">
+            {{ estimate(row.stored.slice) }}
+          </td>
+          <td :class="row.stored.slice.filamentMillimetres === null ? 'text-muted fst-italic' : ''">
+            {{ filamentUsed(row.stored.slice) }}
           </td>
           <td class="text-end">
+            <!-- Both of these act on the card, by the name the card gave rather than the stored one
+                 - see `SdFile`'s own doc for why those differ. -->
+            <div v-if="mayControl && row.card" class="btn-group btn-group-sm">
+              <button type="button" class="btn btn-outline-primary"
+                      :disabled="!canAct" @click="print(row.card.name)">Print
+              </button>
+              <button type="button" class="btn btn-outline-danger"
+                      :disabled="!canAct" @click="remove(row.card.name)">Delete
+              </button>
+            </div>
             <!-- There is nowhere to send it with no card in the slot, so the control says so. -->
-            <button v-if="mayControl" type="button" class="btn btn-sm btn-outline-primary"
+            <button v-else-if="mayControl" type="button" class="btn btn-sm btn-outline-primary"
                     :disabled="!canAct || card === 'absent'"
                     :title="card === 'absent' ? 'Mount a card first.' : 'Write this file to the card'"
-                    @click="sendStored(file)">Send to card
+                    @click="sendStored(row.stored)">Transfer to Printer
             </button>
+          </td>
+        </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Only when there is something in it: a card nobody has listed yet has nothing to put here,
+         and an empty section would read as "and nothing else is on the card", which is exactly the
+         claim this tab is careful never to make. The card's own row shape, unchanged, since there is
+         no stored file behind these to read a slicer summary from. -->
+    <div v-if="untracked.length > 0" class="pt-3 border-top">
+      <h5 class="mb-1">Untracked files</h5>
+      <p class="text-muted small">
+        On the card, but not in the server's store - put there by another host, by the machine's own
+        screen, or stored here once and deleted since.
+      </p>
+
+      <table class="table table-sm align-middle">
+        <thead>
+        <tr>
+          <th scope="col">Name</th>
+          <th scope="col">Size</th>
+          <th scope="col" class="text-end"></th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr v-for="file in untracked" :key="file.name">
+          <td>{{ file.name }}</td>
+          <td class="text-muted">{{ fileSize(file.size) }}</td>
+          <td class="text-end">
+            <div v-if="mayControl" class="btn-group btn-group-sm">
+              <button type="button" class="btn btn-outline-primary"
+                      :disabled="!canAct" @click="print(file.name)">Print
+              </button>
+              <button type="button" class="btn btn-outline-danger"
+                      :disabled="!canAct" @click="remove(file.name)">Delete
+              </button>
+            </div>
           </td>
         </tr>
         </tbody>
@@ -609,7 +669,7 @@ onUnmounted(() => {
             <label class="form-check-label" for="storage-trim">Trim GCode</label>
           </div>
           <div class="form-check mb-2"
-               title="Unticked, the file is only kept on the server - send it to the card from the table above whenever the machine is free.">
+               title="Unticked, the file is only kept on the server - Transfer to Printer in the table above puts it on the card whenever the machine is free.">
             <input id="storage-to-card" v-model="toCard" class="form-check-input" type="checkbox"
                    :disabled="!canAct"/>
             <label class="form-check-label" for="storage-to-card">Send to card now</label>

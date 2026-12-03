@@ -47,6 +47,81 @@
             <div th:replace="spec::discovered_card(${discovered})"></div>
         </div>
     </div>
+
+    <!-- Issue #181. Written inline rather than as a spec:: fragment on purpose: the two fragments
+         there exist because the add and the edit page share them, and nothing shares this one - a
+         machine that has not been registered yet has no key, so add.html must not show this panel.
+         Full width because a key and a URL side by side in a 5-column card wrap into nonsense. -->
+    <div class="row">
+        <div class="col-md-12 grid-margin stretch-card">
+            <div class="card">
+                <div class="card-body">
+                    <h4 class="card-title">Slicer upload</h4>
+
+                    <!-- `${param.x}` is an empty list when absent, not null, and Thymeleaf reads
+                         that as true - emptiness has to be checked explicitly. -->
+                    <div class="alert alert-warning" role="alert"
+                         th:if="${not #lists.isEmpty(param.keyRotated)}">
+                        This machine has a new upload key. Any slicer profile still holding the old
+                        one will be refused until you paste this one in.
+                    </div>
+
+                    <p class="card-description">
+                        PrusaSlicer, OrcaSlicer and Cura can upload straight to this machine over
+                        this farm's OctoPrint emulation. Nothing in the URL names a printer - the key
+                        is what chooses it, so a profile for any machine on this farm differs only by
+                        the key below.
+                    </p>
+
+                    <div class="form-group">
+                        <label for="slicer_url">Host or URL</label>
+                        <input type="text" id="slicer_url" class="form-control font-monospace"
+                               readonly onclick="this.select()" th:value="${slicerUrl}"/>
+                        <small class="form-text text-muted">
+                            Goes in the <em>Hostname, IP or URL</em> field of a PrusaSlicer or
+                            OrcaSlicer <em>Physical Printer</em> with host type OctoPrint, or Cura's
+                            OctoPrint connection. Keep the <code>/octoprint</code> suffix - uploads
+                            land on <code>/octoprint/api/files/local</code>.
+                            This is the address <em>you</em> reached this page on; a slicer elsewhere
+                            on the network needs whatever address reaches this UI from there, since
+                            the server does not know its own externally-reachable name.
+                        </small>
+                    </div>
+
+                    <div class="form-group" th:if="${apiKey != null}">
+                        <label for="slicer_key">API key</label>
+                        <input type="text" id="slicer_key" class="form-control font-monospace"
+                               readonly onclick="this.select()" th:value="${apiKey}"/>
+                        <small class="form-text text-muted">
+                            Sent as the <code>X-Api-Key</code> header. Treat it as a password:
+                            holding it is enough to upload a file and start a print on this machine.
+                        </small>
+                    </div>
+                    <p class="text-muted" th:if="${apiKey == null}">
+                        This machine has no upload key stored, so no slicer can reach it. Generate
+                        one below.
+                    </p>
+
+                    <!-- A plain form with the hidden CSRF field by hand, like every other form on
+                         this page: WebFlux has no RequestDataValueProcessor to add it.
+                         The confirm() is the only script on this page. Rotating a key breaks every
+                         slicer profile holding the old one the moment it is pressed, and a bare
+                         button one click away from that is a trap; with scripting off the
+                         confirmation is what is lost, not the rotation. -->
+                    <form method="post"
+                          th:action="@{'/printers/' + ${uuid} + '/upload-key/regenerate'}"
+                          onsubmit="return confirm('Replace the upload key for this machine? Every slicer profile holding the old key stops working until the new one is pasted in.')">
+                        <input type="hidden" th:if="${_csrf != null}"
+                               th:name="${_csrf.parameterName}" th:value="${_csrf.token}"/>
+                        <button type="submit" class="btn btn-warning"
+                                th:text="${apiKey == null} ? 'Generate a key' : 'Regenerate key'">
+                            Regenerate key
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
 </div>
 
 </body>

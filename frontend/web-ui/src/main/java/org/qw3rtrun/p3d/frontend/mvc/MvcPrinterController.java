@@ -9,6 +9,7 @@ import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.model.MachineSpec;
 import org.qw3rtrun.p3d.api.service.MachineManagementService;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -16,6 +17,7 @@ import org.springframework.web.bind.annotation.ModelAttribute;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.util.UriComponentsBuilder;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
@@ -41,6 +43,15 @@ import java.util.stream.Stream;
  * itself 404 reads as a save that worked. The page also puts a declared and a discovered half side by
  * side (plan item B4): the form writes the declared half, the discovered half is read-only, so a
  * reader can see a machine reporting one extruder against two declared.
+ *
+ * <p><strong>The edit page is also the one page in this application that shows a credential</strong>
+ * - a machine's slicer upload key (issue #181), read here through
+ * {@link MachineManagementService#apiKey} rather than fetched by the browser from
+ * {@code GET /api-manager/{uuid}/api-key}. Both are {@code ADMIN} -
+ * {@code SecurityConfiguration} guards that endpoint explicitly and this page through its
+ * {@code ADMIN_PAGES} - so the choice is one of style, and a server-rendered read is this page's
+ * style: it has no island, no bundle of its own and nothing on it that keeps changing.
+ * {@link #regenerateUploadKey} is the only write, and it is a plain form POST for the same reason.
  */
 @Controller()
 @RequiredArgsConstructor
@@ -79,18 +90,70 @@ public class MvcPrinterController {
     }
 
     @GetMapping("/printers/{uuid}/edit.html")
-    public Mono<String> edit(@PathVariable UUID uuid, Model model) {
-        return Mono.fromSupplier(() -> manager.fetch(uuid)
+    public Mono<String> edit(@PathVariable UUID uuid, Model model, ServerHttpRequest request) {
+        return Mono.fromSupplier(() -> new Edited(manager.fetch(uuid)
                         .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
-                                "the farm has no machine " + uuid)))
+                                "the farm has no machine " + uuid)),
+                        manager.apiKey(uuid).orElse(null)))
                 .subscribeOn(Schedulers.boundedElastic())
-                .doOnNext(machine -> {
-                    model.addAttribute("machine", MachineInfo.of(machine));
-                    model.addAttribute("discovered", machine.profile());
+                .doOnNext(edited -> {
+                    model.addAttribute("machine", MachineInfo.of(edited.machine()));
+                    model.addAttribute("discovered", edited.machine().profile());
                     model.addAttribute("uuid", uuid);
+                    model.addAttribute("apiKey", edited.apiKey());
+                    model.addAttribute("slicerUrl", slicerUrl(request));
                 })
                 .then(printers().doOnNext(printers -> model.addAttribute("printers", printers)))
                 .thenReturn("edit.html");
+    }
+
+    /** Two reads, one hop off the loop - {@code apiKey} is null when the row carries no key. */
+    private record Edited(Descriptor machine, String apiKey) {
+    }
+
+    /**
+     * What a slicer profile has to be pointed at, built from the address this administrator used to
+     * reach this page.
+     *
+     * <p><strong>The application does not know its own externally-reachable address</strong> and
+     * nothing here invents one: {@code ConnectionDetails} on a {@link Descriptor} is the
+     * <em>printer's</em> host and port on the local network, not this web application's. What the
+     * request does carry is the authority the browser dialled, which is by definition an address
+     * that reaches this UI from where the person asking is sitting - so that is what the page
+     * suggests, and the page says as much beside it rather than presenting it as the farm's name. A
+     * slicer on another network still needs whatever address works from there.
+     *
+     * <p>Read from {@code getURI()}, which WebFlux resolves from the {@code Host} header. Forwarded
+     * headers are deliberately not consulted: {@code ForwardedHeaderTransformer} is not registered,
+     * so an {@code X-Forwarded-Host} a proxy sets would be ignored here exactly as it is everywhere
+     * else in this application - one behaviour rather than two.
+     */
+    private static String slicerUrl(ServerHttpRequest request) {
+        return UriComponentsBuilder.fromUri(request.getURI())
+                // No fragment to clear: a browser never sends one.
+                .replacePath("/octoprint").replaceQuery(null)
+                .build().toUriString();
+    }
+
+    /**
+     * Rotates one machine's slicer upload key - issue #181, and the edit page's second write.
+     *
+     * <p><strong>The new key is deliberately dropped here rather than carried in the redirect.</strong>
+     * A query string lands in the browser's history, in the {@code Referer} of whatever the page
+     * loads next and in every access log between here and the browser; the {@code GET} that follows
+     * reads the stored key anyway, so the administrator sees the new one with nothing written down on
+     * the way. {@code ?keyRotated} says only that something changed.
+     *
+     * <p>A 404 for an id the farm no longer holds, for {@link #postEdit}'s reason: redirecting to a
+     * page that will itself 404 reads as a rotation that worked.
+     */
+    @PostMapping("/printers/{uuid}/upload-key/regenerate")
+    public Mono<String> regenerateUploadKey(@PathVariable UUID uuid) {
+        return Mono.fromSupplier(() -> manager.regenerateApiKey(uuid)
+                        .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                                "the farm has no machine " + uuid)))
+                .subscribeOn(Schedulers.boundedElastic())
+                .thenReturn("redirect:/printers/" + uuid + "/edit.html?keyRotated");
     }
 
     @PostMapping("/printers/{uuid}/edit.html")

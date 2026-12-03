@@ -65,8 +65,19 @@ public class SecurityConfiguration {
     /** Reading the farm: the dashboard, the monitor page, and every stream and query behind them. */
     private static final String[] READ_PAGES = {"/", "/index.html", "/dashboard.html", "/printers/*"};
 
-    /** Changing what the farm *is*: registering a machine, and the pages that do it. */
-    private static final String[] ADMIN_PAGES = {"/printers/add.html", "/printers/*/edit.html"};
+    /**
+     * Changing what the farm *is*: registering a machine, and the pages and form posts that do it.
+     *
+     * <p>The last entry is the edit page's "Slicer upload" panel rotating a machine's key (#181), and
+     * it has to be named here rather than left to be covered by the page beside it: {@code *} does not
+     * span a separator, so {@code /printers/*}{@code /edit.html} does not reach it, and a path nobody
+     * states falls through to {@code anyExchange().authenticated()} - which every signed-in viewer
+     * satisfies. Rotating a key is not a read, and a viewer able to rotate one could break every
+     * slicer profile on the farm. Asserted both ways in {@code SlicerUploadPanelTest}.
+     */
+    private static final String[] ADMIN_PAGES = {
+            "/printers/add.html", "/printers/*/edit.html", "/printers/*/upload-key/regenerate"
+    };
 
     /**
      * Where the OctoPrint emulation answers - issue #181. The chain is claimed before the endpoints

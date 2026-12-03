@@ -106,7 +106,7 @@ public class GcodeFileEntity {
 
     /** This row as the record that leaves the module. An entity never does. */
     public GcodeFile describe() {
-        return new GcodeFile(id, name, contentHash, sizeBytes, lineCount, uploadedAt,
+        return new GcodeFile(id, name, shortName, contentHash, sizeBytes, lineCount, uploadedAt,
                 new SliceInfo(slicer, estimatedSeconds, filamentMillimetres, layerHeight));
     }
 }

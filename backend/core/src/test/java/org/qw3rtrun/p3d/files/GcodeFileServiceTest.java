@@ -171,6 +171,30 @@ class GcodeFileServiceTest {
         }
     }
 
+    // null until a machine without Cap:LFN_WRITE has needed one, which is most rows for ever.
+    @Test
+    void aFileThatHasNeverNeededAShortNameDescribesWithoutOne() {
+        var stored = store("no-short-name.gcode", contentOf("90"));
+
+        assertNull(stored.shortName(), "nothing has generated one yet");
+        assertNull(files.fetch(stored.id()).orElseThrow().shortName());
+    }
+
+    // the column is loaded on every fetch anyway, so what is under test is that describe() hands it
+    // out - a page matching a stored file against an M20 listing has only this to match on.
+    @Test
+    void aRecordedShortNameReachesEveryWayTheRowIsRead() {
+        var stored = store("a_very_long_benchy_name.gcode", contentOf("91"));
+
+        files.rememberShortName(stored.id(), "AVER~A1F.GCO");
+
+        assertEquals("AVER~A1F.GCO", files.fetch(stored.id()).orElseThrow().shortName());
+        try (Stream<GcodeFile> all = files.fetchAll()) {
+            assertEquals("AVER~A1F.GCO", all.filter(f -> f.id().equals(stored.id()))
+                    .findFirst().orElseThrow().shortName(), "and in the listing, not only by id");
+        }
+    }
+
     // a row pointing at content the store does not hold would be a file that lists fine and fails
     // when a print starts.
     @Test

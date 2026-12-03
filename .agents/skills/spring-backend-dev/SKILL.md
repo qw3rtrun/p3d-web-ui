@@ -1352,6 +1352,22 @@ The design, and the two places it deliberately differs from its neighbours:
   blocking round trip rather than CPU, so "cheapest and most certain first" puts it after the two
   volatile reads and shares one `boundedElastic` hop with the file-store lookup that was already
   there, rather than adding a second hop for one request.
+- **`GcodeFile.shortName` is on the wire, and it answers a different question from
+  `SdUploadProgressed.cardName()`.** The progress event says what *this transfer* called the file,
+  which is what an operator watching an upload needs; the record's component says what the farm has
+  **recorded** for the file, which is what a page matching a stored file against an `M20` listing
+  needs - a listing read long after the upload that wrote it, in a session that saw no progress
+  event at all. It is the eighth component, declared beside `name` because it is the other name this
+  same file goes by, and `GcodeFileEntity.describe()` is the only thing that fills it: the column
+  was already loaded on every fetch, so exposing it costs no query and no new endpoint.
+  **Null means "never generated", not "the name fits"** - a caller matching names has to try the
+  long one too and must not read a null as "no match". Pinned on both sides, because neither half
+  proves the other: `GcodeFileContractTest` for the JSON (the field is present-and-null rather than
+  absent, so a page reads one shape either way) and `GcodeFileServiceTest` for the round trip
+  through `fetch`/`fetchAll`, since a record *being able* to hold the value says nothing about
+  `describe()` handing it out - which it did not, for as long as the column existed. The browser's
+  mirror in `frontend/src/api/types.ts` is updated in the same change; letting that go stale is the
+  exact defect `GcodeFileContractTest` was written for.
 - **Open follow-on, named rather than built:** there is no decoder for `open failed, File:…`
   anywhere in `:gcode`, so the firmware's own refusal is still dropped as unread
   (`doc/specs/INTEGRATION_TESTS_spec.md`, *Unmeasured, and marked as such in the code*). Prevention

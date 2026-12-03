@@ -29,7 +29,7 @@ import java.util.stream.Stream;
  */
 class GcodeFileFetchStatusTest {
 
-    private final GcodeFile held = new GcodeFile(UUID.randomUUID(), "benchy.gcode",
+    private final GcodeFile held = new GcodeFile(UUID.randomUUID(), "benchy.gcode", null,
             "a".repeat(64), 1024L, 42L,
             LocalDateTime.of(2026, 10, 31, 12, 0), SliceInfo.unknown());
 

@@ -61,7 +61,7 @@ class OctoPrintControllerTest {
     private static final UUID FILE = UUID.randomUUID();
     private static final UUID JOB = UUID.randomUUID();
 
-    private static final GcodeFile STORED = new GcodeFile(FILE, "benchy.gcode",
+    private static final GcodeFile STORED = new GcodeFile(FILE, "benchy.gcode", null,
             "0".repeat(64), 7, 1, LocalDateTime.of(2026, 12, 3, 12, 0), SliceInfo.unknown());
 
     /** What the fake store was handed. */

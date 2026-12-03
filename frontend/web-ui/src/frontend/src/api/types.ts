@@ -286,13 +286,19 @@ export interface SliceInfo {
 /**
  * One file the server holds - `api.files.GcodeFile`. `sizeBytes` is an upload's denominator.
  *
- * Seven fields, matching the record's seven components - this file carried six for a while, missing
+ * Eight fields, matching the record's eight components - this file carried six for a while, missing
  * `slice`, so everything the slicer said was parsed and stored and then discarded in the browser.
  * `GcodeFileContractTest` is what notices now.
+ *
+ * `shortName` is the DOS-8.3 name this same file goes by on a card, and it is null for nearly every
+ * file: one is generated and recorded only the first time a machine without `Cap:LFN_WRITE` needs
+ * this file, so null means "never generated" and never "the name fits". Matching a stored file
+ * against an `M20` listing therefore has to try both names.
  */
 export interface GcodeFile {
     id: string
     name: string
+    shortName: string | null
     contentHash: string
     sizeBytes: number
     lineCount: number

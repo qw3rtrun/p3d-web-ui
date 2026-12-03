@@ -72,7 +72,7 @@ class JobFeedStartTest {
         final ConcurrentHashMap<UUID, GcodeFile> held = new ConcurrentHashMap<>();
 
         GcodeFile add(String name) {
-            var file = new GcodeFile(UUID.randomUUID(), name, UUID.randomUUID().toString(),
+            var file = new GcodeFile(UUID.randomUUID(), name, null, UUID.randomUUID().toString(),
                     1024, 42, LocalDateTime.now(), SliceInfo.unknown());
             held.put(file.id(), file);
             return file;

@@ -138,6 +138,38 @@ public class MachineManagementImpl implements MachineManagementService {
                 .map(MachineManagementImpl::map);
     }
 
+    /**
+     * Resolves a slicer's upload key to the machine that holds it - issue #181.
+     *
+     * <p>The blank check is in front of the query and not inside it: {@code findByApiKey(null)} is
+     * {@code WHERE api_key IS NULL}, which on a database that somehow held a keyless row would hand
+     * a caller offering no credential whichever machine that was.
+     */
+    @Transactional(readOnly = true)
+    @Override
+    public Optional<UUID> machineByApiKey(String apiKey) {
+        if (apiKey == null || apiKey.isBlank()) {
+            return Optional.empty();
+        }
+        return repo.findByApiKey(apiKey).map(PrinterEntity::getId);
+    }
+
+    @Transactional(readOnly = true)
+    @Override
+    public Optional<String> apiKey(UUID uuid) {
+        return repo.findById(uuid).map(PrinterEntity::getApiKey);
+    }
+
+    /** Rotates the key and says so to nobody - see {@link MachineManagementService#regenerateApiKey}. */
+    @Transactional
+    @Override
+    public Optional<String> regenerateApiKey(UUID uuid) {
+        return repo.findById(uuid).map(entity -> {
+            entity.regenerateApiKey();
+            return repo.save(entity).getApiKey();
+        });
+    }
+
     /** Removes the row, and says so - the event is what lets {@code core} let go of a socket, send window and reply sink nothing else would ever tell it to release. Published only when a row was actually removed. */
     @Transactional
     @Override

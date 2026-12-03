@@ -141,9 +141,37 @@ class BootVuejsApplicationTests {
             };
         }
 
+        /** The one machine whose slicer upload key resolves - see {@link #machines()}. */
+        static final UUID SLICER_MACHINE = UUID.randomUUID();
+
+        /** Its key. Anything else must not authenticate. */
+        static final String SLICER_KEY = "a-valid-slicer-upload-key";
+
         @Bean
         MachineManagementService machines() {
             return new MachineManagementService() {
+                /**
+                 * The one working method on this stub, for the reason {@link InMemoryFarmUsers} is a
+                 * working store rather than a throwing one: this is consulted by a <em>filter
+                 * chain</em>, on every request to {@code /octoprint/**}, so a version that threw
+                 * would make "an invalid key is 401" indistinguishable from "the lookup blew up" -
+                 * which is exactly the 500-versus-401 distinction these tests are built on.
+                 */
+                @Override
+                public Optional<UUID> machineByApiKey(String apiKey) {
+                    return SLICER_KEY.equals(apiKey) ? Optional.of(SLICER_MACHINE) : Optional.empty();
+                }
+
+                @Override
+                public Optional<String> apiKey(UUID uuid) {
+                    throw new UnsupportedOperationException("not expected during a context load");
+                }
+
+                @Override
+                public Optional<String> regenerateApiKey(UUID uuid) {
+                    throw new UnsupportedOperationException("not expected during a context load");
+                }
+
                 @Override
                 public Optional<Descriptor> fetch(UUID uuid) {
                     throw new UnsupportedOperationException("not expected during a context load");

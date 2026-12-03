@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 /**
@@ -41,6 +42,9 @@ class MachineSpecBindingTest {
     private final AtomicReference<String> renamedTo = new AtomicReference<>();
     /** Cleared by the one test about an id the farm does not hold. */
     private final AtomicBoolean onTheRoster = new AtomicBoolean(true);
+
+    private static final String KEY = "a-slicer-upload-key";
+    private static final String ROTATED = "the-rotated-key";
 
     private static final MachineProfile REPORTED =
             new MachineProfile(Map.of("FIRMWARE_NAME", "Marlin 2.1.2", "EXTRUDER_COUNT", "1"),
@@ -83,6 +87,21 @@ class MachineSpecBindingTest {
 
             @Override
             public void delete(UUID uuid) {
+            }
+
+            @Override
+            public Optional<UUID> machineByApiKey(String apiKey) {
+                return KEY.equals(apiKey) ? Optional.of(id) : Optional.empty();
+            }
+
+            @Override
+            public Optional<String> apiKey(UUID uuid) {
+                return onTheRoster.get() ? Optional.of(KEY) : Optional.empty();
+            }
+
+            @Override
+            public Optional<String> regenerateApiKey(UUID uuid) {
+                return onTheRoster.get() ? Optional.of(ROTATED) : Optional.empty();
             }
         };
         return WebTestClient.bindToController(new FDMPrinterManagementController(management)).build();
@@ -187,5 +206,73 @@ class MachineSpecBindingTest {
                 .expectStatus().isOk()
                 .expectBody()
                 .jsonPath("$.profile.firmware.FIRMWARE_NAME").isEqualTo("Marlin 2.1.2");
+    }
+
+    // ---------------------------------------------------------------- the slicer upload key (#181)
+
+    /**
+     * The key has a read of its own, and the shape it answers in is pinned here for the reason every
+     * other contract on this surface is: the browser is not compiled by this build, so the edit
+     * page's "Slicer upload" panel would simply show nothing if the field were renamed.
+     */
+    @Test
+    void anUploadKeyIsReadBackUnderItsOwnField() {
+        client().get().uri("/api-manager/" + id + "/api-key")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.apiKey").isEqualTo(KEY);
+    }
+
+    /** And rotating it answers with the new one, because that is the only moment anybody can copy it. */
+    @Test
+    void rotatingAnUploadKeyAnswersWithTheNewOne() {
+        client().post().uri("/api-manager/" + id + "/api-key/regenerate")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.apiKey").isEqualTo(ROTATED);
+    }
+
+    /**
+     * <strong>The key must not ride on {@link Descriptor}.</strong> That projection is what
+     * {@code GET /api-manager} hands every signed-in {@code VIEWER} and what every page's sidebar is
+     * built from, while holding this key is enough to upload a file and start a print - the same
+     * reasoning that keeps a password hash off {@code UserController.Account}. Asserted on the body
+     * rather than on the record's shape, because the failure guarded against is somebody adding a
+     * component to {@code Descriptor}, which would compile, look right, and publish every printer's
+     * credential to anyone who may look at the farm.
+     */
+    @Test
+    void theRosterProjectionCarriesNoKey() {
+        var one = client().get().uri("/api-manager/" + id)
+                .exchange().expectStatus().isOk()
+                .expectBody(String.class).returnResult().getResponseBody();
+        var all = client().get().uri("/api-manager")
+                .exchange().expectStatus().isOk()
+                .expectBody(String.class).returnResult().getResponseBody();
+
+        for (var body : List.of(String.valueOf(one), String.valueOf(all))) {
+            assertFalse(body.contains(KEY),
+                    "a slicer upload key must never leave on the roster projection: " + body);
+            assertFalse(body.toLowerCase().contains("apikey"),
+                    "nor a field that would carry one: " + body);
+        }
+    }
+
+    /** An id the farm does not hold answers 404 with an empty body, like every other read here. */
+    @Test
+    void anUploadKeyForAMachineTheFarmDoesNotHaveIsNotFound() {
+        onTheRoster.set(false);
+
+        client().get().uri("/api-manager/" + id + "/api-key")
+                .exchange()
+                .expectStatus().isNotFound()
+                .expectBody().isEmpty();
+
+        client().post().uri("/api-manager/" + id + "/api-key/regenerate")
+                .exchange()
+                .expectStatus().isNotFound()
+                .expectBody().isEmpty();
     }
 }

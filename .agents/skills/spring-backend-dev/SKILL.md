@@ -1652,6 +1652,123 @@ The schema is a Liquibase fragment with **logical** types rather than Spring Ses
 table and column *names* are Spring Session's and its SQL is written against them literally, so a
 rename there is a runtime failure rather than a compile one.
 
+### A slicer authenticates as a machine, on a chain of its own
+
+Issue #181, first two pieces. `/octoprint/**` is a **second `SecurityWebFilterChain`**, and it
+shares nothing with the browser's but the file it is declared in: an `X-Api-Key` header, no session,
+no CSRF, no login page, no role. The whole design follows from *the key is also the address* - a
+slicer profile for a farm of forty machines differs only by its token, so there is no printer id in
+the path and no port per machine, and `PrinterApiKeyAuthentication`'s principal is a `UUID` rather
+than a person.
+
+- **`@Order(1)` on the slicer chain and `@Order(LOWEST_PRECEDENCE)` on `farmSecurity` is what makes
+  the scoping an exclusion rather than a preference.** Spring sorts the
+  `List<SecurityWebFilterChain>` it injects into Spring Security's own configuration, and
+  `WebFilterChainProxy` uses the **first** chain whose matcher accepts the exchange and no others -
+  so `farmSecurity`'s `anyExchange().authenticated()` is never evaluated against an `/octoprint/**`
+  request. `farmSecurity`'s order was an un-annotated default before and is stated now, because a
+  default that has to hold is worth writing down. Both halves are measured, not reasoned:
+  **an administrator with a valid session and no key gets 401**, and **a valid printer key gets 401
+  or a redirect from `/api-manager`, `/api-farm/stream`, `/actuator/health` and `/`**.
+  `OctoPrintSecurityTest` is the specification, and it tests the mutual direction deliberately - two
+  chains that overlapped either way would each hand out the other's access.
+- **The filter never answers a status itself.** A missing, blank or unknown key leaves the context
+  empty and the chain's own `HttpStatusServerEntryPoint(UNAUTHORIZED)` decides, for the same reason
+  this module has no `@ExceptionHandler`: a second place deciding what an unauthenticated request is
+  worth is a second mapping to drift. A refused write is therefore **401 and not 403** - the exact
+  opposite of `FarmSecurityTest.anAnonymousWriteIsRefusedForWantOfACsrfToken`, which is the sharpest
+  single signal that the right chain answered.
+- **The request cache has to be disabled, and that is the non-obvious one.** `ServerHttpSecurity`'s
+  default is `WebSessionServerRequestCache`, whose `getMatchingRequest` calls
+  `exchange.getSession()` - so leaving it would make every `/octoprint/**` request, *including every
+  refused one*, touch the database-backed session store. `NoOpServerRequestCache.getInstance()`, and
+  `NoOpServerSecurityContextRepository.getInstance()` beside it; a saved request exists only to be
+  replayed after a login form and there is no form here. `OctoPrintSecurityTest` asserts that neither
+  a `SESSION` nor an `XSRF-TOKEN` cookie is issued.
+- **`LocalDevAutoLogin` is deliberately not added to this chain.** Under the `local` profile a
+  browser arrives signed in as the administrator; a slicer still needs a real key, because the key is
+  also what says *which machine* and no auto-login could supply that.
+- **The lookup is one indexed query per request, on `boundedElastic`, and nothing caches it** - so a
+  rotated key stops working on the next request rather than whenever a cache expired. The stated
+  consequence is that **the rest of the exchange continues on that worker**, since a `subscribeOn`
+  upstream of a `flatMap` moves the inner publisher too; correct here rather than merely tolerable,
+  because what lives under this prefix is a multipart upload being written to the file store.
+
+**A bearer credential does not ride on a general-purpose projection.** `printer_entity.api_key` is
+read through `MachineManagementService.apiKey(UUID)` and **not** as a component of `Descriptor`,
+which is what `GET /api-manager` hands every signed-in `VIEWER` and what every page's sidebar model
+carries - the same reasoning that keeps a password hash off `UserController.Account`. The REST
+contract is `GET /api-manager/{uuid}/api-key` and
+`POST /api-manager/{uuid}/api-key/regenerate`, both answering `{"apiKey": "..."}`
+(`FDMPrinterManagementController.ApiKeyView`) or 404 through `Outcomes.found`, and **both `ADMIN`**.
+The GET rule is stated *ahead of* the chain's general `GET /api-manager/**` `VIEWER` rule, because
+matchers are consulted in declaration order and one placed after it would never be reached - nothing
+except a test can tell those two orderings apart, which is why `FarmSecurityTest` asserts the pair.
+`POST` needed no new rule (`POST /api-manager/**` is already `ADMIN`) and is asserted anyway.
+`MachineSpecBindingTest.theRosterProjectionCarriesNoKey` greps the roster's own bodies, because the
+failure guarded against is a component added to `Descriptor`: it would compile, look right, and
+publish every printer's credential.
+
+- **The key is a 256-bit URL-safe token, never a `UUID`** (`ApiKeys`): 43 characters of
+  `[A-Za-z0-9_-]`, so it survives a header, a shell and a query string. A `UUID` has fixed version
+  and variant bits and - more to the point - reads as an identifier, which is how it ends up in a log.
+- **It is minted in `PrinterEntity`'s registration constructor, and `@AllArgsConstructor` was deleted
+  to make that true.** Lombok's version took every field and had no callers; once a credential existed
+  it was the one path that could produce a machine with a null or caller-chosen key. Hibernate's
+  `@NoArgsConstructor` is exempt - it is handed the persisted value by reflection.
+- **`machineByApiKey` refuses a null or blank key before querying.** `findByApiKey(null)` is
+  `WHERE api_key IS NULL`, so on a database that somehow held a keyless row a caller offering no
+  credential would be handed whichever machine that was.
+
+**A column every existing row needs a computed value for is backfilled by a `customChange`, and
+`BackfillApiKeys` is the first one in this repository.** There was no precedent; the reason it is not
+SQL is that there is none that is portable - H2's `RANDOM_UUID()` and PostgreSQL's
+`gen_random_uuid()` are both exactly the structured value `ApiKeys` exists to avoid - so the
+migration calls the same generator a registration does and a migrated row is indistinguishable from a
+fresh one. Three properties to copy:
+
+- **Nullable column, then backfill, then the unique constraint, in that order inside one changeset.**
+  Nullable is what lets the column be added to a populated database at all; the constraint comes last
+  because both H2 and PostgreSQL allow repeated nulls, so an index added first would be satisfied and
+  say nothing.
+- **`getObject`/`setObject` for a `uuid` column, never `getString`/`setString`.** PostgreSQL refuses
+  `uuid = varchar` outright where H2 silently coerces - the difference that makes a migration pass in
+  development and fail on the one database it exists for.
+- **IMPORTANT - a migration can only be observed on rows that were already there, so it needs a test
+  of its own.** Verified live: the changeset applied forward against this repository's populated
+  `./data/printersdb` (`Columns api_key(varchar(64)) added to printer_entity`, then
+  `Rows affected: 0`) - which proved the DDL and **nothing at all** about the backfill, because that
+  database happened to hold no printer rows. `ApiKeyBackfillTest` inserts a keyless row through plain
+  JDBC (the entity cannot produce one), drives the change task the way Liquibase does on the same
+  connection, and rolls back; it fails `2 of 3` under a mutation that makes `execute` a no-op. The
+  failure it guards is silent: an existing farm comes up with every printer keyless, every slicer gets
+  a 401, and no log line says why.
+
+Three smaller findings from building it, each cheaper to read than to rediscover:
+
+- **Netty validates outgoing header values**, so a whitespace-only `X-Api-Key` cannot be sent over
+  HTTP at all - `WebClientRequestException: Validation failed for header 'X-Api-Key'` at the client.
+  The empty-header case is asserted over HTTP and the whitespace case on the service.
+- **A `@Component`-annotated member class of a `@TestConfiguration` is registered by the configuration
+  class parser on its own.** Declaring a `@Bean` method for it as well makes two beans with the same
+  mappings: *"Ambiguous mapping. Cannot map 'whichMachine' method"*, and the whole context fails to
+  load.
+- **`*/` inside a javadoc `{@code ...}` ends the comment.** `{@code /api-manager/*/api-key}` broke
+  the build with *"compact source file should not have package declaration"*, which names nothing
+  near the actual line.
+
+**Live probe, 2026-12-03**, against the application on `localhost:8080` with the real H2 file: a
+registered machine answered `{"apiKey":"BPLQ_2nTeamp-V75T6n5EITRIrBtCFJ2a9bxPBlEsRo"}`, the rotation
+answered a different 43-character key, the create response carried no `apiKey` field, and
+`GET /octoprint/api/version` answered **404 with a valid key** (authenticated, no controller yet) and
+**401 with a bad key, with no key, and with an administrator's session**.
+
+**What is not built yet, and is follow-on work rather than debt**: the OctoPrint controller itself -
+`/octoprint/api/version`, `POST /octoprint/api/files/local` streaming to `GcodeFileService.store` and
+queueing through `JobService`, and the `job`/`printer` stubs - and the edit page's "Slicer upload"
+panel. `OctoPrintSecurityTest.Placeholder` is a test-scope stand-in for the first, and it is the only
+thing serving that prefix today.
+
 ### Rules for new work here
 
 - **`ReactiveUserDetailsService` is called on an event loop.** `FarmUserDetailsService` wraps the

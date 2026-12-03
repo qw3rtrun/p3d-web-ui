@@ -1,8 +1,11 @@
 package org.qw3rtrun.p3d.frontend.security;
 
 import org.qw3rtrun.p3d.api.identity.FarmUserDirectory;
+import org.qw3rtrun.p3d.api.service.MachineManagementService;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.authentication.ReactiveAuthenticationManager;
@@ -15,8 +18,11 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.server.SecurityWebFilterChain;
 import org.springframework.security.web.server.ServerAuthenticationEntryPoint;
 import org.springframework.security.web.server.authentication.HttpStatusServerEntryPoint;
+import org.springframework.security.web.server.context.NoOpServerSecurityContextRepository;
 import org.springframework.security.web.server.csrf.CookieServerCsrfTokenRepository;
 import org.springframework.security.web.server.csrf.CsrfToken;
+import org.springframework.security.web.server.savedrequest.NoOpServerRequestCache;
+import org.springframework.security.web.server.util.matcher.PathPatternParserServerWebExchangeMatcher;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.web.server.WebFilter;
 import reactor.core.publisher.Mono;
@@ -30,6 +36,15 @@ import java.util.Optional;
  * heater, and an unauthenticated {@code M104 S300} is a safety problem</em>. So the rules below are
  * written around consequence - looking, running a machine, and changing what the farm is - and the
  * default is {@code authenticated()}, so a path nobody thought about is closed rather than open.
+ *
+ * <p><strong>Two chains, and they share nothing but this file</strong> (issue #181).
+ * {@link #farmSecurity} is the browser's: a session cookie, CSRF, a login page, three roles, and
+ * {@code anyExchange().authenticated()} last so a path nobody thought about is closed.
+ * {@link #slicerSecurity} is a slicer's: scoped to {@code /octoprint/**} by a
+ * {@code securityMatcher}, authenticated by an {@code X-Api-Key} header that names a <em>machine</em>
+ * rather than a person, and stateless. The ordering between them is load-bearing - see
+ * {@link #slicerSecurity} - and the scoping is an exclusion rather than a preference: a request
+ * matched by the first chain is never offered to the second.
  *
  * <p><strong>Why the configuration is here and the users are not.</strong> Authenticating a
  * <em>request</em> needs a request, and this submodel is the only one that has one. Who the people
@@ -53,7 +68,72 @@ public class SecurityConfiguration {
     /** Changing what the farm *is*: registering a machine, and the pages that do it. */
     private static final String[] ADMIN_PAGES = {"/printers/add.html", "/printers/*/edit.html"};
 
+    /**
+     * Where the OctoPrint emulation answers - issue #181. The chain is claimed before the endpoints
+     * exist, so there is never a moment when a slicer-facing path is served by the browser's chain.
+     */
+    private static final String SLICER_API = "/octoprint/**";
+
+    /**
+     * The slicer's chain: an {@code X-Api-Key} header, no session, no CSRF, no login page - issue
+     * #181.
+     *
+     * <p><strong>{@code @Order(1)} is what makes the scoping real.</strong> Spring sorts the
+     * {@code List<SecurityWebFilterChain>} it injects into Spring Security's own configuration by
+     * {@code @Order}, and {@code WebFilterChainProxy} uses the <em>first</em> chain whose matcher
+     * accepts the exchange and no others. So this one is consulted first, claims
+     * {@code /octoprint/**} outright, and {@link #farmSecurity}'s {@code anyExchange().authenticated()}
+     * is never evaluated against such a request - which also means a browser session is worth
+     * <em>nothing</em> here: a signed-in administrator with no key gets the same 401 an anonymous
+     * caller does, asserted rather than assumed in {@code OctoPrintSecurityTest}.
+     *
+     * <p>Three things are turned off rather than left at their defaults, and the third is the one
+     * that matters:
+     * <ul>
+     *   <li><strong>CSRF</strong>, because this caller is not a browser and has no cookie to forge
+     *       against - a token is only protection where the credential travels automatically.</li>
+     *   <li><strong>The security context repository</strong>, because a slicer presents its
+     *       credential on every request and has nowhere to keep a cookie. Nothing is saved and
+     *       nothing is loaded.</li>
+     *   <li><strong>The request cache.</strong> Its default is
+     *       {@code WebSessionServerRequestCache}, whose {@code getMatchingRequest} calls
+     *       {@code exchange.getSession()} - so leaving it in place would have every unauthenticated
+     *       {@code /octoprint/**} request touch the <em>database-backed</em> session store, which is
+     *       both the session this chain is declared not to create and a JDBC round trip bought for
+     *       nothing. A saved request only exists to be replayed after a login form, and there is no
+     *       form here.</li>
+     * </ul>
+     *
+     * <p>{@code LocalDevAutoLogin} is deliberately <em>not</em> added to this chain. Under the
+     * {@code local} profile a browser arrives signed in as the administrator; a slicer still needs a
+     * real key, because the key is also what says <em>which machine</em> and no auto-login could
+     * supply that.
+     */
     @Bean
+    @Order(1)
+    public SecurityWebFilterChain slicerSecurity(ServerHttpSecurity http,
+                                                 MachineManagementService machines) {
+        return http
+                .securityMatcher(new PathPatternParserServerWebExchangeMatcher(SLICER_API))
+                .securityContextRepository(NoOpServerSecurityContextRepository.getInstance())
+                .csrf(ServerHttpSecurity.CsrfSpec::disable)
+                .formLogin(ServerHttpSecurity.FormLoginSpec::disable)
+                .httpBasic(ServerHttpSecurity.HttpBasicSpec::disable)
+                .logout(ServerHttpSecurity.LogoutSpec::disable)
+                .requestCache(cache -> cache.requestCache(NoOpServerRequestCache.getInstance()))
+                .addFilterAt(new PrinterApiKeyWebFilter(machines),
+                        SecurityWebFiltersOrder.AUTHENTICATION)
+                .authorizeExchange(ex -> ex.anyExchange().authenticated())
+                .exceptionHandling(e -> e.authenticationEntryPoint(
+                        new HttpStatusServerEntryPoint(HttpStatus.UNAUTHORIZED)))
+                .build();
+    }
+
+    // LOWEST_PRECEDENCE is what an un-annotated @Bean already is; stated since #181 because the
+    // ordering between this chain and slicerSecurity is now load-bearing, and a default that has to
+    // hold is worth writing down.
+    @Bean
+    @Order(Ordered.LOWEST_PRECEDENCE)
     public SecurityWebFilterChain farmSecurity(ServerHttpSecurity http,
                                                ReactiveUserDetailsService users,
                                                PasswordEncoder encoder,
@@ -79,6 +159,13 @@ public class SecurityConfiguration {
 
                         // The people roster: reading the account list is reconnaissance.
                         .pathMatchers("/api-users/**").hasRole("ADMIN")
+
+                        // A printer's slicer upload key is a bearer credential: holding it is
+                        // enough to upload a file and start a print on that machine. It has a read
+                        // of its own rather than a field on Descriptor, and that read is ADMIN -
+                        // stated *before* the general GET /api-manager/** rule below, which is
+                        // VIEWER, or it would be readable by everyone who may look at the farm.
+                        .pathMatchers(HttpMethod.GET, "/api-manager/*/api-key").hasRole("ADMIN")
 
                         // Changing what the farm is.
                         .pathMatchers(ADMIN_PAGES).hasRole("ADMIN")

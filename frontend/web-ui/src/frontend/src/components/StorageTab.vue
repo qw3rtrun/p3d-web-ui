@@ -689,3 +689,18 @@ onUnmounted(() => {
 
   </div>
 </template>
+
+<style scoped>
+/* The bundled admin theme redefines .form-check for its own checkbox skin - input nested inside
+   the label, followed by a themed ::before/::after box (theme/style.css, ".form-check
+   .form-check-label input[type=checkbox] + .input-helper"). This file uses plain Bootstrap's
+   sibling input/label markup instead, which never has that .input-helper span, so the theme's
+   `margin-left: 1.75rem` on .form-check-label renders as dead space rather than framing anything.
+   Overridden back down to Bootstrap's own spacing (the checkbox's width plus a small gutter) so the
+   label sits right beside the box a person actually sees. !important because the theme's rule and
+   this one are equal-specificity class selectors, and which one the build happens to emit last is
+   not something this component controls. */
+.form-check-label {
+  margin-left: 0.35rem !important;
+}
+</style>

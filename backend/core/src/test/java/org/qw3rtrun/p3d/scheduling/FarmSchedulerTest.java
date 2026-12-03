@@ -226,6 +226,22 @@ class FarmSchedulerTest {
         public void delete(UUID uuid) {
             throw new UnsupportedOperationException();
         }
+
+        // A slicer's upload key is nothing to do with scheduling (#181).
+        @Override
+        public Optional<UUID> machineByApiKey(String apiKey) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Optional<String> apiKey(UUID uuid) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Optional<String> regenerateApiKey(UUID uuid) {
+            throw new UnsupportedOperationException();
+        }
     }
 
     private PrinterControl printers() {

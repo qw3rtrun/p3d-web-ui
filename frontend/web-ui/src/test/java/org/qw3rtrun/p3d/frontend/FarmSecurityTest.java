@@ -220,6 +220,58 @@ class FarmSecurityTest {
                 "an admin should have been let through to the roster");
     }
 
+    /**
+     * A printer's slicer upload key is a bearer credential (#181), so reading one is
+     * {@code ADMIN} - even though the rest of {@code GET /api-manager/**} is {@code VIEWER}.
+     *
+     * <p>This is the assertion the rule exists for and it had to be written as a <em>pair</em>: the
+     * chain's general read rule is {@code GET /api-manager/**} at {@code VIEWER}, and a matcher is
+     * consulted in the order it is declared - so an {@code /api-manager/*}{@code /api-key} rule
+     * placed after
+     * it would never be reached and the key would be readable by everyone who may look at the farm.
+     * Nothing except a test can tell those two orderings apart.
+     */
+    @Test
+    void aViewerMayNotReadAPrintersUploadKey() {
+        new Session().signIn("viewer")
+                .get("/api-manager/" + MACHINE + "/api-key").expectStatus().isForbidden();
+    }
+
+    @Test
+    void anOperatorMayNotReadAPrintersUploadKeyEither() {
+        new Session().signIn("operator")
+                .get("/api-manager/" + MACHINE + "/api-key").expectStatus().isForbidden();
+    }
+
+    /** An administrator may - the stub throwing is the proof the request got through. */
+    @Test
+    void anAdminMayReadAPrintersUploadKey() {
+        var session = new Session().signIn("admin");
+
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR,
+                session.get("/api-manager/" + MACHINE + "/api-key")
+                        .returnResult(String.class).getStatus(),
+                "an admin should have been let through to the upload key");
+    }
+
+    /** And rotating one is already covered by {@code POST /api-manager/**} being ADMIN - asserted, not assumed. */
+    @Test
+    void anOperatorMayNotRotateAPrintersUploadKey() {
+        new Session().signIn("operator")
+                .post("/api-manager/" + MACHINE + "/api-key/regenerate", "{}")
+                .expectStatus().isForbidden();
+    }
+
+    @Test
+    void anAdminMayRotateAPrintersUploadKey() {
+        var session = new Session().signIn("admin");
+
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR,
+                session.post("/api-manager/" + MACHINE + "/api-key/regenerate", "{}")
+                        .returnResult(String.class).getStatus(),
+                "an admin should have been let through to rotate the upload key");
+    }
+
     /** And only an administrator reads the actuator. */
     @Test
     void anOperatorMayNotReadTheActuator() {

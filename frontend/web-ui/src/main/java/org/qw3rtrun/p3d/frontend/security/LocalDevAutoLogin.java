@@ -30,6 +30,23 @@ import java.util.List;
  * see the difference; every one of the non-local roles the farm is split by were tested against
  * this before the position was fixed, and the symptom in each case was a 401 or a redirect rather
  * than the admin principal.
+ *
+ * <p><strong>IMPORTANT - it never overwrites an identity something else established, and the
+ * reason is that being wired into a chain does not stop it also being a global filter.</strong>
+ * {@code WebHttpHandlerBuilder} collects every {@code WebFilter} bean in the context, so this one
+ * runs twice: once inside {@link SecurityConfiguration#farmSecurity} where it is meant to, and once
+ * globally <em>after</em> whichever chain matched the request - including
+ * {@link SecurityConfiguration#slicerSecurity}, which this is documented as not being part of.
+ * Unconditional, that second pass replaced a resolved printer with the administrator: measured live
+ * on 2026-12-03 (issue #181) as {@code GET /octoprint/api/printer} answering <strong>500</strong>
+ * with {@code Cannot cast UsernamePasswordAuthenticationToken to PrinterApiKeyAuthentication} for a
+ * request holding a perfectly good key. Declining when the context already carries an
+ * authentication is the fix, and it is the right rule anyway: an auto-login is a convenience for a
+ * caller who presented <em>nothing</em>, and a credential that was actually presented outranks it.
+ * The farm's own convenience is untouched, because the in-chain copy runs before
+ * {@code authorizeExchange} on a context that is still empty. {@code LocalProfileAutoLoginTest} is
+ * the guard, and it has to run under the profile - no other test has this bean in its context at
+ * all.
  */
 @Configuration
 @Profile("local")
@@ -42,7 +59,12 @@ public class LocalDevAutoLogin {
         var admin = new UsernamePasswordAuthenticationToken(
                 USERNAME, null, List.of(new SimpleGrantedAuthority("ROLE_ADMIN")));
         var context = Mono.just((SecurityContext) new SecurityContextImpl(admin));
-        return (exchange, chain) -> chain.filter(exchange)
-                .contextWrite(ReactiveSecurityContextHolder.withSecurityContext(context));
+        return (exchange, chain) -> ReactiveSecurityContextHolder.getContext()
+                .filter(held -> held.getAuthentication() != null)
+                .hasElement()
+                .flatMap(authenticated -> authenticated
+                        ? chain.filter(exchange)
+                        : chain.filter(exchange).contextWrite(
+                                ReactiveSecurityContextHolder.withSecurityContext(context)));
     }
 }

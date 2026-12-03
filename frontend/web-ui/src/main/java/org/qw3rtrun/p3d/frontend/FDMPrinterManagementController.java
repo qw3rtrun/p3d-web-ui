@@ -83,6 +83,39 @@ public class FDMPrinterManagementController {
         return offLoop(() -> management.delete(uuid)).then();
     }
 
+    /**
+     * One machine's slicer upload key - issue #181, and the only endpoint on this surface that hands
+     * back a credential.
+     *
+     * <p>A read of its own rather than a field on {@link Descriptor}, and {@code ADMIN} rather than
+     * the {@code VIEWER} the rest of {@code GET /api-manager/**} is: holding this key is enough to
+     * upload a file and start a print on that machine, so it does not belong in the projection every
+     * signed-in person reads. {@code SecurityConfiguration} states the rule, ahead of the general
+     * read rule, and {@code FarmSecurityTest} asserts it - a GET pattern added after the catch-all
+     * would be {@code VIEWER}-readable by accident.
+     */
+    @GetMapping("/{uuid}/api-key")
+    public Mono<ResponseEntity<ApiKeyView>> apiKey(@PathVariable UUID uuid) {
+        return offLoop(() -> management.apiKey(uuid).map(ApiKeyView::new)).map(Outcomes::found);
+    }
+
+    /**
+     * Rotates it, and answers with the new one - the only moment anybody can act on a rotation is
+     * while they are looking at the answer, since a slicer profile has to be edited to match.
+     *
+     * <p>{@code POST} rather than {@code PUT}: the caller states no value, so there is nothing
+     * idempotent about it - a second call produces a third key.
+     */
+    @PostMapping("/{uuid}/api-key/regenerate")
+    public Mono<ResponseEntity<ApiKeyView>> regenerateApiKey(@PathVariable UUID uuid) {
+        return offLoop(() -> management.regenerateApiKey(uuid).map(ApiKeyView::new))
+                .map(Outcomes::found);
+    }
+
+    /** The wire shape of a key. A record, so nothing else about the machine can be added to it by accident. */
+    public record ApiKeyView(String apiKey) {
+    }
+
     // Spec is optional on a create - registering a plugged-in machine should not require its bed
     // size - and an absent one is MachineSpec#undeclared(), never null.
     public record PrinterPayload(

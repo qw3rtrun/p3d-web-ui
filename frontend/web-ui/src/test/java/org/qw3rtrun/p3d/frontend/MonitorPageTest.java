@@ -107,6 +107,21 @@ class MonitorPageTest {
                     throw new UnsupportedOperationException();
                 }
 
+                @Override
+                public Optional<UUID> machineByApiKey(String apiKey) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public Optional<String> apiKey(UUID uuid) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public Optional<String> regenerateApiKey(UUID uuid) {
+                    throw new UnsupportedOperationException();
+                }
+
                 private Descriptor descriptor() {
                     return new Descriptor(MACHINE, "alpha",
                             new ConnectionDetails("localhost", 8099),

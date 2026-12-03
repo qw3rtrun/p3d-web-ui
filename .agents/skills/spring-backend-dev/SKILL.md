@@ -1652,6 +1652,232 @@ The schema is a Liquibase fragment with **logical** types rather than Spring Ses
 table and column *names* are Spring Session's and its SQL is written against them literally, so a
 rename there is a runtime failure rather than a compile one.
 
+### A slicer authenticates as a machine, on a chain of its own
+
+Issue #181, first two pieces. `/octoprint/**` is a **second `SecurityWebFilterChain`**, and it
+shares nothing with the browser's but the file it is declared in: an `X-Api-Key` header, no session,
+no CSRF, no login page, no role. The whole design follows from *the key is also the address* - a
+slicer profile for a farm of forty machines differs only by its token, so there is no printer id in
+the path and no port per machine, and `PrinterApiKeyAuthentication`'s principal is a `UUID` rather
+than a person.
+
+- **`@Order(1)` on the slicer chain and `@Order(LOWEST_PRECEDENCE)` on `farmSecurity` is what makes
+  the scoping an exclusion rather than a preference.** Spring sorts the
+  `List<SecurityWebFilterChain>` it injects into Spring Security's own configuration, and
+  `WebFilterChainProxy` uses the **first** chain whose matcher accepts the exchange and no others -
+  so `farmSecurity`'s `anyExchange().authenticated()` is never evaluated against an `/octoprint/**`
+  request. `farmSecurity`'s order was an un-annotated default before and is stated now, because a
+  default that has to hold is worth writing down. Both halves are measured, not reasoned:
+  **an administrator with a valid session and no key gets 401**, and **a valid printer key gets 401
+  or a redirect from `/api-manager`, `/api-farm/stream`, `/actuator/health` and `/`**.
+  `OctoPrintSecurityTest` is the specification, and it tests the mutual direction deliberately - two
+  chains that overlapped either way would each hand out the other's access.
+- **The filter never answers a status itself.** A missing, blank or unknown key leaves the context
+  empty and the chain's own `HttpStatusServerEntryPoint(UNAUTHORIZED)` decides, for the same reason
+  this module has no `@ExceptionHandler`: a second place deciding what an unauthenticated request is
+  worth is a second mapping to drift. A refused write is therefore **401 and not 403** - the exact
+  opposite of `FarmSecurityTest.anAnonymousWriteIsRefusedForWantOfACsrfToken`, which is the sharpest
+  single signal that the right chain answered.
+- **The request cache has to be disabled, and that is the non-obvious one.** `ServerHttpSecurity`'s
+  default is `WebSessionServerRequestCache`, whose `getMatchingRequest` calls
+  `exchange.getSession()` - so leaving it would make every `/octoprint/**` request, *including every
+  refused one*, touch the database-backed session store. `NoOpServerRequestCache.getInstance()`, and
+  `NoOpServerSecurityContextRepository.getInstance()` beside it; a saved request exists only to be
+  replayed after a login form and there is no form here. `OctoPrintSecurityTest` asserts that neither
+  a `SESSION` nor an `XSRF-TOKEN` cookie is issued.
+- **`LocalDevAutoLogin` is deliberately not added to this chain.** Under the `local` profile a
+  browser arrives signed in as the administrator; a slicer still needs a real key, because the key is
+  also what says *which machine* and no auto-login could supply that.
+- **The lookup is one indexed query per request, on `boundedElastic`, and nothing caches it** - so a
+  rotated key stops working on the next request rather than whenever a cache expired. The stated
+  consequence is that **the rest of the exchange continues on that worker**, since a `subscribeOn`
+  upstream of a `flatMap` moves the inner publisher too; correct here rather than merely tolerable,
+  because what lives under this prefix is a multipart upload being written to the file store.
+
+**A bearer credential does not ride on a general-purpose projection.** `printer_entity.api_key` is
+read through `MachineManagementService.apiKey(UUID)` and **not** as a component of `Descriptor`,
+which is what `GET /api-manager` hands every signed-in `VIEWER` and what every page's sidebar model
+carries - the same reasoning that keeps a password hash off `UserController.Account`. The REST
+contract is `GET /api-manager/{uuid}/api-key` and
+`POST /api-manager/{uuid}/api-key/regenerate`, both answering `{"apiKey": "..."}`
+(`FDMPrinterManagementController.ApiKeyView`) or 404 through `Outcomes.found`, and **both `ADMIN`**.
+The GET rule is stated *ahead of* the chain's general `GET /api-manager/**` `VIEWER` rule, because
+matchers are consulted in declaration order and one placed after it would never be reached - nothing
+except a test can tell those two orderings apart, which is why `FarmSecurityTest` asserts the pair.
+`POST` needed no new rule (`POST /api-manager/**` is already `ADMIN`) and is asserted anyway.
+`MachineSpecBindingTest.theRosterProjectionCarriesNoKey` greps the roster's own bodies, because the
+failure guarded against is a component added to `Descriptor`: it would compile, look right, and
+publish every printer's credential.
+
+- **The key is a 256-bit URL-safe token, never a `UUID`** (`ApiKeys`): 43 characters of
+  `[A-Za-z0-9_-]`, so it survives a header, a shell and a query string. A `UUID` has fixed version
+  and variant bits and - more to the point - reads as an identifier, which is how it ends up in a log.
+- **It is minted in `PrinterEntity`'s registration constructor, and `@AllArgsConstructor` was deleted
+  to make that true.** Lombok's version took every field and had no callers; once a credential existed
+  it was the one path that could produce a machine with a null or caller-chosen key. Hibernate's
+  `@NoArgsConstructor` is exempt - it is handed the persisted value by reflection.
+- **`machineByApiKey` refuses a null or blank key before querying.** `findByApiKey(null)` is
+  `WHERE api_key IS NULL`, so on a database that somehow held a keyless row a caller offering no
+  credential would be handed whichever machine that was.
+
+**A column every existing row needs a computed value for is backfilled by a `customChange`, and
+`BackfillApiKeys` is the first one in this repository.** There was no precedent; the reason it is not
+SQL is that there is none that is portable - H2's `RANDOM_UUID()` and PostgreSQL's
+`gen_random_uuid()` are both exactly the structured value `ApiKeys` exists to avoid - so the
+migration calls the same generator a registration does and a migrated row is indistinguishable from a
+fresh one. Three properties to copy:
+
+- **Nullable column, then backfill, then the unique constraint, in that order inside one changeset.**
+  Nullable is what lets the column be added to a populated database at all; the constraint comes last
+  because both H2 and PostgreSQL allow repeated nulls, so an index added first would be satisfied and
+  say nothing.
+- **`getObject`/`setObject` for a `uuid` column, never `getString`/`setString`.** PostgreSQL refuses
+  `uuid = varchar` outright where H2 silently coerces - the difference that makes a migration pass in
+  development and fail on the one database it exists for.
+- **IMPORTANT - a migration can only be observed on rows that were already there, so it needs a test
+  of its own.** Verified live: the changeset applied forward against this repository's populated
+  `./data/printersdb` (`Columns api_key(varchar(64)) added to printer_entity`, then
+  `Rows affected: 0`) - which proved the DDL and **nothing at all** about the backfill, because that
+  database happened to hold no printer rows. `ApiKeyBackfillTest` inserts a keyless row through plain
+  JDBC (the entity cannot produce one), drives the change task the way Liquibase does on the same
+  connection, and rolls back; it fails `2 of 3` under a mutation that makes `execute` a no-op. The
+  failure it guards is silent: an existing farm comes up with every printer keyless, every slicer gets
+  a 401, and no log line says why.
+
+Three smaller findings from building it, each cheaper to read than to rediscover:
+
+- **Netty validates outgoing header values**, so a whitespace-only `X-Api-Key` cannot be sent over
+  HTTP at all - `WebClientRequestException: Validation failed for header 'X-Api-Key'` at the client.
+  The empty-header case is asserted over HTTP and the whitespace case on the service.
+- **A `@Component`-annotated member class of a `@TestConfiguration` is registered by the configuration
+  class parser on its own.** Declaring a `@Bean` method for it as well makes two beans with the same
+  mappings: *"Ambiguous mapping. Cannot map 'whichMachine' method"*, and the whole context fails to
+  load.
+- **`*/` inside a javadoc `{@code ...}` ends the comment.** `{@code /api-manager/*/api-key}` broke
+  the build with *"compact source file should not have package declaration"*, which names nothing
+  near the actual line.
+
+**Live probe, 2026-12-03**, against the application on `localhost:8080` with the real H2 file: a
+registered machine answered `{"apiKey":"BPLQ_2nTeamp-V75T6n5EITRIrBtCFJ2a9bxPBlEsRo"}`, the rotation
+answered a different 43-character key, the create response carried no `apiKey` field, and
+`GET /octoprint/api/version` answered **404 with a valid key** (authenticated, no controller yet) and
+**401 with a bad key, with no key, and with an administrator's session**.
+
+**What is not built yet, and is follow-on work rather than debt**: the edit page's "Slicer upload"
+panel, and anything past the four endpoints below - control commands, websocket push, SD card.
+
+### The four endpoints, and the one that is a domain decision
+
+`OctoPrintController` in `frontend` (not a sub-package, so it can reach `Outcomes` - this module's
+only status mapping is package-private and a sibling package would force either a second mapping or
+a visibility widening of the thing whose whole value is being the only one). `GET /octoprint/api/version`
+answers OctoPrint's pre-2.0 shape (`api`/`server`/`text`, `text` starting with the word
+`OctoPrint`, which is what PrusaSlicer tests the connection on); `POST /octoprint/api/files/local`
+is the upload; `GET /octoprint/api/job` and `GET /octoprint/api/printer` are scoped reads. An
+unmapped path under the prefix is an ordinary **authenticated 404** - asserted, because "there is no
+SPA catch-all here" is a claim about something that is not in this file.
+
+- **IMPORTANT - an upload that did not ask to print queues nothing at all.** In this farm,
+  **queueing a job *is* asking for it to run**: `FarmScheduler.onJobStateChanged` hears the
+  transition `queue` publishes and its pass both **assigns and starts**. So there is no held-back
+  state for "in the library, not printing" - the library is the file store, which is where such an
+  upload stops. A design that queued the job and started it only on `print=true` reads correct and
+  prints every file a slicer ever sent, on whichever machine happened to be idle, within
+  milliseconds. OctoPrint's `select` is read back in `effectiveSelect` and otherwise ignored for the
+  same reason; `path` and `userdata` are not read.
+- **When it does print, the job is pinned to the machine *before* being assigned to it** -
+  `JobRequirements(machineId, …)`, not `any()` - so a scheduler pass that gets there first can only
+  give it to the same printer. The pass can still win the race, in which case this request's own
+  `assign` is refused and the slicer gets a 409 naming where the job went while the print runs on
+  the right machine. A stated limitation; the half that is closed is the one that matters.
+- **Truthiness is OctoPrint's own**: `valid_boolean_trues` is `[True, "true", "yes", "y", "1"]`, so
+  the difference between `1` and `true` is not the difference between a print and a file.
+- **Every refusal goes through `Outcomes`, including here.** The one exception is a body with no
+  usable `file` part, which is a 400 this class decides itself: nothing was stored, so there is no
+  record for `Outcomes` to say where it is. A part named `file` with **no filename** is the same
+  400 - the reader hands that back as a `FormFieldPart` and a cast would be a 500.
+- **The controller holds the file store and the job queue and deliberately not `PrinterControl`.**
+  Every method there goes through `PrinterReactorManager.openReactor`, which *creates* a runtime -
+  two threads, a sink, a dial - so reading a live connection state or a temperature for a poll
+  would stand a printer up for a slicer that is only looking. That is why `Flags.operational` and
+  `Sd.ready` say what they say, and why `/job` reports `Job.fileName()` rather than looking the file
+  row up for `size`/`estimatedPrintTime`: it is one of two endpoints a slicer polls *while watching
+  a print*, and forty machines watched is forty queries a second for two numbers the slicer wrote.
+  A **finished** job is not the current one - `forMachine` answers with a machine's whole history,
+  so without the filter a week-old `COMPLETED` print is reported as current for ever.
+
+### Multipart is the protocol's choice, and three measured facts make it safe
+
+The opposite of `GcodeFileController`, whose raw body is a decision it gets to make: OctoPrint's
+wire format for this endpoint genuinely is multipart, so `@RequestBody Flux<Part>` it is. All three
+facts below are read out of Spring 7.0.9's own source, and the second is the one that was about to
+be got wrong:
+
+- **A part over `spring.webflux.multipart.max-in-memory-size` spills to a `.multipart` temp file**
+  and only its first 256 KiB is ever on the heap. Boot's default **is** the bound a hundred-megabyte
+  part needs, so this build leaves it alone rather than stating it.
+- **Setting that property to `0` would break every upload**, not tighten it.
+  `PartGenerator.FormFieldState#body` fails a *form field* whose length is not strictly below the
+  limit, so a four-byte `print=true` would answer
+  `Form field value exceeded the memory usage limit of 0 bytes`. One number bounds both kinds of
+  part and only the file kind can spill.
+- **Nothing deletes the temp file when the part's content is read** - `Part#delete` is the only
+  thing that does (`DefaultParts.FileContent#delete`). Hence `Mono.usingWhen`, which releases every
+  part on success, on refusal **and** on cancellation. Without it every slicer upload leaves a
+  second copy of the file on disk for ever.
+
+Because the reader buffers rather than streams, a `Part` is emitted only once it is whole, so
+`collectList` holds file *handles* and not file *bytes* - and routing by `part.name()` is then
+order-independent, which matters because the three slicers do not agree on whether `print` precedes
+`file`. The cost is named rather than fixed: a spilled part is re-read in **1024-byte** chunks
+(`FileContent#content`), so a 200 MiB upload crosses the pipeline in ~205,000 pieces where
+`/api-files` gets netty's own tens-of-kilobytes buffers - measured live at **1.59 MiB in 200 ms**,
+so ~27 s of copy on a 200 MiB file, on top of one extra disk write.
+
+**`DataBuffers.copyAndRelease` is the one `DataBuffer` -> `ByteBuffer` conversion in this module**,
+shared by both bulk inbound paths. The copy is required either way, and the two paths are fed
+differently: the raw body carries netty's pooled buffers, a multipart part carries plain heap ones
+(`DefaultDataBufferFactory.sharedInstance`, in both the in-memory and the temp-file case - which is
+also why an unread part leaks no pooled buffer and `delete()` alone is the whole of the cleanup).
+
+### IMPORTANT - a `@Bean WebFilter` is a global filter as well as whatever a chain does with it
+
+`LocalDevAutoLogin` is wired into `farmSecurity`'s chain at `AUTHENTICATION`, and
+`WebHttpHandlerBuilder` **also** collects it as a global `WebFilter` bean - which runs *after*
+whichever chain matched the request, because Spring Security's whole chain is one filter at order
+`-100`. So it ran against `/octoprint/**` too, the chain it is documented as not being part of, and
+unconditionally replaced the resolved printer with the administrator. Measured live on 2026-12-03:
+`GET /octoprint/api/printer` answering **500** with
+`Cannot cast UsernamePasswordAuthenticationToken to PrinterApiKeyAuthentication` for a request
+holding a perfectly good key, on a build whose every other test was green.
+
+The fix is that **an auto-login declines when the context already carries an authentication** - the
+right rule anyway, since the convenience is for a caller who presented *nothing* and a credential
+that was actually presented outranks it. The farm's own convenience is untouched, because the
+in-chain copy runs before `authorizeExchange` on a context that is still empty.
+`LocalProfileAutoLoginTest` is the guard and it **has to run under `@ActiveProfiles("local")`** - no
+other test has that bean in its context at all, which is the whole reason nothing caught this.
+**Before relying on a filter being scoped to a chain, ask whether it is also a bean of type
+`WebFilter`.**
+
+**`OctoPrintSecurityTest.Placeholder` is deleted rather than kept.** What it existed to prove was
+not "a 200 happened" but *which* printer the key resolved to, and `GET /octoprint/api/job` proves
+exactly that through the production path, because `Collaborators.forMachine` answers for the
+slicer's machine and throws for any other. Its write assertion is now a `POST /files/local` with no
+`file` part, asserted as **400**: reaching the controller is what a 400 means here, the same way
+`BootVuejsApplicationTests` treats a 500 as the useful signal. A second, parallel surface under
+this prefix would only be a place for the two to drift.
+
+**Live probe, 2026-12-03**, against MarlinSim on `localhost:8099` with the real H2 file and the
+`local` profile: `/version`, `/printer` and `/job` all 200 under a valid key and 401 without one,
+`/octoprint/api/settings` 404; a 213-byte upload with `select=true` and no `print` answered **201**
+and left `GET /api-jobs` **empty**; the same upload with `print=true` answered 201 and put thirteen
+blocks on the wire, `-> N21 G90*35` through `-> N33 M140 S0*85`, with
+`QUEUED -> ASSIGNED -> RUNNING -> COMPLETED` and `blocksSent 13, bytesSent 216/216`; `print=1`
+printed likewise; a body with no `file` part answered 400 with `{"error":…}` and stored nothing; and
+a **1.59 MiB** upload created the process's first `spring-multipart-*` directory - proving the spill
+- and left **zero** `.multipart` files behind.
+
 ### Rules for new work here
 
 - **`ReactiveUserDetailsService` is called on an event loop.** `FarmUserDetailsService` wraps the
@@ -2247,6 +2473,12 @@ the source, not suspected.
   already-scheduled publisher, so a caller cannot forget in the first place. That needs either
   Reactor in `api` or a frontend-local facade, and A4 is about to delete the `ObjectFactory`
   indirection those controllers use, so it is worth doing after rather than before.
+  **And `BlockingBoundaryTest` covers less than its own javadoc claims**: it holds one recording
+  `MachineManagementService` and no `JobService` or `GcodeFileService`, so `JobController`,
+  `GcodeFileController` and `OctoPrintController` are not in it - the first two not at all, and the
+  third's two paths asserted inside `OctoPrintControllerTest` instead, where the fakes already are.
+  Closing it means one recording `JobService` all three can share, which is a fifteen-method stub
+  and worth writing once rather than three times.
 - **The module boundaries are declared but not yet tight.** Four modules are verified, and the
   three closed ones depend on nothing but the shared kernel - but `core` is OPEN, so nothing stops
   a type that should belong to one module from being parked in the shared vocabulary instead.
@@ -2465,9 +2697,16 @@ the source, not suspected.
   between writing the bytes and committing the row leaves bytes nothing refers to. That order is
   deliberate - the other one leaves a row pointing at content that is not there, which is a file
   that lists fine and fails when a print starts - so the debt is the sweep, not the ordering.
-- **An upload has no size limit.** Nothing stops a client filling the disk; the memory is bounded
-  and the storage is not. A limit wants to be a configured maximum checked while streaming, which
-  is a few lines in `GcodeBlobStore.write` and a decision about what the number should be.
+- **An upload has no size limit, and since #181 it costs temp space as well as blob space.** Nothing
+  stops a client filling the disk; the memory is bounded and the storage is not. A limit wants to be
+  a configured maximum checked while streaming, which is a few lines in `GcodeBlobStore.write` and a
+  decision about what the number should be. The slicer upload adds a second, *earlier* unbounded
+  write: `spring.webflux.multipart.max-disk-usage-per-part` and `max-parts` are both `-1` by
+  default, so a multipart part is spilled whole to `${java.io.tmpdir}` before `GcodeBlobStore` sees
+  a byte of it, and there can be any number of parts. Both are one property each, and the number
+  they should be is the same unmade decision - so when the blob limit is chosen, these get it too.
+  The one thing that *is* bounded is the lifetime: every part is deleted when the request ends
+  (measured - a 1.59 MiB upload leaves zero `.multipart` files).
 - **A binary SD-card transfer cannot carry a file larger than the heap, so it refuses one instead.**
   `MbpTransfer` in `:gcode` holds the whole file by construction - it does no I/O, which is what
   keeps `:gcode` portable - so `SdUploader` collects a `byte[]` and caps it at

@@ -191,5 +191,36 @@
                                  onDelete="CASCADE"/>
     </changeSet>
 
+    <!--
+      The upload key a slicer addresses one machine with (issue #181).
+
+      One column rather than a table: a machine has exactly one key at a time, and rotating it
+      replaces the value rather than adding a second one. 64 characters is room for the 43 a
+      256-bit URL-safe Base64 token takes, with slack for a wider token later.
+
+      Nullable, and that is what lets the column be added to a populated database at all - every
+      existing row has no key. The BackfillApiKeys task then gives each of them one, calling the
+      same generator a registration does, so no row is left permanently keyless and a migrated row
+      is indistinguishable from a fresh one. There is no portable SQL for "32 random bytes,
+      URL-safe Base64" - H2's RANDOM_UUID() and PostgreSQL's gen_random_uuid() are both the
+      structured, identifier-shaped value the generator exists to avoid - so this is the first
+      customChange in this repository rather than a second definition of what a key is.
+
+      The unique constraint comes after the backfill, for the obvious reason: a column full of
+      nulls would satisfy it (both H2 and PostgreSQL allow repeated nulls in a unique index) and
+      say nothing, while the question the index answers - which machine does this key belong to -
+      has to have exactly one answer at the moment a slicer asks it.
+    -->
+    <changeSet id="5" author="agentic">
+        <addColumn tableName="printer_entity">
+            <column name="api_key" type="varchar(64)"/>
+        </addColumn>
+
+        <customChange class="org.qw3rtrun.p3d.management.db.BackfillApiKeys"/>
+
+        <addUniqueConstraint tableName="printer_entity" columnNames="api_key"
+                             constraintName="uq_printer_entity_api_key"/>
+    </changeSet>
+
 </databaseChangeLog>
 

@@ -11,7 +11,6 @@ import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.MapKeyColumn;
 import jakarta.persistence.OrderColumn;
-import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.NonNull;
@@ -50,6 +49,13 @@ import java.util.UUID;
  * decide which machines to dial again - so reverting it costs a reconnection and nothing says so
  * until the restart.
  *
+ * <p><strong>No {@code @AllArgsConstructor}, since issue #181.</strong> Lombok's version took every
+ * field, nothing ever called it - the three call sites in this repository all use the four-argument
+ * registration constructor below - and once {@link #apiKey} existed it was the one construction path
+ * that could hand out a machine with a null or a caller-chosen bearer credential. Deleting it is
+ * what makes "a registered machine has a key" true rather than nearly true; Hibernate's own
+ * {@code @NoArgsConstructor} is exempt because it is handed the persisted key by reflection.
+ *
  * <p><strong>No {@code @Version} here, unlike {@code JobEntity}</strong>, and the reason is that
  * there is nothing to tell the loser. A refusal in this module has no value type - {@code update}
  * returns a {@code Descriptor} and {@code orElseThrow}s - so an
@@ -62,7 +68,6 @@ import java.util.UUID;
 @Entity
 @DynamicUpdate
 @NoArgsConstructor
-@AllArgsConstructor
 @Getter
 public class PrinterEntity {
 
@@ -73,6 +78,27 @@ public class PrinterEntity {
     @NonNull
     String host;
     int port;
+
+    /**
+     * The bearer credential a slicer uploads with - issue #181. One per machine, which is how a
+     * PrusaSlicer or OrcaSlicer profile addresses <em>this</em> printer: the host and the path are
+     * the same for the whole farm and only the key differs, so a slicer needs no per-printer URL
+     * and the farm needs no port per machine.
+     *
+     * <p>Generated in the registration constructor, replaced by {@link #regenerateApiKey()}, and
+     * written by nothing else - an edit cannot set it, because a credential a form can state is a
+     * credential an operator can choose badly. {@code unique}, because the whole of the lookup is
+     * key to machine and two rows sharing one would make that question ambiguous at the one moment
+     * it is being used to decide whose printer a file is going to.
+     *
+     * <p>Nullable in the schema and never null on a row this application wrote: the column arrived
+     * on an existing database (changeset 5), so nullability is what let it be added, and the
+     * migration's own backfill is what means no row is left keyless. A blank or absent key is
+     * refused by {@code MachineManagementService.machineByApiKey} before the query is made, so a
+     * null here could never authenticate even if one appeared.
+     */
+    @Column(name = "api_key", unique = true, length = 64)
+    String apiKey;
 
     /**
      * The roster's record of where this machine's connection was, last time anything said. The
@@ -142,13 +168,19 @@ public class PrinterEntity {
     @Column(name = "tag")
     Set<String> tags = new HashSet<>();
 
-    /** A machine as it is registered: reachable, and nothing known about it yet. */
+    /** A machine as it is registered: reachable, with its own upload key, and nothing known about it yet. */
     public PrinterEntity(UUID id, String name, String host, int port) {
         this.id = id;
         this.name = name;
         this.host = host;
         this.port = port;
         this.connectionState = MachineConnectionState.OFFLINE;
+        this.apiKey = ApiKeys.generate();
+    }
+
+    /** Replaces the upload key, which is the whole of what rotating one means - see {@link #apiKey}. */
+    public void regenerateApiKey() {
+        this.apiKey = ApiKeys.generate();
     }
 
     /** Where the machine's connection was, last time {@code core} said. Never null. */

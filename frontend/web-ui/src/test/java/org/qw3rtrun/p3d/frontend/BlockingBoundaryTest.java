@@ -91,6 +91,24 @@ class BlockingBoundaryTest {
             public void delete(UUID uuid) {
                 record();
             }
+
+            @Override
+            public Optional<UUID> machineByApiKey(String apiKey) {
+                record();
+                return Optional.of(descriptor.uuid());
+            }
+
+            @Override
+            public Optional<String> apiKey(UUID uuid) {
+                record();
+                return Optional.of("a-key");
+            }
+
+            @Override
+            public Optional<String> regenerateApiKey(UUID uuid) {
+                record();
+                return Optional.of("a-new-key");
+            }
         };
     }
 
@@ -127,6 +145,25 @@ class BlockingBoundaryTest {
     @Test
     void deletingAPrinterRunsOffTheCallersThread() {
         management().delete().uri("/api-manager/" + descriptor.uuid()).exchange().expectStatus().isOk();
+
+        assertRanOffTheCallersThread();
+    }
+
+    // The two upload-key verbs (#181). Easy to get wrong in the direction this test exists to
+    // catch: both are one-liners around an Optional, and an Optional returned straight from a
+    // handler reads as though the lazy Mono around it had moved something.
+    @Test
+    void readingAnUploadKeyRunsOffTheCallersThread() {
+        management().get().uri("/api-manager/" + descriptor.uuid() + "/api-key")
+                .exchange().expectStatus().isOk();
+
+        assertRanOffTheCallersThread();
+    }
+
+    @Test
+    void rotatingAnUploadKeyRunsOffTheCallersThread() {
+        management().post().uri("/api-manager/" + descriptor.uuid() + "/api-key/regenerate")
+                .exchange().expectStatus().isOk();
 
         assertRanOffTheCallersThread();
     }

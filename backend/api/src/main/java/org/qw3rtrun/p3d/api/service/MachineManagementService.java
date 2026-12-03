@@ -53,6 +53,53 @@ public interface MachineManagementService {
     Stream<Descriptor> fetchAll();
 
     /**
+     * The machine a slicer's upload key addresses, or empty when no machine holds that key - issue
+     * #181.
+     *
+     * <p>The one question the {@code /octoprint/**} filter chain asks, and the reason this is a
+     * {@code UUID} rather than a {@code Descriptor}: what the caller needs is which printer the file
+     * is going to, and handing back the projection as well would put a machine's whole record behind
+     * a credential whose only job is to say who is calling.
+     *
+     * <p><strong>A null, blank or unknown key is empty, never an exception.</strong> An absent
+     * credential is the ordinary case on this path - it is what a misconfigured slicer and a port
+     * scan both look like - and the chain turns empty into 401. Implementations must refuse a blank
+     * key <em>before</em> querying: a row with no key must not be reachable by asking for none.
+     */
+    Optional<UUID> machineByApiKey(String apiKey);
+
+    /**
+     * One machine's upload key, or empty when the farm holds no such machine.
+     *
+     * <p><strong>Deliberately not a field on {@link Descriptor}.</strong> A {@code Descriptor} is the
+     * farm's general projection: it is what {@code GET /api-manager} hands every signed-in
+     * {@code VIEWER}, what the dashboard's sidebar is built from, and what every page's model
+     * carries. A bearer credential on it would be readable by everyone who may look at the farm, and
+     * holding one is enough to upload and start a print - the same reasoning that keeps a password
+     * hash off {@code UserController.Account}. So the key has a read of its own, and the chain
+     * guards that read as {@code ADMIN}.
+     *
+     * <p>Empty also when the row exists and carries no key, which no row this application wrote ever
+     * does - see changeset 5's backfill. The two cases are not distinguished because a caller can do
+     * nothing different with them: in both, there is no key to show.
+     */
+    Optional<String> apiKey(UUID uuid);
+
+    /**
+     * Replaces a machine's upload key and returns the new one, or empty when the farm holds no such
+     * machine.
+     *
+     * <p>Returns the key rather than nothing, because the only moment anybody can act on a rotation
+     * is while they are looking at the answer - a slicer profile has to be edited to match.
+     *
+     * <p><strong>Announces nothing.</strong> No replica holds a key: {@code MRegisteredEvent} does
+     * not carry one, nothing in {@code core} names it, and the filter chain reads it from the row on
+     * every request. So there is no copy to invalidate, and the old key stops working on the next
+     * request.
+     */
+    Optional<String> regenerateApiKey(UUID uuid);
+
+    /**
      * Removes a machine, if it is there.
      *
      * <p><strong>Deliberately returns nothing, and an unknown id is not an error</strong> - issue

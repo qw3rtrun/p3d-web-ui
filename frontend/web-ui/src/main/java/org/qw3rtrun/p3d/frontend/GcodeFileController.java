@@ -40,8 +40,8 @@ import java.util.function.Supplier;
  * lifetime ends.</strong> {@code api} may not name a Spring type - it is the vocabulary every
  * submodel is written in - so the store takes {@code ByteBuffer}. WebFlux hands out pooled,
  * reference-counted {@code DataBuffer}s that must be released, and this is the only place that
- * knows both facts, so this is where the copy and the release happen. One copy per chunk, chunks
- * being tens of kilobytes.
+ * knows both facts, so the copy and the release happen together, in {@link DataBuffers}. One copy
+ * per chunk, chunks being tens of kilobytes.
  */
 @Slf4j
 @RestController
@@ -59,20 +59,7 @@ public class GcodeFileController {
     @PostMapping(consumes = MediaType.ALL_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
     public Mono<GcodeFile> upload(@RequestHeader(value = "X-File-Name", defaultValue = "upload.gcode") String name,
                                   @RequestBody Flux<DataBuffer> body) {
-        return Mono.from(files.store(name, body.map(GcodeFileController::toByteBuffer)));
-    }
-
-    // Copied, not wrapped: a view would hand the store a window onto memory this method is about to
-    // release back to the pool, correct only while the store consumes it synchronously - a contract
-    // the signature cannot state.
-    private static ByteBuffer toByteBuffer(DataBuffer buffer) {
-        try {
-            var copy = ByteBuffer.allocate(buffer.readableByteCount());
-            buffer.toByteBuffer(copy);
-            return copy;
-        } finally {
-            DataBufferUtils.release(buffer);
-        }
+        return Mono.from(files.store(name, body.map(DataBuffers::copyAndRelease)));
     }
 
     @GetMapping(produces = MediaType.APPLICATION_JSON_VALUE)

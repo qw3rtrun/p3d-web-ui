@@ -452,8 +452,12 @@ onUnmounted(() => {
            same reason the monitor page's dead tab wraps its anchor. Native rather than a Bootstrap
            tooltip, since startTheme() constructs those once before any island has rendered. -->
       <div class="col-auto">
-        <div class="d-flex flex-wrap gap-3">
-          <div class="form-check mb-2"
+        <!-- form-check-inline, not a flex row of block-level form-checks: a flex item shrinks below
+             its label's natural width before it wraps, which is what was clipping "Binary Transfer"
+             against the next checkbox. Inline-block sizes each to its content and wraps the line
+             instead, so three checkboxes need no gap trick to stay legible at any width. -->
+        <div>
+          <div class="form-check form-check-inline"
                :title="mayUseBinary ? undefined
                        : 'Unavailable: this firmware did not report BINARY_FILE_TRANSFER.'">
             <input id="storage-binary" v-model="binary" class="form-check-input" type="checkbox"
@@ -462,13 +466,13 @@ onUnmounted(() => {
           </div>
           <!-- Not gated on the binary capability, though it only changes a binary transfer: the
                tooltip says which, since a label that fits in the space cannot. -->
-          <div class="form-check mb-2"
+          <div class="form-check form-check-inline"
                title="A binary transfer copies the file byte for byte unless this is ticked. An ASCII transfer leaves comments out either way.">
             <input id="storage-trim" v-model="trim" class="form-check-input" type="checkbox"
                    :disabled="!canAct"/>
             <label class="form-check-label" for="storage-trim">Trim GCode</label>
           </div>
-          <div class="form-check mb-2"
+          <div class="form-check form-check-inline"
                title="Unticked, the file is only kept on the server - Transfer to Printer in the table below puts it on the card whenever the machine is free.">
             <input id="storage-to-card" v-model="toCard" class="form-check-input" type="checkbox"
                    :disabled="!canAct"/>

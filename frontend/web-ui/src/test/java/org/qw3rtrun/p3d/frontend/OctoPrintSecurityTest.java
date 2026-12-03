@@ -2,21 +2,13 @@ package org.qw3rtrun.p3d.frontend;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.qw3rtrun.p3d.frontend.security.PrinterApiKeyAuthentication;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
-import org.springframework.security.core.context.ReactiveSecurityContextHolder;
-import org.springframework.security.core.context.SecurityContext;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import org.springframework.util.LinkedMultiValueMap;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.reactive.function.BodyInserters;
-import reactor.core.publisher.Mono;
 
 import java.time.Duration;
 
@@ -34,55 +26,30 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * nothing outside it. Two chains that overlapped in either direction would each hand out the other's
  * access, and {@code securityMatcher} scoping is only an exclusion if something says so.
  *
- * <p>{@link Placeholder} stands in for the OctoPrint controller that issue #181's follow-up work
- * adds: nothing is served under this prefix yet, so without it the only observable difference
- * between "authenticated" and "refused" would be 404 against 401 - true, but it would prove nothing
- * about the <em>resolved printer</em>, which is the whole point of authenticating by key. It reads
- * the machine back out of the security context exactly as the real controller will.
+ * <p><strong>Every assertion runs against the real controller.</strong> A test-scope
+ * {@code Placeholder} stood in for it while the chain was built, and it is deleted now rather than
+ * kept beside the real thing: what it existed to prove was not "a 200 happened" - that would be
+ * true of any handler - but <em>which printer the key resolved to</em>, and
+ * {@code GET /octoprint/api/job} proves exactly that through the production code path, since
+ * {@code Collaborators.forMachine} answers for the slicer's machine and throws for any other. A
+ * second, parallel surface under this prefix would be a place for the two to drift.
  *
  * <p>Bound to a real port, like {@code FarmSecurityTest}, because what is under test includes which
  * cookies the server does and does not issue.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@Import({BootVuejsApplicationTests.Collaborators.class, OctoPrintSecurityTest.Placeholder.class})
+@Import(BootVuejsApplicationTests.Collaborators.class)
 class OctoPrintSecurityTest {
 
     /**
-     * A placeholder for the real OctoPrint endpoints, in test scope only. It answers with the
-     * machine the key resolved to, which is what the controller added later will read.
+     * The read that is scoped to a machine. {@code /octoprint/api/version} would do for every
+     * assertion about <em>whether</em> a caller gets in, and proves nothing about <em>which</em>
+     * printer it got into.
      */
-    @TestConfiguration
-    static class Placeholder {
+    private static final String PATH = "/octoprint/api/job";
 
-        // No @Bean method for it: a @Component-annotated member class of a configuration class is
-        // registered by the configuration class parser on its own, and declaring it both ways makes
-        // two beans with the same mappings - "Ambiguous mapping. Cannot map 'whichMachine' method".
-        @RestController
-        public static class WhichMachine {
-
-            @GetMapping("/octoprint/api/_which-machine")
-            public Mono<String> get() {
-                return machine();
-            }
-
-            // A POST as well, because a slicer's upload is one and it carries no CSRF token: the
-            // farm's chain answers an anonymous write 403 before authentication is consulted, and
-            // this chain must not.
-            @PostMapping("/octoprint/api/_which-machine")
-            public Mono<String> post() {
-                return machine();
-            }
-
-            private static Mono<String> machine() {
-                return ReactiveSecurityContextHolder.getContext()
-                        .map(SecurityContext::getAuthentication)
-                        .cast(PrinterApiKeyAuthentication.class)
-                        .map(authentication -> authentication.machine().toString());
-            }
-        }
-    }
-
-    private static final String PATH = "/octoprint/api/_which-machine";
+    /** The write. A slicer's upload is a {@code POST} carrying no CSRF token. */
+    private static final String WRITE = "/octoprint/api/files/local";
 
     @Value("${local.server.port}")
     private int port;
@@ -97,28 +64,82 @@ class OctoPrintSecurityTest {
 
     // ---------------------------------------------------------------- the key gets in
 
-    /** The key names the machine, which is why there is no printer id in the path. */
+    /**
+     * The key names the machine, which is why there is no printer id in the path. The body is the
+     * proof: {@code Collaborators.forMachine} answers only for the slicer's own machine and throws
+     * for every other, so a controller reading the wrong id would be a 500 rather than a 200 with
+     * somebody else's job in it.
+     */
     @Test
     void aValidKeyAuthenticatesAndNamesItsMachine() {
         web.get().uri(PATH)
                 .header("X-Api-Key", BootVuejsApplicationTests.Collaborators.SLICER_KEY)
                 .exchange()
                 .expectStatus().isOk()
-                .expectBody(String.class)
-                .isEqualTo(BootVuejsApplicationTests.Collaborators.SLICER_MACHINE.toString());
+                .expectBody()
+                .jsonPath("$.job.file.name")
+                .isEqualTo(BootVuejsApplicationTests.Collaborators.SLICER_MACHINES_JOB);
     }
 
-    /** And a write gets through with no CSRF token, which is the whole reason CSRF is off here. */
+    /**
+     * And a write gets through with no CSRF token, which is the whole reason CSRF is off here.
+     *
+     * <p>Asserted as <strong>400</strong>, deliberately: the body carries no {@code file} part, so
+     * reaching the controller is exactly what a 400 means - the same reasoning
+     * {@code BootVuejsApplicationTests} uses when it treats a 500 as the useful signal. A 401 or a
+     * 403 would mean the request never got there, which is what this test is about.
+     */
     @Test
     void aValidKeyMayWriteWithNoCsrfToken() {
-        web.post().uri(PATH)
+        web.post().uri(WRITE)
                 .header("X-Api-Key", BootVuejsApplicationTests.Collaborators.SLICER_KEY)
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue("{}")
+                .contentType(MediaType.MULTIPART_FORM_DATA)
+                .body(BodyInserters.fromMultipartData("print", "true"))
+                .exchange()
+                .expectStatus().isBadRequest()
+                .expectBody()
+                .jsonPath("$.error").exists();
+    }
+
+    /**
+     * The capability probe answers to any valid key and is <strong>not</strong> {@code permitAll}.
+     * It is the one endpoint here that needs no printer, which is exactly why it would have been
+     * the easy one to carve an exception out of - and a slicer-facing path served by no chain at
+     * all is how a prefix stops being a boundary.
+     */
+    @Test
+    void theVersionProbeIsBehindTheKeyLikeEverythingElse() {
+        web.get().uri("/octoprint/api/version")
+                .header("X-Api-Key", BootVuejsApplicationTests.Collaborators.SLICER_KEY)
                 .exchange()
                 .expectStatus().isOk()
-                .expectBody(String.class)
-                .isEqualTo(BootVuejsApplicationTests.Collaborators.SLICER_MACHINE.toString());
+                .expectBody().jsonPath("$.api").isEqualTo("0.1");
+
+        web.get().uri("/octoprint/api/version").exchange().expectStatus().isUnauthorized();
+    }
+
+    /** The other scoped read, for the same reason - a slicer's "Test connection" calls it. */
+    @Test
+    void thePrinterProbeAnswersUnderAValidKey() {
+        web.get().uri("/octoprint/api/printer")
+                .header("X-Api-Key", BootVuejsApplicationTests.Collaborators.SLICER_KEY)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.state.flags.printing").isEqualTo(true);
+    }
+
+    /**
+     * An unmapped path under this prefix is an ordinary 404 - <strong>authenticated</strong>, so
+     * nothing is behind the chain by accident, and not swallowed by a catch-all. There is no SPA
+     * fallback here, which is what this asserts rather than assumes.
+     */
+    @Test
+    void anUnmappedSlicerPathIsNotFoundRatherThanHandled() {
+        web.get().uri("/octoprint/api/settings")
+                .header("X-Api-Key", BootVuejsApplicationTests.Collaborators.SLICER_KEY)
+                .exchange().expectStatus().isNotFound();
+
+        web.get().uri("/octoprint/api/settings").exchange().expectStatus().isUnauthorized();
     }
 
     /**
@@ -180,9 +201,9 @@ class OctoPrintSecurityTest {
      */
     @Test
     void anUnauthenticatedWriteIsRefusedForWantOfAKeyAndNotAToken() {
-        web.post().uri(PATH)
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue("{}")
+        web.post().uri(WRITE)
+                .contentType(MediaType.MULTIPART_FORM_DATA)
+                .body(BodyInserters.fromMultipartData("print", "true"))
                 .exchange()
                 .expectStatus().isUnauthorized();
     }

@@ -29,7 +29,12 @@ public final class PrinterApiKeyAuthentication extends AbstractAuthenticationTok
 
     private final UUID machine;
 
-    PrinterApiKeyAuthentication(UUID machine) {
+    /**
+     * Public so a controller test can put one in a reactive security context without standing the
+     * whole filter chain up - the type carries no credential, and asserting authentication only
+     * means anything inside a context something wrote, which outside this package is a test.
+     */
+    public PrinterApiKeyAuthentication(UUID machine) {
         super(List.of());
         this.machine = machine;
         setAuthenticated(true);

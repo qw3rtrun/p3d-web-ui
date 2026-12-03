@@ -12,6 +12,7 @@ import org.qw3rtrun.p3d.api.jobs.JobOutcome;
 import org.qw3rtrun.p3d.api.jobs.JobProgress;
 import org.qw3rtrun.p3d.api.jobs.JobRequirements;
 import org.qw3rtrun.p3d.api.jobs.JobService;
+import org.qw3rtrun.p3d.api.jobs.JobState;
 import org.qw3rtrun.p3d.api.model.ConnectionDetails;
 import org.qw3rtrun.p3d.api.model.ConnectionStatus;
 import org.qw3rtrun.p3d.api.model.Descriptor;
@@ -31,6 +32,7 @@ import org.springframework.session.ReactiveMapSessionRepository;
 import org.springframework.session.ReactiveSessionRepository;
 
 import java.nio.ByteBuffer;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -146,6 +148,13 @@ class BootVuejsApplicationTests {
 
         /** Its key. Anything else must not authenticate. */
         static final String SLICER_KEY = "a-valid-slicer-upload-key";
+
+        /**
+         * The file name of the job {@link #SLICER_MACHINE} is running - what
+         * {@code GET /octoprint/api/job} reports back, and therefore the proof that the key named
+         * the <em>right</em> machine rather than merely a valid one.
+         */
+        static final String SLICER_MACHINES_JOB = "the-slicer-machines-job.gcode";
 
         @Bean
         MachineManagementService machines() {
@@ -305,9 +314,23 @@ class BootVuejsApplicationTests {
                     throw new UnsupportedOperationException("not expected during a context load");
                 }
 
+                /**
+                 * Working for one machine, for the reason {@code machineByApiKey} is: it is what
+                 * {@code GET /octoprint/api/job} reads, so a version that threw would make "the key
+                 * named the wrong machine" indistinguishable from "the lookup blew up" - and that
+                 * endpoint is now how {@code OctoPrintSecurityTest} proves <em>which</em> printer a
+                 * key resolved to, which the deleted placeholder controller used to prove.
+                 */
                 @Override
                 public List<Job> forMachine(UUID machineId) {
-                    throw new UnsupportedOperationException("not expected during a context load");
+                    if (!SLICER_MACHINE.equals(machineId)) {
+                        throw new UnsupportedOperationException(
+                                "no machine but the slicer's own is expected here: " + machineId);
+                    }
+                    return List.of(new Job(UUID.randomUUID(), UUID.randomUUID(),
+                            SLICER_MACHINES_JOB, SLICER_MACHINE, JobState.RUNNING, null,
+                            LocalDateTime.now(), LocalDateTime.now(), null, JobProgress.none(),
+                            JobRequirements.any()));
                 }
             };
         }

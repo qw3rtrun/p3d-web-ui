@@ -82,4 +82,15 @@ public interface GcodeFileService {
      */
     default void rememberShortName(UUID id, String shortName) {
     }
+
+    /**
+     * The preview picture the slicer embedded in this file, read when it was stored. Empty for an
+     * unknown id and for a file that carries no picture a browser can show.
+     *
+     * <p>Defaults to "none", for the same reason as {@link #shortName}: most test doubles have no
+     * use for it.
+     */
+    default Optional<Thumbnail> thumbnail(UUID id) {
+        return Optional.empty();
+    }
 }

@@ -236,7 +236,7 @@ class JobFeederTest {
         public Optional<GcodeFile> fetch(UUID id) {
             return fileId.equals(id)
                     ? Optional.of(new GcodeFile(fileId, "abandoned.gcode", null, "hash", 12, 3,
-                    LocalDateTime.now(), null))
+                    LocalDateTime.now(), null, false))
                     : Optional.empty();
         }
 

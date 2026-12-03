@@ -31,7 +31,7 @@ class GcodeFileFetchStatusTest {
 
     private final GcodeFile held = new GcodeFile(UUID.randomUUID(), "benchy.gcode", null,
             "a".repeat(64), 1024L, 42L,
-            LocalDateTime.of(2026, 10, 31, 12, 0), SliceInfo.unknown());
+            LocalDateTime.of(2026, 10, 31, 12, 0), SliceInfo.unknown(), false);
 
     // A store that holds exactly one file and has never heard of any other id.
     private final GcodeFileService files = new GcodeFileService() {

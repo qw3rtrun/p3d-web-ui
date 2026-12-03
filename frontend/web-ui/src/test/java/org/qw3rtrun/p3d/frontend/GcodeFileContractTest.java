@@ -39,14 +39,18 @@ class GcodeFileContractTest {
     }
 
     private static GcodeFile file(String shortName, SliceInfo slice) {
-        return new GcodeFile(UUID.randomUUID(), "benchy.gcode", shortName, "a".repeat(64),
-                2_847_561L, 73_204L, LocalDateTime.of(2026, 11, 2, 16, 45, 26), slice);
+        return file(shortName, slice, false);
     }
 
-    // The eight components, under the names the browser's GcodeFile declares. sizeBytes is the
+    private static GcodeFile file(String shortName, SliceInfo slice, boolean thumbnail) {
+        return new GcodeFile(UUID.randomUUID(), "benchy.gcode", shortName, "a".repeat(64),
+                2_847_561L, 73_204L, LocalDateTime.of(2026, 11, 2, 16, 45, 26), slice, thumbnail);
+    }
+
+    // The nine components, under the names the browser's GcodeFile declares. sizeBytes is the
     // denominator an SD transfer's progress bar divides by; slice is the field that was missing.
     @Test
-    void aStoredFileCarriesAllEightOfItsComponents() {
+    void aStoredFileCarriesAllNineOfItsComponents() {
         var payload = mapper.readTree(mapper.writeValueAsString(file(SliceInfo.unknown())));
 
         assertEquals("benchy.gcode", payload.get("name").asString());
@@ -58,6 +62,19 @@ class GcodeFileContractTest {
                 "a timestamp as an ISO string, not an array of numbers");
         assertTrue(payload.has("slice"), "what the slicer said reaches the browser at all");
         assertTrue(payload.has("shortName"), "the other name this file goes by, on a card");
+        assertTrue(payload.has("thumbnail"), "whether there is a preview picture to ask for");
+    }
+
+    // A boolean and never the picture: a listing of a hundred files must not carry a hundred images.
+    // The page asks /api-files/{id}/thumbnail for the one it shows, and only when this says yes.
+    @Test
+    void whetherThereIsAThumbnailIsAFlagNotThePicture() {
+        var with = mapper.readTree(mapper.writeValueAsString(file(null, SliceInfo.unknown(), true)));
+        var without = mapper.readTree(mapper.writeValueAsString(file(SliceInfo.unknown())));
+
+        assertTrue(with.get("thumbnail").isBoolean());
+        assertTrue(with.get("thumbnail").booleanValue());
+        assertFalse(without.get("thumbnail").booleanValue());
     }
 
     // The field is present and null rather than absent, so a page matching a stored file against an

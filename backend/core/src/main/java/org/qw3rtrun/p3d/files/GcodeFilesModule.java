@@ -4,6 +4,7 @@ import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.files.service.GcodeBlobStore;
 import org.qw3rtrun.p3d.files.service.GcodeFileRepository;
 import org.qw3rtrun.p3d.files.service.GcodeFileServiceImpl;
+import org.qw3rtrun.p3d.files.service.GcodeThumbnailRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -30,7 +31,8 @@ public class GcodeFilesModule {
     }
 
     @Bean
-    public GcodeFileService gcodeFileService(GcodeFileRepository repo, GcodeBlobStore blobs) {
-        return new GcodeFileServiceImpl(repo, blobs);
+    public GcodeFileService gcodeFileService(GcodeFileRepository repo, GcodeBlobStore blobs,
+                                             GcodeThumbnailRepository thumbnails) {
+        return new GcodeFileServiceImpl(repo, blobs, thumbnails);
     }
 }

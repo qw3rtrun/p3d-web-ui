@@ -68,4 +68,27 @@
         </addColumn>
     </changeSet>
 
+    <!--
+      The preview picture a slicer embedded in a file, decoded - PNG or JPEG, kilobytes, which is
+      why this one is a BLOB where the G-code itself never is. A table of its own so a listing never
+      loads a picture and gcode_file stays a row nothing rewrites.
+
+      One row per file that has been read; media_type (and with it everything else) is null when
+      the file carries no picture a browser can show. No row at all means "never read" - the files
+      stored before this changeset - which GcodeFileServiceImpl.backfillThumbnails reads once.
+    -->
+    <changeSet id="3" author="agentic">
+        <createTable tableName="gcode_thumbnail">
+            <column name="file_id" type="uuid">
+                <constraints primaryKey="true" nullable="false"
+                             foreignKeyName="fk_gcode_thumbnail_file"
+                             references="gcode_file(id)" deleteCascade="true"/>
+            </column>
+            <column name="media_type" type="varchar(32)"/>
+            <column name="width" type="int"/>
+            <column name="height" type="int"/>
+            <column name="data" type="blob"/>
+        </createTable>
+    </changeSet>
+
 </databaseChangeLog>

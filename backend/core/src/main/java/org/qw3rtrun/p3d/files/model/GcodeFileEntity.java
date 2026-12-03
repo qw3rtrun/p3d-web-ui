@@ -104,9 +104,13 @@ public class GcodeFileEntity {
         this.shortName = shortName;
     }
 
-    /** This row as the record that leaves the module. An entity never does. */
-    public GcodeFile describe() {
+    /**
+     * This row as the record that leaves the module. An entity never does. Whether there is a
+     * thumbnail is the caller's to say: the picture is a row of {@link GcodeThumbnailEntity}'s,
+     * not a column here.
+     */
+    public GcodeFile describe(boolean thumbnail) {
         return new GcodeFile(id, name, shortName, contentHash, sizeBytes, lineCount, uploadedAt,
-                new SliceInfo(slicer, estimatedSeconds, filamentMillimetres, layerHeight));
+                new SliceInfo(slicer, estimatedSeconds, filamentMillimetres, layerHeight), thumbnail);
     }
 }

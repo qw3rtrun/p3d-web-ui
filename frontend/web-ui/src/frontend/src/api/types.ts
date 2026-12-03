@@ -286,7 +286,7 @@ export interface SliceInfo {
 /**
  * One file the server holds - `api.files.GcodeFile`. `sizeBytes` is an upload's denominator.
  *
- * Eight fields, matching the record's eight components - this file carried six for a while, missing
+ * Nine fields, matching the record's nine components - this file carried six for a while, missing
  * `slice`, so everything the slicer said was parsed and stored and then discarded in the browser.
  * `GcodeFileContractTest` is what notices now.
  *
@@ -304,6 +304,9 @@ export interface GcodeFile {
     lineCount: number
     uploadedAt: string
     slice: SliceInfo
+    // Whether `files.thumbnailUrl(id)` has a picture behind it. A flag, never the image: a listing
+    // carries no picture bytes, and the page fetches only the ones it shows.
+    thumbnail: boolean
 }
 
 /**

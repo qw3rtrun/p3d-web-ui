@@ -21,6 +21,9 @@ import java.util.UUID;
  * @param contentHash SHA-256 of the bytes, lower-case hex
  * @param uploadedAt  when first stored - a re-upload of the same bytes does not move this
  * @param slice       what the slicer said, never null
+ * @param thumbnail   whether the slicer embedded a preview picture that {@link GcodeFileService#thumbnail}
+ *                    will answer with - a flag rather than the picture, so a listing carries no image
+ *                    bytes
  */
 public record GcodeFile(UUID id,
                         String name,
@@ -29,7 +32,8 @@ public record GcodeFile(UUID id,
                         long sizeBytes,
                         long lineCount,
                         LocalDateTime uploadedAt,
-                        SliceInfo slice) {
+                        SliceInfo slice,
+                        boolean thumbnail) {
 
     public GcodeFile {
         slice = slice == null ? SliceInfo.unknown() : slice;

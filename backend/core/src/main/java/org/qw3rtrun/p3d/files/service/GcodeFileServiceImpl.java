@@ -5,8 +5,13 @@ import lombok.extern.slf4j.Slf4j;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.files.SliceInfo;
+import org.qw3rtrun.p3d.api.files.Thumbnail;
 import org.qw3rtrun.p3d.files.model.GcodeFileEntity;
+import org.qw3rtrun.p3d.files.model.GcodeThumbnailEntity;
 import org.reactivestreams.Publisher;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.dao.DataIntegrityViolationException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -27,6 +32,11 @@ import java.util.stream.Stream;
  * them agreeing - the blob is written first and the row second, so the worst a crash between them
  * can do is leave bytes nothing refers to. The other order would leave a row pointing at content
  * that is not there, which is a file that appears in a list and fails when a print starts.
+ *
+ * <p>The slicer's preview picture is read on the way in too, for every upload whichever door it
+ * came through - the Storage tab and the OctoPrint emulation both end in {@link #store} - and kept in
+ * {@link GcodeThumbnailRepository}'s table. Files stored before that table existed are read once,
+ * after start up, by {@link #backfillThumbnails}.
  */
 @Slf4j
 @RequiredArgsConstructor
@@ -34,6 +44,7 @@ public class GcodeFileServiceImpl implements GcodeFileService {
 
     private final GcodeFileRepository repo;
     private final GcodeBlobStore blobs;
+    private final GcodeThumbnailRepository thumbnails;
 
     /**
      * Streams the upload to disk, then records it - or finds it was already held. The content is
@@ -55,14 +66,64 @@ public class GcodeFileServiceImpl implements GcodeFileService {
         if (existing.isPresent()) {
             log.info("{} is the same file as {}, so it was not stored twice",
                     name, existing.get().getName());
-            return existing.get().describe();
+            return existing.get().describe(readThumbnailOnce(existing.get()));
         }
-        var entity = new GcodeFileEntity(
+        var entity = repo.save(new GcodeFileEntity(
                 UUID.randomUUID(), name, stored.contentHash(), stored.sizeBytes(),
-                stored.lineCount(), LocalDateTime.now(), readSlice(stored.contentHash()));
+                stored.lineCount(), LocalDateTime.now(), readSlice(stored.contentHash())));
         log.info("stored {} as {} ({} bytes, {} lines)",
                 name, stored.contentHash(), stored.sizeBytes(), stored.lineCount());
-        return repo.save(entity).describe();
+        return entity.describe(readThumbnailOnce(entity));
+    }
+
+    /**
+     * Reads and records the file's picture unless that has already been done, answering whether it
+     * has one. The re-upload path asks too, so a file stored before thumbnails existed gets one the
+     * moment somebody uploads it again rather than only at the next restart.
+     */
+    private boolean readThumbnailOnce(GcodeFileEntity entity) {
+        var known = thumbnails.findById(entity.getId());
+        if (known.isPresent()) {
+            return known.get().getMediaType() != null;
+        }
+        var read = readThumbnail(entity.getContentHash());
+        try {
+            thumbnails.save(new GcodeThumbnailEntity(entity.getId(), read));
+        } catch (DataIntegrityViolationException raced) {
+            // the backfill or a concurrent re-upload recorded the same picture first
+            log.debug("the thumbnail of {} was recorded concurrently", entity.getName());
+        }
+        return read.isPresent();
+    }
+
+    /** Like a missing slicer header, an unreadable picture is not fatal: the file is still a file. */
+    private Optional<Thumbnail> readThumbnail(String contentHash) {
+        try {
+            return ThumbnailReader.read(blobs.head(contentHash));
+        } catch (IOException e) {
+            log.warn("could not read the thumbnail of {}", contentHash, e);
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Reads the picture of every file that has never been read - the ones stored before the
+     * thumbnail table existed. Each file is read once ever: a file found to have no picture still
+     * gets a row saying so. Off the starting thread, since it is file I/O over the whole store and
+     * nothing waits for it.
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void backfillThumbnails() {
+        Schedulers.boundedElastic().schedule(() -> {
+            var read = thumbnails.filesRead();
+            var unread = repo.findAll().stream().filter(e -> !read.contains(e.getId())).toList();
+            if (unread.isEmpty()) {
+                return;
+            }
+            long found = unread.stream().filter(this::readThumbnailOnce).count();
+            log.info("read the thumbnails of {} files stored before thumbnails were kept; {} had one",
+                    unread.size(), found);
+        });
     }
 
     /** A file whose comments could not be read is still a file, so a failure here is not fatal. */
@@ -77,15 +138,16 @@ public class GcodeFileServiceImpl implements GcodeFileService {
 
     @Override
     public Optional<GcodeFile> fetch(UUID id) {
-        return repo.findById(id).map(e -> e.describe());
+        return repo.findById(id)
+                .map(e -> e.describe(thumbnails.existsByFileIdAndMediaTypeIsNotNull(id)));
     }
 
     @Override
     public Stream<GcodeFile> fetchAll() {
+        var withPicture = thumbnails.filesWithPicture();
         return repo.findAll().stream()
-                .sorted(Comparator.comparing(e -> e.describe().uploadedAt(),
-                        Comparator.reverseOrder()))
-                .map(e -> e.describe());
+                .sorted(Comparator.comparing(GcodeFileEntity::getUploadedAt, Comparator.reverseOrder()))
+                .map(e -> e.describe(withPicture.contains(e.getId())));
     }
 
     /**
@@ -122,6 +184,11 @@ public class GcodeFileServiceImpl implements GcodeFileService {
             }
             blobs.remove(entity.getContentHash());
         });
+    }
+
+    @Override
+    public Optional<Thumbnail> thumbnail(UUID id) {
+        return thumbnails.findById(id).flatMap(GcodeThumbnailEntity::describe);
     }
 
     @Override

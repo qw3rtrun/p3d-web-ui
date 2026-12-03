@@ -591,6 +591,7 @@ onUnmounted(() => {
       <table v-else class="table table-sm align-middle">
         <thead>
         <tr>
+          <th scope="col" class="thumbnail-cell"><span class="visually-hidden">Preview</span></th>
           <th scope="col">Name</th>
           <th scope="col">Size</th>
           <th scope="col">Estimated time</th>
@@ -600,6 +601,16 @@ onUnmounted(() => {
         </thead>
         <tbody>
         <tr v-for="row in rows" :key="row.stored.id" :title="sliceDetail(row.stored.slice)">
+          <!-- The picture the slicer embedded, read when the file was stored. A link to the full size,
+               since a 300px preview shrunk to a row's height is for recognising a part, not
+               inspecting it. lazy: a long list loads only the pictures scrolled into view. -->
+          <td class="thumbnail-cell">
+            <a v-if="row.stored.thumbnail" :href="fileStore.thumbnailUrl(row.stored.id)"
+               target="_blank" rel="noopener">
+              <img :src="fileStore.thumbnailUrl(row.stored.id)" :alt="`Preview of ${row.stored.name}`"
+                   class="thumbnail" loading="lazy"/>
+            </a>
+          </td>
           <td>
             {{ row.stored.name }}
             <!-- The badge and not the buttons is what tells a viewer which files are on the card:
@@ -702,5 +713,19 @@ onUnmounted(() => {
    not something this component controls. */
 .form-check-label {
   margin-left: 0.35rem !important;
+}
+
+/* Fixed so a row with no picture lines up with one that has, and small enough to keep the table a
+   list rather than a gallery. contain, not cover: a slicer's preview is not always square. */
+.thumbnail-cell {
+  width: calc(48px + 1rem);
+}
+
+.thumbnail {
+  width: 48px;
+  height: 48px;
+  object-fit: contain;
+  border-radius: 4px;
+  background: var(--bs-light, #f8f9fa);
 }
 </style>

@@ -340,6 +340,20 @@ function remove(name: string) {
     })
 }
 
+// The server's copy, not the card's - two different deletes with two different confirmations, since
+// removing one leaves the other exactly where it was. A row on the card survives this as an untracked
+// card entry, which the Untracked section's own description already accounts for.
+function removeStored(file: GcodeFile, onCard: boolean) {
+    const card = onCard ? '\n\nThe copy on the card is not touched.' : ''
+    if (!window.confirm(`Delete ${file.name} from the server?${card}\n\nThis cannot be undone.`)) {
+        return
+    }
+    void guarded(async () => {
+        await fileStore.remove(file.id)
+        await loadStored()
+    })
+}
+
 function choose(event: Event) {
     const input = event.target as HTMLInputElement
     chosen.value = input.files?.[0] ?? null
@@ -638,22 +652,30 @@ onUnmounted(() => {
             {{ filamentUsed(row.stored.slice) }}
           </td>
           <td class="text-end">
-            <!-- Both of these act on the card, by the name the card gave rather than the stored one
-                 - see `SdFile`'s own doc for why those differ. -->
-            <div v-if="mayControl && row.card" class="btn-group btn-group-sm">
-              <button type="button" class="btn btn-outline-primary"
-                      :disabled="!canAct" @click="print(row.card.name)">Print
+            <div v-if="mayControl" class="btn-group btn-group-sm">
+              <!-- Print and Delete from card act on the card, by the name the card gave rather than
+                   the stored one - see `SdFile`'s own doc for why those differ. -->
+              <template v-if="row.card">
+                <button type="button" class="btn btn-outline-primary"
+                        :disabled="!canAct" @click="print(row.card.name)">Print
+                </button>
+                <button type="button" class="btn btn-outline-danger"
+                        :disabled="!canAct" @click="remove(row.card.name)">Delete from card
+                </button>
+              </template>
+              <!-- There is nowhere to send it with no card in the slot, so the control says so. -->
+              <button v-else type="button" class="btn btn-outline-primary"
+                      :disabled="!canAct || card === 'absent'"
+                      :title="card === 'absent' ? 'Mount a card first.' : 'Write this file to the card'"
+                      @click="sendStored(row.stored)">Transfer to Printer
               </button>
+              <!-- Disabled with everything else during a transfer, which may be reading these very
+                   bytes. -->
               <button type="button" class="btn btn-outline-danger"
-                      :disabled="!canAct" @click="remove(row.card.name)">Delete
+                      :disabled="!canAct" title="Delete the server's copy of this file"
+                      @click="removeStored(row.stored, row.card !== null)">Delete from server
               </button>
             </div>
-            <!-- There is nowhere to send it with no card in the slot, so the control says so. -->
-            <button v-else-if="mayControl" type="button" class="btn btn-sm btn-outline-primary"
-                    :disabled="!canAct || card === 'absent'"
-                    :title="card === 'absent' ? 'Mount a card first.' : 'Write this file to the card'"
-                    @click="sendStored(row.stored)">Transfer to Printer
-            </button>
           </td>
         </tr>
         </tbody>

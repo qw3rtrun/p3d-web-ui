@@ -75,7 +75,7 @@ class JobServiceTest {
 
         GcodeFile add(String name) {
             var file = new GcodeFile(UUID.randomUUID(), name, null, UUID.randomUUID().toString(),
-                    1024, 42, LocalDateTime.now(), SliceInfo.unknown());
+                    1024, 42, LocalDateTime.now(), SliceInfo.unknown(), false);
             held.put(file.id(), file);
             return file;
         }

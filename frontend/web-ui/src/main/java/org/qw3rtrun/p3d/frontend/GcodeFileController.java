@@ -8,6 +8,7 @@ import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferFactory;
 import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.core.io.buffer.DefaultDataBufferFactory;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -24,6 +25,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -90,6 +92,20 @@ public class GcodeFileController {
                         .header(HttpHeaders.CONTENT_DISPOSITION,
                                 "attachment; filename=\"" + file.name().replace("\"", "") + "\"")
                         .body(Flux.from(files.read(id)).map(BUFFERS::wrap)))
+                .defaultIfEmpty(ResponseEntity.notFound().build());
+    }
+
+    // The slicer's preview, kilobytes, so a plain byte[] body. A stored file's bytes never change and
+    // neither does its picture, so a browser may keep it for as long as it likes - the id would
+    // have to be reused for that to be wrong, and ids are random UUIDs.
+    @GetMapping("/{id}/thumbnail")
+    public Mono<ResponseEntity<byte[]>> thumbnail(@PathVariable UUID id) {
+        return offLoop(() -> files.thumbnail(id))
+                .flatMap(Mono::justOrEmpty)
+                .map(picture -> ResponseEntity.ok()
+                        .contentType(MediaType.parseMediaType(picture.mediaType()))
+                        .cacheControl(CacheControl.maxAge(Duration.ofDays(365)).cachePrivate().immutable())
+                        .body(picture.data()))
                 .defaultIfEmpty(ResponseEntity.notFound().build());
     }
 

@@ -41,6 +41,9 @@ public class GcodeBlobStore {
     /** Bounded and read from the file rather than kept while streaming - see {@link #headAndTail}. 64 KiB covers any slicer's preamble and enough of PrusaSlicer's trailing config block. */
     static final int METADATA_WINDOW = 64 * 1024;
 
+    /** See {@link #head}. */
+    static final int THUMBNAIL_WINDOW = 1024 * 1024;
+
     /** Big enough to make the write syscalls worthwhile, small enough to be irrelevant to the heap. */
     private static final int READ_CHUNK = 64 * 1024;
 
@@ -201,6 +204,19 @@ public class GcodeBlobStore {
             return new byte[][]{
                     readAt(channel, 0, METADATA_WINDOW),
                     readAt(channel, size - METADATA_WINDOW, METADATA_WINDOW)};
+        }
+    }
+
+    /**
+     * The first {@link #THUMBNAIL_WINDOW} bytes of a blob, for the thumbnail reader. Larger than the
+     * metadata window because a slicer writes its preview pictures first, before anything else, and
+     * several sizes of base64 PNG outgrow 64 KiB; still bounded, since a picture that does not fit
+     * in a megabyte is not one worth putting in a table row.
+     */
+    byte[] head(String contentHash) throws IOException {
+        var path = pathFor(contentHash);
+        try (var channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            return readAt(channel, 0, (int) Math.min(Files.size(path), THUMBNAIL_WINDOW));
         }
     }
 

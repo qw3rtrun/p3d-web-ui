@@ -369,6 +369,10 @@ export const files = {
 
     remove: (id: string) =>
         request(`/api-files/${id}`, {method: 'DELETE'}).then(() => undefined),
+
+    // An address for an <img src>, not a fetch: the browser loads and caches it itself, and the
+    // server marks it immutable since a stored file's picture never changes.
+    thumbnailUrl: (id: string) => `/api-files/${id}/thumbnail`,
 }
 
 // ---------------------------------------------------------------- people

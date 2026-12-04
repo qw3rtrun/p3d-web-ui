@@ -26,6 +26,7 @@ function stored(name: string, shortName: string | null = null,
             slicer: null, estimatedSeconds: null, filamentMillimetres: null, layerHeight: null,
             known: false,
         },
+        thumbnail: false,
     }
 }
 

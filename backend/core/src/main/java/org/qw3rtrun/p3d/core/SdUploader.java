@@ -4,11 +4,14 @@ import lombok.extern.slf4j.Slf4j;
 import org.qw3rtrun.p3d.api.control.ControlOutcome;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
+import org.qw3rtrun.p3d.api.files.Preheat;
 import org.qw3rtrun.p3d.api.jobs.Job;
 import org.qw3rtrun.p3d.api.msg.SdUploadProgressed;
 import org.qw3rtrun.p3d.api.msg.SdUploadState;
 import org.qw3rtrun.p3d.g.code.core.GEncoder;
+import org.qw3rtrun.p3d.g.marlin.MarlinG;
 import org.qw3rtrun.p3d.g.marlin.command.StartSDWrite;
+import org.qw3rtrun.p3d.g.protocol.GRq;
 import org.springframework.scheduling.annotation.Scheduled;
 import reactor.core.Disposable;
 import reactor.core.Disposables;
@@ -69,7 +72,42 @@ import java.util.function.Function;
  *       already holding a file under a generated name must not have that name move under it if
  *       the generator's own output ever changes, which only persisting - and not mere
  *       determinism - can promise.</li>
+ *   <li><strong>A preheat has to beat the {@code M28} onto the wire.</strong> Issue #186 overlaps
+ *       the transfer with heating the nozzle, and {@link PrinterReactor#uploadToCard} is
+ *       {@code addExclusivePublisher}, which takes the connection when it is <em>called</em> rather
+ *       than when its {@code Mono} is subscribed - so {@link #begin} defers that call behind
+ *       {@link #preheatOf} instead of evaluating it inside a {@code Mono.just}. Measured by
+ *       {@code SdPreheatProbe} in {@code :backend:terminal} against MarlinSim
+ *       ({@code Marlin bugfix-2.1.x}, compiled Nov 18 2026) on 2026-12-04: a 675-byte file came back
+ *       675 bytes with both preheat lines ahead of the {@code M28}, and <strong>685</strong> when the
+ *       same preheat raced a <em>shared</em> transfer - {@code N7 M28 ctl2.gco}, {@code N8 G90},
+ *       {@code N9 M140 S40}, exactly the ten bytes of an {@code M140 S40} line, stored in the file.
+ *       Nothing reported it: the firmware answered {@code ok N9 P15 B2} for the line it had filed,
+ *       the transfer completed, and only the byte count said the bed had never heated. The exclusive
+ *       slot's measured price is a <em>delay</em> and not corruption -
+ *       {@code PublisherQueue.headThatMayRun} withholds demand from an exclusive head while another
+ *       source still holds some, so a preheat that was still holding demand put the {@code M28} on
+ *       the wire 1,316 ms after the transfer was queued, against 2 ms when it had already spent.</li>
  * </ol>
+ *
+ * <p><strong>A preheat is {@code M104}/{@code M140} and never {@code M109}/{@code M190}</strong>,
+ * from the same capture. Acknowledgement latency, two runs from different starting temperatures:
+ * {@code M104 S40} 10 ms and 6 ms, {@code M140 S40} 4 ms and 5 ms, {@code M109 S40} 37,636 ms and
+ * 11,922 ms, {@code M190 S40} 50,464 ms and 26,215 ms. The waiting forms block Marlin's command
+ * queue for the whole heat-up plus the {@code W:} residency countdown, so one sent before the
+ * {@code M28} would stall the send window and the transfer would not begin until the printer was
+ * already hot - the inverse of the feature - and they emit {@code echo:busy: processing} throughout,
+ * which is routed to {@code onBusy} and so zeroes {@code sentWithoutAck} in the send window
+ * repeatedly while they run. {@code PrinterState} has no handler for either and must not grow one
+ * for this path.
+ *
+ * <p><strong>Nothing cools the machine down again</strong>, however a transfer ends - deliberately:
+ * an operator who cancels in order to retry wants it still hot. And a file that names no first-layer
+ * temperature is skipped in silence rather than refused, because the file's own start G-code heats
+ * the printer when the print begins (measured - a PrusaSlicer file's start sequence is an
+ * {@code M104} on the first element of {@code first_layer_temperature}, then {@code M190}, then
+ * {@code M109}), which is what makes the whole option an optimisation and never a correctness
+ * requirement.
  *
  * <h3>Two modes</h3>
  * The ASCII one above, and Marlin's Binary Protocol - {@code M28 B1}, packets, then {@code M21}.
@@ -200,16 +238,24 @@ public class SdUploader {
          */
         private final boolean trimmed;
 
-        Transfer(String cardName, long bytesTotal, boolean binary, boolean trim) {
+        /**
+         * What this transfer is heating to, or null - resolved from the stored file before the
+         * transfer was claimed, so every event says what actually went out rather than what was
+         * asked for. Null for a request that did not ask and for a file that named nothing.
+         */
+        private final Preheat preheat;
+
+        Transfer(String cardName, long bytesTotal, boolean binary, boolean trim, Preheat preheat) {
             this.cardName = cardName;
             this.bytesTotal = bytesTotal;
             this.binary = binary;
             this.trimmed = !binary || trim;
+            this.preheat = preheat;
         }
 
         SdUploadProgressed at(SdUploadState state, String reason) {
             return new SdUploadProgressed(cardName, state, bytesSent.get(), bytesTotal,
-                    blocksSent.get(), reason, binary, trimmed);
+                    blocksSent.get(), reason, binary, trimmed, preheat);
         }
     }
 
@@ -242,9 +288,16 @@ public class SdUploader {
      *                  (issue #146). Consulted on a <em>binary</em> transfer only: the ASCII write
      *                  loop strips regardless, so it is not a check of its own and nothing refuses
      *                  it - there is no capability behind it and no mode to fall back to
+     * @param preheat   whether to heat the machine to the file's own first-layer temperatures while
+     *                  the transfer runs (issue #186). Resolved inside the same blocking callable as
+     *                  the file and the card name - one round trip, not two - and only when asked,
+     *                  so an unticked transfer pays for no query. Sent from {@link #begin} once every
+     *                  refusal above has passed, never before: heating a printer and then answering
+     *                  409 leaves it hot with nothing coming
      */
     public Mono<ControlOutcome> start(PrinterReactor reactor, UUID machineId, UUID fileId,
-                                      String requested, boolean binary, boolean trim) {
+                                      String requested, boolean binary, boolean trim,
+                                      boolean preheat) {
         return Mono.defer(() -> {
             // asked of what the caller asked for, before any substitution: the short-name fallback
             // strips everything outside A-Za-z0-9, so a \n would be sanitised into an accepted
@@ -275,16 +328,18 @@ public class SdUploader {
             }
             var longFilenameWriteSupported = reactor.profile().hasLongFilenameWrite();
             // one blocking round trip, not two: the card name's own cache lookup (and the write
-            // behind a miss) shares the thread the file lookup already needed, rather than hopping
-            // onto boundedElastic twice for one request.
+            // behind a miss), the file and - when asked for - the file's first-layer temperatures
+            // all share the thread the file lookup already needed, rather than hopping onto
+            // boundedElastic once per query.
             // the job check first, so a held machine neither caches a short name nor reads a file.
             return Mono.fromCallable(() -> {
                         var holding = heldBy(machineId);
                         return holding != null
-                                ? new Resolved(holding, null, Optional.empty())
+                                ? new Resolved(holding, null, Optional.empty(), null)
                                 : new Resolved(null,
                                         resolveCardName(fileId, extended, longFilenameWriteSupported),
-                                        files.fetch(fileId));
+                                        files.fetch(fileId),
+                                        preheat ? firstLayerOf(machineId, fileId) : null);
                     })
                     .subscribeOn(Schedulers.boundedElastic())
                     .flatMap(resolved -> resolved.heldBy() != null
@@ -292,14 +347,38 @@ public class SdUploader {
                                     + " cannot take an upload while " + resolved.heldBy()))
                             : resolved.file()
                                     .map(file -> begin(reactor, machineId, fileId, file,
-                                            resolved.cardName(), binary, trim))
+                                            resolved.cardName(), binary, trim, resolved.preheat()))
                                     .orElseGet(() -> Mono.just(ControlOutcome.absent(machineId,
                                             "there is no file " + fileId + " to upload"))));
         });
     }
 
-    /** What {@link #start} needs out of its one blocking round trip: why the machine is held, or the name and the file. */
-    private record Resolved(String heldBy, String cardName, Optional<GcodeFile> file) {
+    /**
+     * What {@link #start} needs out of its one blocking round trip: why the machine is held, or the
+     * name, the file and the first-layer targets ({@code null} when none were asked for or the file
+     * named none).
+     */
+    private record Resolved(String heldBy, String cardName, Optional<GcodeFile> file,
+                            Preheat preheat) {
+    }
+
+    /**
+     * What the stored file says its first layer wants, or null when it says nothing - a Cura file, a
+     * hand-written one, a fence this host could not read. Null is not a refusal; see the class
+     * javadoc's preheat item. Blocking, so this is called only from inside the one
+     * {@code boundedElastic} callable {@link #start} already schedules.
+     *
+     * <p>The two key strings and the whole rule for when there is an answer at all are
+     * {@link org.qw3rtrun.p3d.api.files.FileMetadata#preheat()}'s, including taking tool 0 out of a
+     * per-extruder comma list; nothing here re-states any of it.
+     */
+    private Preheat firstLayerOf(UUID machineId, UUID fileId) {
+        var wanted = files.metadata(fileId).preheat().orElse(null);
+        if (wanted == null) {
+            log.debug("{} was asked to preheat for {}, which names no first-layer temperature,"
+                    + " so the transfer goes out without one", machineId, fileId);
+        }
+        return wanted;
     }
 
     /** Why a job holds this machine, or null - an assigned, running or paused job is feeding it or about to. */
@@ -347,12 +426,19 @@ public class SdUploader {
      * {@code boundedElastic}, having been reached from inside the {@code flatMap} the file lookup was
      * scheduled on.
      *
+     * <p><strong>The preheat is sequenced here and nowhere else</strong>, after
+     * {@code running.putIfAbsent} has succeeded and after the binary ceiling below - every refusal
+     * is behind it, so a machine is never heated for a transfer that is then declined. See the class
+     * javadoc for why it must beat the {@code M28} onto the wire and why {@code Mono.just} cannot
+     * carry it.
+     *
      * @param cardName the name as it will be on the card, already extended by
      *                 {@link #cardNameFor} and already known to be one a block can carry
+     * @param preheat  the first-layer targets to set while the transfer runs, or null for none
      */
     private Mono<ControlOutcome> begin(PrinterReactor reactor, UUID machineId, UUID fileId,
                                        GcodeFile file, String cardName, boolean binary,
-                                       boolean trim) {
+                                       boolean trim, Preheat preheat) {
         // before the map is touched, so a refusal cannot leave the machine marked busy. Against the
         // stored size whether or not trim was asked for: the trimmed length is only known once the
         // file has been read, so sizing the ceiling against it would mean reading the file to find
@@ -363,7 +449,7 @@ public class SdUploader {
                     + " capped at " + binaryMaxBytes + " bytes (p3d.sd.binary-max-bytes)"));
         }
 
-        var transfer = new Transfer(cardName, file.sizeBytes(), binary, trim);
+        var transfer = new Transfer(cardName, file.sizeBytes(), binary, trim, preheat);
 
         // one at a time per machine - a second would have its M28 written into the first one's file.
         if (running.putIfAbsent(machineId, transfer) != null) {
@@ -371,13 +457,20 @@ public class SdUploader {
                     "printer " + machineId + " is already writing to its card"));
         }
 
-        log.info("writing {} ({} bytes) to {} as {}{}{}", file.name(), file.sizeBytes(), machineId,
+        log.info("writing {} ({} bytes) to {} as {}{}{}{}", file.name(), file.sizeBytes(), machineId,
                 cardName, binary ? " over the binary protocol" : "",
-                transfer.trimmed ? " with comments stripped" : "");
+                transfer.trimmed ? " with comments stripped" : "",
+                preheat == null ? "" : ", preheating to " + preheat.hotend() + "C/"
+                        + preheat.bed() + "C meanwhile");
+
+        var preheated = preheatOf(reactor, preheat);
 
         return binary
                 ? (trim ? trimmedWholeOf(fileId) : wholeOf(fileId, file))
-                        .map(bytes -> startedBinary(reactor, machineId, transfer, bytes))
+                        // the preheat is behind the read, so a file that cannot be read gives the
+                        // slot back without having heated anything.
+                        .flatMap(bytes -> preheated.then(Mono.fromCallable(
+                                () -> startedBinary(reactor, machineId, transfer, bytes))))
                         // the slot is claimed before the read, so a read that fails has to give it
                         // back or this machine never takes another transfer.
                         .onErrorResume(unreadable -> {
@@ -385,9 +478,29 @@ public class SdUploader {
                             return Mono.just(ControlOutcome.absent(machineId, "file " + fileId
                                     + " could not be read: " + unreadable));
                         })
-                : Mono.just(started(reactor, machineId, transfer,
+                // fromCallable and not Mono.just: uploadToCard takes the connection when it is
+                // CALLED, so Mono.just would evaluate it at assembly - ahead of the preheat.
+                : preheated.then(Mono.fromCallable(() -> started(reactor, machineId, transfer,
                         reactor.uploadToCard(transferOf(transfer.cardName,
-                                asciiContentOf(fileId, transfer), transfer.stop.asMono()))));
+                                asciiContentOf(fileId, transfer), transfer.stop.asMono())))));
+    }
+
+    /**
+     * The preheat as a step to put <em>in front of</em> the transfer: empty when there is nothing to
+     * send, otherwise {@link PrinterReactor#handle}, whose {@code Mono} completes once the aggregate
+     * has applied both commands - the happens-before edge the ordering rests on.
+     *
+     * <p>{@code M104}/{@code M140} built by the DSL and tool 0 only, which is what
+     * {@code FileMetadata.preheat()} resolves. <strong>Never {@code M109}/{@code M190}</strong> - see
+     * the class javadoc's measured latencies.
+     */
+    private static Mono<Void> preheatOf(PrinterReactor reactor, Preheat preheat) {
+        if (preheat == null) {
+            return Mono.empty();
+        }
+        return reactor.handle(List.<GRq<?>>of(
+                MarlinG.INSTANCE.m104(preheat.hotend(), 0),
+                MarlinG.INSTANCE.m140(preheat.bed())));
     }
 
     /**

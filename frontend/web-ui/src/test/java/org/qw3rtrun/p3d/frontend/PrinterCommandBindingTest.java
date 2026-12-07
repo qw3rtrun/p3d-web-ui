@@ -53,6 +53,9 @@ class PrinterCommandBindingTest {
     /** Whether the upload endpoint asked for comments to be stripped (#146) - null on the same terms as {@link #uploadBinary}. */
     private final AtomicReference<Boolean> uploadTrim = new AtomicReference<>();
 
+    /** Whether the upload endpoint asked to preheat from the file's first layer (#186) - null on the same terms as {@link #uploadBinary}. */
+    private final AtomicReference<Boolean> uploadPreheat = new AtomicReference<>();
+
     private final AtomicBoolean cancelled = new AtomicBoolean();
 
     /** Whether the emergency-stop route reached the runtime (#147) - the one control that is not a command. */
@@ -117,10 +120,12 @@ class PrinterCommandBindingTest {
 
             @Override
             public Publisher<ControlOutcome> uploadToCard(UUID id, UUID fileId, String cardName,
-                                                         boolean binary, boolean trim) {
+                                                         boolean binary, boolean trim,
+                                                         boolean preheat) {
                 uploaded.set(fileId + " -> " + cardName);
                 uploadBinary.set(binary);
                 uploadTrim.set(trim);
+                uploadPreheat.set(preheat);
                 var answer = uploadAnswers.get();
                 return Mono.just(answer == null ? ControlOutcome.accepted(id) : answer);
             }
@@ -555,6 +560,33 @@ class PrinterCommandBindingTest {
         post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"BENCHY.GCO\",\"binary\":true}");
 
         assertEquals(Boolean.FALSE, uploadTrim.get(),
+                "an omitted flag must not bind as \"whatever the server prefers\"");
+    }
+
+    // Issue #186's preheat, which binds on exactly the same terms as the other two flags. It carries
+    // no temperature on purpose: the server reads the file's own first layer, so this hop is the
+    // whole of what the browser gets to say.
+    @Test
+    void theUploadPayloadCarriesTheChoiceToPreheat() {
+        var fileId = UUID.randomUUID();
+
+        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"PRE.GCO\","
+                + "\"binary\":false,\"trim\":false,\"preheat\":true}");
+
+        assertEquals(Boolean.TRUE, uploadPreheat.get());
+    }
+
+    // The case that actually fails if the record's field stops being boxed, and the one every
+    // existing client sends: no "preheat" at all. It must bind false rather than 400, and false
+    // rather than "heat it anyway" - a 200 that silently warms a printer up in a room is worse than
+    // an option nobody can reach.
+    @Test
+    void anUploadThatSaysNothingAboutPreheatingHeatsNothing() {
+        var fileId = UUID.randomUUID();
+
+        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"BENCHY.GCO\"}");
+
+        assertEquals(Boolean.FALSE, uploadPreheat.get(),
                 "an omitted flag must not bind as \"whatever the server prefers\"");
     }
 

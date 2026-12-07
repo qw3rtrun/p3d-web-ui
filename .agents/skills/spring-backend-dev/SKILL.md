@@ -1182,8 +1182,9 @@ show.
 
 ### A binary transfer's byte-exactness is opt-out, and the flag reports what ran
 
-Issue #146's "Trim GCode". `PrinterControl.uploadToCard(UUID, UUID, String, boolean binary,
-boolean trim)` and `SdUploadProgressed.trimmed()` are the contract; `SdUploader.trimmedWholeOf`
+Issue #146's "Trim GCode". `PrinterControl.uploadToCard`'s `trim` argument (the signature gained a
+`preheat` one after it in #186 - see the next section) and `SdUploadProgressed.trimmed()` are the
+contract; `SdUploader.trimmedWholeOf`
 is the implementation and `SdCardIntegrationTest` is the specification. Four parts worth stating,
 because three of them are asymmetries a reader would otherwise take for bugs:
 
@@ -1211,6 +1212,81 @@ because three of them are asymmetries a reader would otherwise take for bugs:
   exact. **The ceiling is checked against `sizeBytes()` regardless of `trim`** for the same reason:
   sizing it against the trimmed length means reading the file to find out whether it may be read.
   Recorded in `SdUploader`'s class javadoc and in `SdUploadProgressed`'s.
+
+### A preheat overlaps the transfer, and the only thing that makes it work is the order
+
+Issue #186's second half. `PrinterControl.uploadToCard(UUID, UUID, String, boolean binary,
+boolean trim, boolean preheat)` and `SdUploadProgressed.preheat()` are the contract;
+`SdUploader.begin`/`SdUploader.preheatOf` are the implementation and `SdCardIntegrationTest`'s seven
+`preheat*` cases are the specification. Writing a file to a card takes minutes and so does heating a
+nozzle, so the option overlaps them. Six parts, and the first is the whole feature:
+
+- **IMPORTANT - the preheat must reach the wire before `M28`, and `Mono.just` is how that gets got
+  wrong.** `M28 <name>` turns the wire into a file sink until `M29`, and `PrinterReactor.uploadToCard`
+  is `addExclusivePublisher`, which **takes the connection when it is called, not when its `Mono` is
+  subscribed** - the same fact the section below this one records for #122. So the ASCII branch's
+  `Mono.just(started(...))` evaluates `reactor.uploadToCard(...)` at *assembly*, ahead of anything
+  sequenced in front of it; it is `Mono.fromCallable(() -> started(...))` now, and the binary branch's
+  `.map(bytes -> startedBinary(...))` was already lazy inside its `flatMap`. **The failure that shape
+  produces answers 200, emits every event, and heats nothing**: measured by `SdPreheatProbe`
+  (`:backend:terminal`) against MarlinSim (`Marlin bugfix-2.1.x`, compiled Nov 18 2026) on
+  2026-12-04, a 675-byte file came back **685** with `N7 M28 ctl2.gco`, `N8 G90`, **`N9 M140 S40`** on
+  the wire - exactly the ten bytes of an `M140 S40` line filed into the G-code - and the firmware
+  answered `ok N9 P15 B2` for the line it had stored. Only the byte count said the bed never heated.
+  The exclusive slot's measured price is a **delay and not corruption**:
+  `PublisherQueue.headThatMayRun` withholds demand from an exclusive head while another source still
+  holds some, so a preheat that was still holding demand put `M28` on the wire 1,316 ms after the
+  transfer was queued, against 2 ms when it had already spent.
+- **`M104`/`M140` only. `M109`/`M190` are disqualified, measured.** Acknowledgement latency from the
+  same capture, two runs from different starting temperatures: `M104 S40` 10 ms / 6 ms, `M140 S40`
+  4 ms / 5 ms, `M109 S40` 37,636 ms / 11,922 ms, `M190 S40` 50,464 ms / 26,215 ms. The waiting forms
+  block Marlin's command queue for the whole heat-up plus the `W:` residency countdown, so one sent
+  before `M28` would stall the send window and the transfer would not begin until the printer was
+  already hot - the exact inverse of the feature - and they emit `echo:busy: processing` throughout,
+  which is routed to `onBusy` and **zeroes `sentWithoutAck` in the send window** repeatedly while they
+  run. The two `:gcode` classes exist and must stay unreachable from this path; do not add a
+  `PrinterState.handle(WaitForHotendTemperature)`.
+- **It crosses the aggregate, like every other operating command.** `reactor.handle(List.of(...))`
+  with `MarlinG.INSTANCE.m104(hotend, 0)` and `MarlinG.INSTANCE.m140(bed)` built by the DSL, hitting
+  the named `handle(SetHotendTemperature)`/`handle(SetBedTemperature)` arms that already exist - so
+  `:gcode` needed no change and neither did `PrinterState`. `PrinterReactor.handle`'s `Mono` completes
+  once the aggregate has applied both, which is the happens-before edge the `.then(...)` rests on.
+  **Tool 0 only in v1**, which is what `FileMetadata.preheat()` hands over.
+- **The temperatures are the server's to resolve and the caller cannot name one.** The request carries
+  a boolean; `FileMetadata.preheat()` owns the whole rule (both keys present, both numeric, at least
+  one above zero, tool 0 out of a per-extruder comma list, PrusaSlicer's `nil` declined) and the two
+  key strings are spelled in that record and nowhere else in the farm. The lookup is `metadata(UUID)`,
+  blocking, and it goes **inside the one `boundedElastic` callable `SdUploader.start` already
+  schedules** for the card name and the file - one round trip, not two - and **only when asked**, so
+  an unticked transfer pays for no query (pinned by a store that fails the test if consulted).
+- **A file that names nothing is skipped in silence, and nothing cools down afterwards.** The file's
+  own start G-code heats the printer when the print begins (measured - a PrusaSlicer `start_gcode` is
+  an `M104` on `first_layer_temperature[0]`, then `M190`, then `M109`), so this is an **optimisation
+  and never a correctness requirement**: a Cura file transfers normally, `debug` says so, the event
+  reports `null`, and nothing sends `M104 S0`. No auto-cooldown on a cancel or a failure either - an
+  operator who cancels in order to retry wants it still hot.
+- **It goes out from inside `begin(...)`, after `running.putIfAbsent` succeeded, and never from the
+  web layer.** Every refusal is in front of it - the card name, the link, `Cap:BINARY_FILE_TRANSFER`,
+  `busyWith()`, the job holding the machine, the missing file, and `begin`'s own binary ceiling - and
+  on the binary branch it sits *behind the file read*, so a read that fails releases the slot without
+  having heated anything. **Heating a printer and then answering 409 leaves it hot with nothing coming
+  and no reason for anyone to look**; `aRefusedTransferPreheatsNothing` picks the earliest refusal
+  there is (a name carrying `;`, 400 in `UploadToCard`'s constructor) because that is the one a
+  preheat implemented beside the request would beat.
+- **`SdUploadProgressed.preheat` is nullable and says what ran**, like `binary` and `trimmed` and for
+  the same reason - a tick on a file with no fence heats nothing, so the request cannot answer the
+  question and the SSE boundary is the only place it can be proved. Attached in `Transfer.at(...)`, so
+  it is on the `UPLOADING` events and the terminal one alike. `api.msg` imports `api.files.Preheat`
+  for it, which is one Gradle module and one Modulith module, and `ApplicationModulesTest` agrees.
+
+**Verified live on 2026-12-04** against MarlinSim on `localhost:8099` from the real application
+(`local` profile, the real H2 file): `-> N44 M104 S240.00 T0*57`, `-> N45 M140 S75.00*72`,
+`-> N46 M28 LIVE.GCO*120`, then `<- Done saving file.` and `M20` reporting `LIVE.GCO 124` - exactly
+the eight stripped payloads plus a CRLF each, so nothing leaked into the file. The hotend reached
+237 C against the 240 target, which is what says the `M104` ran as a command rather than being filed.
+Both `SdUploadProgressed` events on `/api-printer/{id}/stream` carried
+`"preheat":{"hotend":240,"bed":75}`. The unticked control on the same machine and the same file went
+straight to `-> N73 M28 CTL.GCO*51` with no temperature ahead of it.
 
 ### IMPORTANT - a transport method that starts listening at subscribe must be subscribed before the block it is listening for
 

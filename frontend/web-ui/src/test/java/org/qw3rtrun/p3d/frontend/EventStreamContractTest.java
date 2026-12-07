@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d.frontend;
 
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.files.Preheat;
 import org.qw3rtrun.p3d.api.model.MachineConnectionState;
 import org.qw3rtrun.p3d.api.msg.ConnectionStateChanged;
 import org.qw3rtrun.p3d.api.msg.EventMessage;
@@ -278,7 +279,8 @@ class EventStreamContractTest {
     @Test
     void anUploadProgressReportCarriesBothCountsAndTheNameOnTheCard() {
         var payload = mapper.readTree(streamed(new SdUploadProgressed(
-                "BENCHY.GCO", SdUploadState.UPLOADING, 1_200_000, 2_847_561, 31_006, null, false, true)));
+                "BENCHY.GCO", SdUploadState.UPLOADING, 1_200_000, 2_847_561, 31_006, null, false,
+                true, null)));
 
         assertEquals("SdUploadProgressed", payload.get("type").asString());
         assertEquals("BENCHY.GCO", payload.get("event").get("file").asString());
@@ -297,7 +299,7 @@ class EventStreamContractTest {
     @Test
     void anUploadProgressReportSaysWhichModeRan() {
         var binary = mapper.readTree(streamed(new SdUploadProgressed(
-                "MBP.GCO", SdUploadState.DONE, 250, 250, 3, null, true, false)));
+                "MBP.GCO", SdUploadState.DONE, 250, 250, 3, null, true, false, null)));
 
         assertTrue(binary.get("event").get("binary").asBoolean());
     }
@@ -309,13 +311,34 @@ class EventStreamContractTest {
     @Test
     void anUploadProgressReportSaysWhetherCommentsWereStripped() {
         var trimmed = mapper.readTree(streamed(new SdUploadProgressed(
-                "TRIM.GCO", SdUploadState.DONE, 180, 250, 6, null, true, true)));
+                "TRIM.GCO", SdUploadState.DONE, 180, 250, 6, null, true, true, null)));
         assertTrue(trimmed.get("event").get("trimmed").asBoolean());
 
         var verbatim = mapper.readTree(streamed(new SdUploadProgressed(
-                "MBP.GCO", SdUploadState.DONE, 250, 250, 3, null, true, false)));
+                "MBP.GCO", SdUploadState.DONE, 250, 250, 3, null, true, false, null)));
         assertFalse(verbatim.get("event").get("trimmed").asBoolean(),
                 "a byte-exact binary transfer has to be visible as such");
+    }
+
+    // preheat is the same kind of fact again (#186): what was actually heated, not what was asked
+    // for - a tick on a file that named no first-layer temperature leaves it null. Present-and-null
+    // rather than absent, so the browser reads one shape either way; the numbers keep the file's own
+    // scale, since that is what the slicer wrote and what the wire carried.
+    @Test
+    void anUploadProgressReportSaysWhatWasPreheated() {
+        var preheated = mapper.readTree(streamed(new SdUploadProgressed(
+                "PRE.GCO", SdUploadState.DONE, 250, 250, 3, null, false, true,
+                new Preheat(new BigDecimal("240"), new BigDecimal("75")))));
+
+        assertEquals(240.0, preheated.get("event").get("preheat").get("hotend").asDouble());
+        assertEquals(75.0, preheated.get("event").get("preheat").get("bed").asDouble());
+
+        var cold = mapper.readTree(streamed(new SdUploadProgressed(
+                "OFF.GCO", SdUploadState.DONE, 250, 250, 3, null, false, true, null)));
+
+        assertTrue(cold.get("event").has("preheat"), "the field is present and null, never absent");
+        assertTrue(cold.get("event").get("preheat").isNull(),
+                "nothing was heated, so the event must not claim anything was");
     }
 
     // How a transfer ended decides what is on the card: a cancel sends M29, leaving a short but
@@ -325,12 +348,13 @@ class EventStreamContractTest {
     void theUploadStatesReachTheBrowserByName() {
         for (var state : SdUploadState.values()) {
             var payload = mapper.readTree(streamed(
-                    new SdUploadProgressed("B.GCO", state, 1, 2, 3, null, false, true)));
+                    new SdUploadProgressed("B.GCO", state, 1, 2, 3, null, false, true, null)));
             assertEquals(state.name(), payload.get("event").get("state").asString());
         }
 
         var failed = mapper.readTree(streamed(new SdUploadProgressed(
-                "B.GCO", SdUploadState.FAILED, 1, 2, 3, "the connection went away", false, true)));
+                "B.GCO", SdUploadState.FAILED, 1, 2, 3, "the connection went away", false, true,
+                null)));
         assertEquals("the connection went away", failed.get("event").get("reason").asString());
     }
 

@@ -34,13 +34,22 @@ import java.util.UUID;
  *               nothing refuses it - there is no capability behind it. What actually ran comes back
  *               as {@code SdUploadProgressed.trimmed}. {@code Boolean} for the same reason
  *               {@code binary} is
+ * @param preheat whether to start heating the machine to the file's own first-layer temperatures
+ *               while the transfer runs - issue #186, minutes of heating taken off the front of the
+ *               print. It carries no temperature and cannot: <strong>the server resolves them from
+ *               the stored file</strong> and does nothing at all if the file named none, which is
+ *               silent rather than an error - the file's own start G-code heats the printer when the
+ *               print begins, so this is an optimisation. Omitted binds {@code false}, so an
+ *               existing client never warms a printer up by accident. What actually happened comes
+ *               back as {@code SdUploadProgressed.preheat}, which is null when nothing was heated.
+ *               {@code Boolean} for the same reason {@code binary} is
  */
-public record UploadToCard(UUID fileId, String name, Boolean binary, Boolean trim) {
+public record UploadToCard(UUID fileId, String name, Boolean binary, Boolean trim, Boolean preheat) {
 
     // See SdFileName: the name reaches the printer verbatim in an M28 - the longest of the commands
     // that carry a filename, which is why its length budget is sized against M28 specifically.
     //
-    // binary and trim are boxed because a primitive one cannot be omitted from the body: Jackson 3's
+    // binary, trim and preheat are boxed because a primitive one cannot be omitted from the body: Jackson 3's
     // FAIL_ON_NULL_FOR_PRIMITIVES is on by default, so `boolean` answers every body without the
     // field with "Cannot map `null` into type `boolean`" - a 400 on the request every existing
     // client sends, measured rather than reasoned about. Normalising here rather than at the two
@@ -53,5 +62,6 @@ public record UploadToCard(UUID fileId, String name, Boolean binary, Boolean tri
         name = SdFileName.checked(name);
         binary = binary != null && binary;
         trim = trim != null && trim;
+        preheat = preheat != null && preheat;
     }
 }

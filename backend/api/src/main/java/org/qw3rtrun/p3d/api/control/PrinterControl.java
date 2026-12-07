@@ -144,9 +144,21 @@ public interface PrinterControl {
      *                 reasoning {@code binary} carries: a client that posts a body without the field
      *                 gets the behaviour it was written for, and byte-exactness is what a binary
      *                 transfer is for
+     * @param preheat  whether to bring the machine up to the <em>stored file's own</em> first-layer
+     *                 temperatures while the transfer runs, overlapping two waits of several minutes
+     *                 each (issue #186). The caller names no temperature and cannot: the server
+     *                 reads them out of the file's recorded comments
+     *                 ({@code FileMetadata.preheat()}), and a file that named none is <strong>silently
+     *                 skipped</strong> rather than refused - the file's own start G-code heats the
+     *                 printer when the print begins, so this is an optimisation and never a
+     *                 correctness requirement. Sent as {@code M104}/{@code M140} only, never
+     *                 {@code M109}/{@code M190}: those block the firmware's command queue for the
+     *                 whole heat-up, so they would hold the transfer back rather than overlap it.
+     *                 What was actually heated comes back as {@code SdUploadProgressed.preheat},
+     *                 which is {@code null} when nothing was
      */
     Publisher<ControlOutcome> uploadToCard(UUID id, UUID fileId, String cardName, boolean binary,
-                                           boolean trim);
+                                           boolean trim, boolean preheat);
 
     /**
      * Stops a running transfer, leaving a short but closed file on the card - a stop, not a

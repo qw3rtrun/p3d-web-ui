@@ -384,7 +384,8 @@ public class PrinterController {
     @PostMapping("/sd/upload")
     public Mono<ResponseEntity<?>> uploadToCard(@PathVariable UUID id, @RequestBody Mono<UploadToCard> command) {
         return command.flatMap(c -> Mono.from(
-                        printers.uploadToCard(id, c.fileId(), c.name(), c.binary(), c.trim())))
+                        printers.uploadToCard(id, c.fileId(), c.name(), c.binary(), c.trim(),
+                                c.preheat())))
                 .map(Outcomes::of);
     }
 

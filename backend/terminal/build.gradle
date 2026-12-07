@@ -345,3 +345,23 @@ tasks.register('probeBedLeveling', JavaExec) {
             (findProperty('probePort') ?: '8099').toString(),
     ]
 }
+
+/**
+ * Issue #186: time how long M104/M140 and M109/M190 take to be acknowledged, and measure whether a
+ * preheat queued beside an SD transfer lands before M28 or inside the file. See
+ * `SdPreheatProbe`'s javadoc for the capture.
+ *
+ * The most intrusive probe here and hand-run only: it heats the hotend and the bed (to a harmless
+ * 40 C, and every run follows up with S0), writes four files to the card, and takes several minutes
+ * because M109/M190 block for tens of seconds - which is the thing it measures. Never part of `check`.
+ */
+tasks.register('probeSdPreheat', JavaExec) {
+    group = 'verification'
+    description = 'Measure M104/M140 vs M109/M190 acknowledgement latency and where a preheat lands around M28 (default localhost:8099).'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'org.qw3rtrun.p3d.terminal.SdPreheatProbe'
+    args = [
+            (findProperty('probeHost') ?: 'localhost').toString(),
+            (findProperty('probePort') ?: '8099').toString(),
+    ]
+}

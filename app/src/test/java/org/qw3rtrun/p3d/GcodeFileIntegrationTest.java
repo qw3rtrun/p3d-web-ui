@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 
@@ -11,6 +12,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -240,7 +242,176 @@ class GcodeFileIntegrationTest extends FarmIntegrationTest {
         farm.get().uri("/api-files/{id}/content", unknown).exchange().expectStatus().isNotFound();
     }
 
+    // ---------------------------------------------------------------- the slicer's settings (#186)
+
+    /**
+     * The whole settings fence, as rows, reachable by the slicer's own key names.
+     *
+     * <p>Keys verbatim and values verbatim, because the point of keeping all of them is that a
+     * question nobody has asked yet can be answered without re-reading every blob in the store. The
+     * two that this farm acts on are asserted by name as well, from the fixture rather than from the
+     * response, so this is not the server agreeing with itself.
+     */
+    @Test
+    void theSlicersSettingsFenceIsKeptAndReadableByKey() {
+        var file = GcodeFixture.prusaSlicerWithConfig("meta-fence");
+
+        var id = idOf(upload(file));
+        var metadata = metadataOf(id);
+
+        assertEquals(file.firstLayerTemperature(), metadata.get("first_layer_temperature"));
+        assertEquals(file.firstLayerBedTemperature(), metadata.get("first_layer_bed_temperature"));
+        assertEquals("PET", metadata.get("filament_type"));
+        assertEquals("0.4", metadata.get("nozzle_diameter"));
+        assertEquals("0.3", metadata.get("first_layer_height"));
+
+        // Q7: the other-layer temperatures are captured and not acted on.
+        assertEquals("230", metadata.get("temperature"));
+        assertEquals("75", metadata.get("bed_temperature"));
+    }
+
+    /**
+     * The six shapes a real PrusaSlicer fence contains that break a naive reader - every one of them
+     * measured off {@code doc/gco/xyzT.gco} and reproduced by the fixture, which is where they are
+     * documented.
+     *
+     * <p>The rule being pinned is that <strong>storage is lossless and interpretation is where a
+     * value is judged</strong>: {@code nil} is kept as the string the slicer wrote, and it is
+     * reading it as a number that has to decline. An empty value is the one exception - there is
+     * nothing to keep.
+     */
+    @Test
+    void theAwkwardShapesInARealFenceSurviveVerbatim() {
+        var file = GcodeFixture.prusaSlicerWithConfig("meta-traps");
+
+        var metadata = metadataOf(idOf(upload(file)));
+
+        assertEquals("nil", metadata.get("idle_temperature"),
+                "a non-numeric placeholder is kept as written; only reading it as a number declines");
+
+        assertFalse(metadata.containsKey("printer_model"),
+                "a key with an empty value has nothing to keep, so it gets no row: " + metadata);
+
+        var startGcode = (String) metadata.get("start_gcode");
+        assertNotNull(startGcode, "start_gcode must be kept: " + metadata.keySet());
+        assertTrue(startGcode.contains(";начать нагрев хотэнда"),
+                "the value carries a ';' and non-ASCII text, and the whole line is already one"
+                        + " comment - a reader that splits on ';' again truncates it here: " + startGcode);
+        assertTrue(startGcode.contains("\\nM140 S{first_layer_bed_temperature[0]}"),
+                "PrusaSlicer writes newlines inside the value as two characters: " + startGcode);
+
+        var condition = (String) metadata.get("compatible_printers_condition_cummulative");
+        assertNotNull(condition, "a value beginning with ';' must still be kept: " + metadata.keySet());
+        assertTrue(condition.startsWith(";\"printer_notes"), condition);
+
+        assertTrue(metadata.containsKey("objects_info"),
+                "the summary lines above the fence are kept too: " + metadata.keySet());
+    }
+
+    /**
+     * Base64 is the reason the capture is fenced rather than applied to every comment in the file:
+     * padding makes {@code …AAAEs=} look like a key-value to anything that splits on {@code =}, and
+     * a file with four thumbnail sizes carries hundreds of such lines. The picture has its own table
+     * (issue #185) and must not arrive in this one in pieces.
+     */
+    @Test
+    void aThumbnailsBase64NeverBecomesMetadata() {
+        var file = GcodeFixture.prusaSlicerWithConfig("meta-b64");
+
+        var metadata = metadataOf(idOf(upload(file)));
+
+        assertTrue(metadata.size() < 40,
+                "only the fence and the known summary lines belong here, not every comment: "
+                        + metadata.keySet());
+        for (var key : metadata.keySet()) {
+            assertFalse(key.contains("aVZCT1J3MEtHZ29"),
+                    "a thumbnail's base64 was stored as a key: " + key);
+            assertTrue(key.length() < 64, "that is not a settings key: " + key);
+        }
+    }
+
+    /**
+     * {@code first_layer_temperature = 215,215} on a two-extruder slice. The whole list is kept -
+     * throwing away tool 1's value would make the table a worse record than the file - and tool 0 is
+     * what a preheat sends, which {@code SdCardIntegrationTest} asserts on the wire.
+     */
+    @Test
+    void aPerExtruderValueIsKeptAsTheWholeList() {
+        var file = GcodeFixture.prusaSlicerDualExtruder("meta-dual");
+
+        var metadata = metadataOf(idOf(upload(file)));
+
+        assertEquals("215,215", metadata.get("first_layer_temperature"));
+        assertEquals("60,60", metadata.get("first_layer_bed_temperature"));
+        assertEquals("PLA,PLA", metadata.get("filament_type"));
+    }
+
+    /**
+     * What the Storage tab needs to decide whether its preheat checkbox may be ticked, and what to
+     * label it - on the <em>listing</em>, so a page of twenty files costs one request rather than
+     * twenty. Two numbers per row, not the fence: a listing carrying every key would be the mistake
+     * the thumbnail table was split out to avoid.
+     */
+    @Test
+    void theListingCarriesTheTemperaturesAPreheatWouldUse() {
+        var configured = GcodeFixture.prusaSlicerWithConfig("meta-listed");
+
+        var id = idOf(upload(configured));
+        var listed = listed(storedFiles(), id);
+
+        var preheat = preheatOf(listed);
+        assertNotNull(preheat, "a file whose fence names first-layer temperatures must offer them");
+        assertEquals(240.0, decimal(preheat.get("hotend")));
+        assertEquals(75.0, decimal(preheat.get("bed")));
+
+        assertNull(recordOf(id).get("metadataValues"),
+                "the fence must not ride along on the record a listing renders");
+    }
+
+    /**
+     * A Cura file, a hand-written one, and a PrusaSlicer file whose fence this host never saw: none
+     * of them can be preheated from, and none of them is an error. The checkbox has to be able to
+     * tell "nobody said" from "zero degrees", which is why this is null and not 0.
+     */
+    @Test
+    void aFileThatNamesNoFirstLayerTemperatureOffersNoPreheat() {
+        var cura = idOf(upload(GcodeFixture.cura("meta-none-cura").named("cura-nopre.gcode")));
+        var plain = idOf(upload(GcodeFixture.unsliced("meta-none-plain").named("plain-nopre.gcode")));
+        var prusa = idOf(upload(GcodeFixture.prusaSlicer("meta-none-prusa").named("prusa-nopre.gcode")));
+
+        for (var id : List.of(cura, plain, prusa)) {
+            assertNull(preheatOf(recordOf(id)),
+                    "nothing in this file says what the first layer wants, and that is a fact"
+                            + " rather than a failure: " + recordOf(id));
+            farm.get().uri("/api-files/{id}/metadata", id).exchange().expectStatus().isOk();
+        }
+    }
+
+    @Test
+    void theMetadataOfAFileTheFarmDoesNotHoldIsNotFound() {
+        farm.get().uri("/api-files/{id}/metadata", UUID.randomUUID())
+                .exchange().expectStatus().isNotFound();
+    }
+
     // ---------------------------------------------------------------- reading a record
+
+    /** Every key the farm read out of a file, as the browser's details view asks for them. */
+    @SuppressWarnings("unchecked")
+    private Map<String, String> metadataOf(UUID id) {
+        var body = farm.get().uri("/api-files/{id}/metadata", id).exchange()
+                .expectStatus().isOk()
+                .expectBody(new ParameterizedTypeReference<Map<String, String>>() {
+                })
+                .returnResult().getResponseBody();
+        assertNotNull(body, "the metadata endpoint answers with an object, empty at worst");
+        return body;
+    }
+
+    /** The two temperatures a preheat would use, or null when the file named none. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> preheatOf(Map<String, Object> record) {
+        return (Map<String, Object>) record.get("preheat");
+    }
 
     private byte[] download(UUID id) {
         return farm.get().uri("/api-files/{id}/content", id)

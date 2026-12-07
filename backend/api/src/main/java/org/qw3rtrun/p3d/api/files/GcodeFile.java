@@ -24,6 +24,14 @@ import java.util.UUID;
  * @param thumbnail   whether the slicer embedded a preview picture that {@link GcodeFileService#thumbnail}
  *                    will answer with - a flag rather than the picture, so a listing carries no image
  *                    bytes
+ * @param preheat     the first-layer targets a transfer may bring the machine up to, or null - the
+ *                    common case, since Cura writes no settings fence at all. Null and not a zeroed
+ *                    record for the same reason every {@link SliceInfo} field is nullable: the
+ *                    browser must be able to tell "nobody said" from "zero degrees". Two numbers and
+ *                    <strong>not</strong> the whole of {@link FileMetadata} - a listing of a hundred
+ *                    files would otherwise carry tens of thousands of entries, which is the mistake
+ *                    the thumbnail table was split out to avoid. The keys are at
+ *                    {@link GcodeFileService#metadata}
  */
 public record GcodeFile(UUID id,
                         String name,
@@ -33,9 +41,20 @@ public record GcodeFile(UUID id,
                         long lineCount,
                         LocalDateTime uploadedAt,
                         SliceInfo slice,
-                        boolean thumbnail) {
+                        boolean thumbnail,
+                        Preheat preheat) {
 
     public GcodeFile {
         slice = slice == null ? SliceInfo.unknown() : slice;
+    }
+
+    /**
+     * A file nothing can be preheated from, which is most of them - and what the test doubles of
+     * this record use, for the same reason {@link GcodeFileService#metadata} is defaulted.
+     */
+    public GcodeFile(UUID id, String name, String shortName, String contentHash, long sizeBytes,
+                     long lineCount, LocalDateTime uploadedAt, SliceInfo slice, boolean thumbnail) {
+        this(id, name, shortName, contentHash, sizeBytes, lineCount, uploadedAt, slice, thumbnail,
+                null);
     }
 }

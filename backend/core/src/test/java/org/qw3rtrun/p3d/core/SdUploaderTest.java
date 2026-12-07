@@ -271,7 +271,7 @@ class SdUploaderTest {
         var stop = Sinks.<Void>empty();
 
         StepVerifier.create(SdUploader.transferOf(
-                        "benchy.gco", Flux.just("G28", "G1 X1", "G1 X2"), stop.asMono()))
+                        List.of(), "benchy.gco", Flux.just("G28", "G1 X1", "G1 X2"), stop.asMono()))
                 .expectNext("M28 benchy.gco")
                 .expectNext("G28", "G1 X1", "G1 X2")
                 .expectNext("M29")
@@ -290,7 +290,7 @@ class SdUploaderTest {
         var stop = Sinks.<Void>empty();
         var content = TestPublisher.<String>create();
 
-        StepVerifier.create(SdUploader.transferOf("benchy.gco", content.flux(), stop.asMono()))
+        StepVerifier.create(SdUploader.transferOf(List.of(), "benchy.gco", content.flux(), stop.asMono()))
                 .expectNext("M28 benchy.gco")
                 .then(() -> content.next("G28"))
                 .expectNext("G28")
@@ -313,7 +313,7 @@ class SdUploaderTest {
         var stop = Sinks.<Void>empty();
         stop.tryEmitEmpty();
 
-        StepVerifier.create(SdUploader.transferOf("benchy.gco", Flux.never(), stop.asMono()))
+        StepVerifier.create(SdUploader.transferOf(List.of(), "benchy.gco", Flux.never(), stop.asMono()))
                 .expectNext("M28 benchy.gco", "M29")
                 .expectComplete()
                 .verify(TIMEOUT);
@@ -330,7 +330,7 @@ class SdUploaderTest {
     void aBinaryTransferIsTheSwitchNothingAndTheRemount() {
         var transferred = Sinks.<Void>empty();
 
-        StepVerifier.create(SdUploader.binaryTransferOf(transferred.asMono()))
+        StepVerifier.create(SdUploader.binaryTransferOf(List.of(), transferred.asMono()))
                 .expectNext("M28 B1")
                 .expectNoEvent(Duration.ofMillis(50))
                 .then(transferred::tryEmitEmpty)
@@ -351,7 +351,7 @@ class SdUploaderTest {
         var transferred = Sinks.<Void>empty();
         transferred.tryEmitEmpty();
 
-        StepVerifier.create(SdUploader.binaryTransferOf(transferred.asMono()))
+        StepVerifier.create(SdUploader.binaryTransferOf(List.of(), transferred.asMono()))
                 .expectNext("M28 B1", "M21")
                 .expectComplete()
                 .verify(TIMEOUT);
@@ -367,7 +367,7 @@ class SdUploaderTest {
     @Test
     void aNameThatWouldEndTheBlockCannotBeBuiltIntoATransfer() {
         var refused = assertThrows(IllegalArgumentException.class,
-                () -> SdUploader.transferOf("a.gco\nM112", Flux.just("G28"),
+                () -> SdUploader.transferOf(List.of(), "a.gco\nM112", Flux.just("G28"),
                         Sinks.<Void>empty().asMono()));
 
         assertTrue(refused.getMessage().contains("bare rest-of-line string"),
@@ -377,10 +377,74 @@ class SdUploaderTest {
     /** An empty file is an open and a close, and the firmware is happy with that. */
     @Test
     void anEmptyFileIsStillAFile() {
-        StepVerifier.create(SdUploader.transferOf("empty.gco", Flux.empty(), Sinks.<Void>empty().asMono()))
+        StepVerifier.create(SdUploader.transferOf(List.of(), "empty.gco", Flux.empty(),
+                        Sinks.<Void>empty().asMono()))
                 .expectNext("M28 empty.gco", "M29")
                 .expectComplete()
                 .verify(TIMEOUT);
+    }
+
+    /**
+     * <strong>The preheat is part of the transfer's own source, and that is what orders it.</strong>
+     * PR #189's CI had the two lines applied to the aggregate and sequenced with {@code .then(...)}
+     * in front of the transfer instead, and the machine received
+     * {@code [M104 S240.00 T0, M28 B1, M21, M140 S75.00]} - the bed heat arriving after the whole
+     * transfer had finished, because each command is its own {@code REGULAR} source and a
+     * {@code REALTIME} exclusive one outranks a source holding no demand (see the class javadoc).
+     * Asserted on the pure function, so the ordering is a property of the structure rather than of
+     * the queue's timing; the no-preheat case is {@link #aTransferIsTheOpenTheFileAndTheClose()},
+     * unchanged by the argument existing.
+     */
+    @Test
+    void aPreheatedTransferSendsItsTemperaturesBeforeTheOpen() {
+        StepVerifier.create(SdUploader.transferOf(
+                        List.of("M104 S240.00 T0", "M140 S75.00"),
+                        "X.GCO", Flux.just("G28", "G1 X1"), Sinks.<Void>empty().asMono()))
+                .expectNext("M104 S240.00 T0", "M140 S75.00")
+                .expectNext("M28 X.GCO")
+                .expectNext("G28", "G1 X1")
+                .expectNext("M29")
+                .expectComplete()
+                .verify(TIMEOUT);
+    }
+
+    /**
+     * The same for the binary branch, where a line landing after {@code M28 B1} is not a junk line
+     * in a file but a mis-framed packet stream. The driver's wait for
+     * {@code echo:Switching to Binary Protocol} therefore starts two lines later than it did, which
+     * costs milliseconds against its ten-second budget.
+     */
+    @Test
+    void aPreheatedBinaryTransferSendsItsTemperaturesBeforeTheSwitch() {
+        var transferred = Sinks.<Void>empty();
+
+        StepVerifier.create(SdUploader.binaryTransferOf(
+                        List.of("M104 S240.00 T0", "M140 S75.00"), transferred.asMono()))
+                .expectNext("M104 S240.00 T0", "M140 S75.00")
+                .expectNext("M28 B1")
+                .expectNoEvent(Duration.ofMillis(50))
+                .then(transferred::tryEmitEmpty)
+                .expectNext("M21")
+                .expectComplete()
+                .verify(TIMEOUT);
+    }
+
+    /**
+     * The lines a preheat means: {@code M104} for tool 0 and {@code M140}, at the two decimals
+     * {@link PrinterState#wireTemp} puts on every temperature this farm sends - which is the one
+     * thing {@code handle(SetHotendTemperature)} contributed before the preheat stopped crossing the
+     * aggregate, and the reason these are built rather than concatenated.
+     */
+    @Test
+    void aPreheatIsTwoSetAndContinueLinesForToolZero() {
+        assertEquals(List.of("M104 S240.00 T0", "M140 S75.00"),
+                SdUploader.preheatLinesFor(new Preheat(new BigDecimal("240"), new BigDecimal("75"))));
+    }
+
+    /** No preheat is no lines at all, so a transfer that was not asked to heat is byte-identical. */
+    @Test
+    void aTransferWithNoPreheatHasNoLinesToSend() {
+        assertEquals(List.of(), SdUploader.preheatLinesFor(null));
     }
 
     // ------------------------------------------------- a transfer, end to end, without a printer
@@ -405,22 +469,13 @@ class SdUploaderTest {
         private final List<String> written = new CopyOnWriteArrayList<>();
         private final TestPublisher<Long> acknowledged = TestPublisher.create();
 
-        /** What the aggregate was handed, encoded as it would go on the wire. */
+        /**
+         * What the aggregate was handed, encoded as it would go on the wire. Empty for every
+         * transfer: an upload crosses {@code PrinterState} for nothing, the preheat included - see
+         * {@link SdUploader}'s class javadoc for why that is this route's decision and not an
+         * oversight.
+         */
         private final List<String> commands = new CopyOnWriteArrayList<>();
-
-        /**
-         * {@link #commands} and {@link #written} interleaved in the order they happened - the one
-         * list that can answer #186's only question, which is whether the preheat beat the
-         * {@code M28}.
-         */
-        private final List<String> wire = new CopyOnWriteArrayList<>();
-
-        /**
-         * The aggregate's hop, held open on request so a test can look at the wire while the preheat
-         * is still outstanding - which is the only moment the bug can be seen.
-         */
-        private final TestPublisher<Void> preheatApplied = TestPublisher.create();
-        private volatile boolean holdThePreheat;
 
         private volatile String binaryCardName;
         private volatile byte[] binaryData;
@@ -446,27 +501,13 @@ class SdUploaderTest {
 
         @Override
         public Mono<Void> uploadToCard(Publisher<String> transfer) {
-            return Flux.from(transfer).doOnNext(block -> {
-                written.add(block);
-                wire.add(block);
-            }).then();
+            return Flux.from(transfer).doOnNext(written::add).then();
         }
 
-        /**
-         * Records at <em>subscribe</em> rather than when called, like the real one: the whole point
-         * of #186's sequencing is when each side happens, so a stub that recorded at assembly time
-         * would pass against the bug.
-         */
         @Override
         public Mono<Void> handle(List<GRq<?>> commandList) {
-            return Mono.defer(() -> {
-                commandList.forEach(command -> {
-                    var line = GEncoder.INSTANCE.encode(command.encode());
-                    commands.add(line);
-                    wire.add(line);
-                });
-                return holdThePreheat ? preheatApplied.mono() : Mono.empty();
-            });
+            return Mono.fromRunnable(() -> commandList.forEach(
+                    command -> commands.add(GEncoder.INSTANCE.encode(command.encode()))));
         }
 
         @Override
@@ -1101,42 +1142,30 @@ class SdUploaderTest {
     }
 
     /**
-     * <strong>The order is the whole feature.</strong> {@code M28} turns the wire into a file sink
-     * until {@code M29} and {@code PrinterReactor.uploadToCard} takes the connection when it is
-     * <em>called</em> rather than when its {@code Mono} is subscribed, so a preheat issued a moment
-     * too late is written into the G-code file, acknowledged exactly as if it had run, and reported
-     * by nothing - 685 bytes where 675 were sent, measured by {@code SdPreheatProbe}.
+     * <strong>The order is the whole feature</strong>, asserted on the one wire a transfer has: the
+     * preheat lines come out of the transfer's own exclusive source, ahead of the {@code M28} that
+     * turns the wire into a file sink. Anything behind that {@code M28} is not a command at all, it
+     * is bytes in the file - acknowledged exactly as if it had run and reported by nothing, measured
+     * as 685 bytes where 675 were sent.
      *
-     * <p>Held open on purpose rather than asserted after the fact: with the aggregate's hop still
-     * outstanding, <strong>nothing at all may have reached the wire</strong>. A {@code Mono.just}
-     * around {@code uploadToCard} fails here with {@code M28 pre.gco} already written while the
-     * preheat has not been applied - which is the exact shape of the bug and the one a stub cannot
-     * see any other way.
+     * <p>{@link #aPreheatedTransferSendsItsTemperaturesBeforeTheOpen()} pins the same order on the
+     * pure function; this one pins that {@code begin} actually hands the lines to it.
      */
     @Test
-    void theFileSinkDoesNotOpenUntilThePreheatHasCrossedTheAggregate() {
+    void aPreheatedTransferPutsTheTemperaturesOnTheWireAheadOfTheOpen() {
         var id = UUID.randomUUID();
         var reactor = new StubReactor(id, CAPABLE);
-        reactor.holdThePreheat = true;
         var file = OneFile.of("pre.gco", "G28\nG1 X1\n");
         var uploader = uploaderFor(id, reactor, sliced(file, "240", "75"), DEFAULT_MAX);
 
         StepVerifier.create(uploader.start(reactor, id, file.id(), "pre.gco", false, false, true))
-                .expectSubscription()
-                .expectNoEvent(Duration.ofMillis(200))
-                .then(() -> {
-                    assertEquals(List.of("M104 S240 T0", "M140 S75"), reactor.commands,
-                            "the preheat is two set-and-continue commands for tool 0");
-                    assertEquals(List.of(), reactor.written,
-                            "the file sink opened before the preheat had been applied, so the two"
-                                    + " temperature lines would be written into the file");
-                    reactor.preheatApplied.complete();
-                })
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
 
-        assertEquals(List.of("M104 S240 T0", "M140 S75", "M28 pre.gco", "G28", "G1 X1", "M29"),
-                reactor.wire, "the preheat goes out ahead of the open, in order");
+        assertEquals(List.of("M104 S240.00 T0", "M140 S75.00", "M28 pre.gco", "G28", "G1 X1", "M29"),
+                reactor.written, "the preheat goes out ahead of the open, in order");
+        assertEquals(List.of(), reactor.commands,
+                "the lines belong to the transfer's source, not to a separately queued command");
     }
 
     /** The same for the binary branch, whose opening line is {@code M28 B1}. */
@@ -1149,15 +1178,15 @@ class SdUploaderTest {
         uploaderFor(id, reactor, sliced(file, "240", "75"), DEFAULT_MAX)
                 .start(reactor, id, file.id(), "preb.gco", true, false, true).block(TIMEOUT);
 
-        assertEquals(List.of("M104 S240 T0", "M140 S75", "M28 B1"), reactor.wire,
+        assertEquals(List.of("M104 S240.00 T0", "M140 S75.00", "M28 B1"), reactor.written,
                 "an ASCII line landing after M28 B1 is a mis-framed packet stream, not a junk line");
     }
 
     /**
-     * {@code first_layer_temperature = 215,215} on a two-extruder slice: <strong>one</strong>
-     * command, for tool 0 - v1's decision. Sending {@code S215,215} as a single value is what a
-     * reader that forgot the list shape produces, and the list is kept whole in the table on purpose,
-     * so the assertion is on both halves.
+     * {@code first_layer_temperature = 215,215} on a two-extruder slice: <strong>one</strong> line,
+     * for tool 0 - v1's decision. Sending {@code S215,215} as a single value is what a reader that
+     * forgot the list shape produces, and the list is kept whole in the table on purpose, so the
+     * assertion is on both halves.
      */
     @Test
     void aDualExtruderSlicePreheatsToolZeroOnly() {
@@ -1168,7 +1197,8 @@ class SdUploaderTest {
         uploaderFor(id, reactor, sliced(file, "215,215", "60,60"), DEFAULT_MAX)
                 .start(reactor, id, file.id(), "dual.gco", false, false, true).block(TIMEOUT);
 
-        assertEquals(List.of("M104 S215 T0", "M140 S60"), reactor.commands);
+        assertEquals(List.of("M104 S215.00 T0", "M140 S60.00", "M28 dual.gco", "G28", "M29"),
+                reactor.written);
     }
 
     /**
@@ -1189,7 +1219,6 @@ class SdUploaderTest {
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
 
-        assertEquals(List.of(), reactor.commands, "there was no temperature to send");
         assertEquals(List.of("M28 unknown.gco", "G28", "G1 X1", "M29"), reactor.written,
                 "the transfer is untouched by a preheat that had nothing to send");
         assertNull(reactor.terminal().preheat(),
@@ -1213,7 +1242,7 @@ class SdUploaderTest {
         uploaderFor(id, reactor, files, DEFAULT_MAX)
                 .start(reactor, id, file.id(), "off.gco", false, false, false).block(TIMEOUT);
 
-        assertEquals(List.of(), reactor.commands,
+        assertEquals(List.of("M28 off.gco", "G28", "M29"), reactor.written,
                 "a file naming a first-layer temperature is not permission to heat a machine");
         assertNull(reactor.terminal().preheat(),
                 "nothing was preheated, so the event must not claim anything was");

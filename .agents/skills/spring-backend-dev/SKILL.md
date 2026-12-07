@@ -1217,26 +1217,35 @@ because three of them are asymmetries a reader would otherwise take for bugs:
 
 Issue #186's second half. `PrinterControl.uploadToCard(UUID, UUID, String, boolean binary,
 boolean trim, boolean preheat)` and `SdUploadProgressed.preheat()` are the contract;
-`SdUploader.begin`/`SdUploader.preheatOf` are the implementation and `SdCardIntegrationTest`'s seven
-`preheat*` cases are the specification. Writing a file to a card takes minutes and so does heating a
-nozzle, so the option overlaps them. Six parts, and the first is the whole feature:
+`SdUploader.preheatLinesFor`/`transferOf`/`binaryTransferOf` are the implementation and
+`SdCardIntegrationTest`'s seven `preheat*` cases are the specification. Writing a file to a card
+takes minutes and so does heating a nozzle, so the option overlaps them. Six parts, and the first is
+the whole feature:
 
-- **IMPORTANT - the preheat must reach the wire before `M28`, and `Mono.just` is how that gets got
-  wrong.** `M28 <name>` turns the wire into a file sink until `M29`, and `PrinterReactor.uploadToCard`
-  is `addExclusivePublisher`, which **takes the connection when it is called, not when its `Mono` is
-  subscribed** - the same fact the section below this one records for #122. So the ASCII branch's
-  `Mono.just(started(...))` evaluates `reactor.uploadToCard(...)` at *assembly*, ahead of anything
-  sequenced in front of it; it is `Mono.fromCallable(() -> started(...))` now, and the binary branch's
-  `.map(bytes -> startedBinary(...))` was already lazy inside its `flatMap`. **The failure that shape
-  produces answers 200, emits every event, and heats nothing**: measured by `SdPreheatProbe`
+- **IMPORTANT - anything that must precede an exclusive transfer on the wire goes INSIDE that
+  transfer's own publisher.** This is the general rule, and it cost two attempts to learn.
+  `M28 <name>` turns the wire into a file sink until `M29`, and `PrinterReactor.uploadToCard` is
+  `addExclusivePublisher`, which **takes the connection when it is called, not when its `Mono` is
+  subscribed** - the same fact the section below this one records for #122. Deferring that call
+  (`Mono.fromCallable` rather than `Mono.just`) and sequencing the preheat in front of it with
+  `.then()` is **not sufficient and shipped broken**: `PrinterReactor.enqueue` makes *every* command
+  its own `REGULAR` source in the `PublisherQueue`, an upload is one `REALTIME` *exclusive* source,
+  `REALTIME` outranks `REGULAR`, and `PublisherQueue.headThatMayRun` holds an exclusive head back
+  only while some other source still has **unspent** demand - so a source that was never given any
+  does not block it. **`reactor.handle(...)` completing promises both commands were *enqueued*, never
+  that either was *written*.** PR #189's CI caught it on a loaded runner: the machine received
+  `[M104 S240.00 T0, M28 B1, M21, M140 S75.00]` - the bed heat arriving after the whole transfer had
+  finished, while the same code passed locally and against the simulator every time. **The failure
+  answers 200, emits every event, and heats nothing** - or worse: measured by `SdPreheatProbe`
   (`:backend:terminal`) against MarlinSim (`Marlin bugfix-2.1.x`, compiled Nov 18 2026) on
   2026-12-04, a 675-byte file came back **685** with `N7 M28 ctl2.gco`, `N8 G90`, **`N9 M140 S40`** on
   the wire - exactly the ten bytes of an `M140 S40` line filed into the G-code - and the firmware
   answered `ok N9 P15 B2` for the line it had stored. Only the byte count said the bed never heated.
-  The exclusive slot's measured price is a **delay and not corruption**:
-  `PublisherQueue.headThatMayRun` withholds demand from an exclusive head while another source still
-  holds some, so a preheat that was still holding demand put `M28` on the wire 1,316 ms after the
-  transfer was queued, against 2 ms when it had already spent.
+  **Why it hid**: a separate source that *is* still holding demand does block the exclusive head, so
+  the probe's own runs came back clean and `M28` merely arrived late - 1,316 ms after the transfer was
+  queued, against 2 ms once the source had spent. Timing decided which of lateness, corruption and
+  looking correct you got, which is exactly why the ordering is now structural and a unit test on
+  `transferOf` can pin it.
 - **`M104`/`M140` only. `M109`/`M190` are disqualified, measured.** Acknowledgement latency from the
   same capture, two runs from different starting temperatures: `M104 S40` 10 ms / 6 ms, `M140 S40`
   4 ms / 5 ms, `M109 S40` 37,636 ms / 11,922 ms, `M190 S40` 50,464 ms / 26,215 ms. The waiting forms
@@ -1246,12 +1255,19 @@ nozzle, so the option overlaps them. Six parts, and the first is the whole featu
   which is routed to `onBusy` and **zeroes `sentWithoutAck` in the send window** repeatedly while they
   run. The two `:gcode` classes exist and must stay unreachable from this path; do not add a
   `PrinterState.handle(WaitForHotendTemperature)`.
-- **It crosses the aggregate, like every other operating command.** `reactor.handle(List.of(...))`
-  with `MarlinG.INSTANCE.m104(hotend, 0)` and `MarlinG.INSTANCE.m140(bed)` built by the DSL, hitting
-  the named `handle(SetHotendTemperature)`/`handle(SetBedTemperature)` arms that already exist - so
-  `:gcode` needed no change and neither did `PrinterState`. `PrinterReactor.handle`'s `Mono` completes
-  once the aggregate has applied both, which is the happens-before edge the `.then(...)` rests on.
-  **Tool 0 only in v1**, which is what `FileMetadata.preheat()` hands over.
+- **It does NOT cross the aggregate, and that is the deliberate exception.** The lines are built by
+  the DSL - `MarlinG.INSTANCE.m104(hotend, 0)` and `MarlinG.INSTANCE.m140(bed)`, rendered by
+  `GEncoder` through the same construction `openingLineFor` uses for `M28`, so `:gcode` needed no
+  change - and emitted from the transfer's own source rather than handed to
+  `PrinterState.onCommand`. Two reasons it is right here, and neither generalises beyond an exclusive
+  transfer: this route is **already** the exception `PrinterState.onCommand` names when it refuses
+  `StartSDWrite`/`StopSDWrite`, and `handle(SetHotendTemperature)`/`handle(SetBedTemperature)` record
+  **no state** - they validate the tool index, log, and send. The one thing they own that matters is
+  the wire format, so `PrinterState.wireTemp` (two decimals, `BigDecimal` not locale-sensitive
+  `String.format`) went package-private and is *reused* rather than copied - one scale rule, not two
+  that drift. **Tool 0 only in v1**, which is what `FileMetadata.preheat()` hands over.
+  **The rule to carry away: crossing the aggregate orders a command against other commands, not
+  against an exclusive source.**
 - **The temperatures are the server's to resolve and the caller cannot name one.** The request carries
   a boolean; `FileMetadata.preheat()` owns the whole rule (both keys present, both numeric, at least
   one above zero, tool 0 out of a per-extruder comma list, PrusaSlicer's `nil` declined) and the two

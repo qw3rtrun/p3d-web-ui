@@ -72,22 +72,33 @@ import java.util.function.Function;
  *       already holding a file under a generated name must not have that name move under it if
  *       the generator's own output ever changes, which only persisting - and not mere
  *       determinism - can promise.</li>
- *   <li><strong>A preheat has to beat the {@code M28} onto the wire.</strong> Issue #186 overlaps
- *       the transfer with heating the nozzle, and {@link PrinterReactor#uploadToCard} is
- *       {@code addExclusivePublisher}, which takes the connection when it is <em>called</em> rather
- *       than when its {@code Mono} is subscribed - so {@link #begin} defers that call behind
- *       {@link #preheatOf} instead of evaluating it inside a {@code Mono.just}. Measured by
- *       {@code SdPreheatProbe} in {@code :backend:terminal} against MarlinSim
- *       ({@code Marlin bugfix-2.1.x}, compiled Nov 18 2026) on 2026-12-04: a 675-byte file came back
- *       675 bytes with both preheat lines ahead of the {@code M28}, and <strong>685</strong> when the
- *       same preheat raced a <em>shared</em> transfer - {@code N7 M28 ctl2.gco}, {@code N8 G90},
- *       {@code N9 M140 S40}, exactly the ten bytes of an {@code M140 S40} line, stored in the file.
- *       Nothing reported it: the firmware answered {@code ok N9 P15 B2} for the line it had filed,
- *       the transfer completed, and only the byte count said the bed had never heated. The exclusive
- *       slot's measured price is a <em>delay</em> and not corruption -
- *       {@code PublisherQueue.headThatMayRun} withholds demand from an exclusive head while another
- *       source still holds some, so a preheat that was still holding demand put the {@code M28} on
- *       the wire 1,316 ms after the transfer was queued, against 2 ms when it had already spent.</li>
+ *   <li><strong>A preheat has to beat the {@code M28} onto the wire, and only being <em>inside</em>
+ *       the transfer's own source gets it there.</strong> Issue #186 overlaps the transfer with
+ *       heating the nozzle, so {@link #preheatLinesFor} builds the two lines and
+ *       {@link #transferOf}/{@link #binaryTransferOf} emit them first. <strong>Applying the
+ *       commands to the aggregate instead orders nothing on the wire</strong>, which is what the
+ *       first implementation did and what PR #189's CI disproved:
+ *       {@code PrinterReactor.enqueue} makes <em>every</em> command its own {@code REGULAR} source
+ *       in the {@code PublisherQueue}, an upload is one {@code REALTIME} <em>exclusive</em> source,
+ *       {@code REALTIME} outranks {@code REGULAR}, and {@code PublisherQueue.headThatMayRun} holds
+ *       an exclusive head back only while some other source still has <em>unspent</em> demand - so
+ *       a preheat source that has not been given any does not block it. {@code reactor.handle(...)}
+ *       completing therefore promises both commands were <em>enqueued</em>, never that either was
+ *       <em>written</em>. On a loaded CI runner the machine received
+ *       {@code [M104 S240.00 T0, M28 B1, M21, M140 S75.00]}: the bed heat arriving after the whole
+ *       transfer had finished. Measured by {@code SdPreheatProbe} in {@code :backend:terminal}
+ *       against MarlinSim ({@code Marlin bugfix-2.1.x}, compiled Nov 18 2026) on 2026-12-04, the
+ *       other way the ordering fails is corruption rather than lateness: a 675-byte file came back
+ *       <strong>685</strong> - {@code N7 M28 ctl2.gco}, {@code N8 G90}, {@code N9 M140 S40}, exactly
+ *       the ten bytes of an {@code M140 S40} line, stored in the G-code. Nothing reported it: the
+ *       firmware answered {@code ok N9 P15 B2} for the line it had filed, the transfer completed, and
+ *       only the byte count said the bed had never heated. The cost of putting the lines here is
+ *       that they do not cross {@link PrinterState} - deliberate, because this route is already the
+ *       exception {@code PrinterState.onCommand} names when it refuses {@code M28}/{@code M29}, and
+ *       because {@code handle(SetHotendTemperature)}/{@code handle(SetBedTemperature)} record no
+ *       state: they validate the extruder index, which tool 0 always passes, and send. What they
+ *       <em>did</em> contribute is the wire format, which {@link PrinterState#wireTemp} still
+ *       supplies.</li>
  * </ol>
  *
  * <p><strong>A preheat is {@code M104}/{@code M140} and never {@code M109}/{@code M190}</strong>,
@@ -426,11 +437,11 @@ public class SdUploader {
      * {@code boundedElastic}, having been reached from inside the {@code flatMap} the file lookup was
      * scheduled on.
      *
-     * <p><strong>The preheat is sequenced here and nowhere else</strong>, after
+     * <p><strong>The preheat is turned into lines here and handed to the transfer</strong>, after
      * {@code running.putIfAbsent} has succeeded and after the binary ceiling below - every refusal
      * is behind it, so a machine is never heated for a transfer that is then declined. See the class
-     * javadoc for why it must beat the {@code M28} onto the wire and why {@code Mono.just} cannot
-     * carry it.
+     * javadoc for why the lines go <em>inside</em> the transfer's own source rather than being
+     * applied to the aggregate in front of it.
      *
      * @param cardName the name as it will be on the card, already extended by
      *                 {@link #cardNameFor} and already known to be one a block can carry
@@ -463,14 +474,12 @@ public class SdUploader {
                 preheat == null ? "" : ", preheating to " + preheat.hotend() + "C/"
                         + preheat.bed() + "C meanwhile");
 
-        var preheated = preheatOf(reactor, preheat);
+        var preheatLines = preheatLinesFor(preheat);
 
         return binary
                 ? (trim ? trimmedWholeOf(fileId) : wholeOf(fileId, file))
-                        // the preheat is behind the read, so a file that cannot be read gives the
-                        // slot back without having heated anything.
-                        .flatMap(bytes -> preheated.then(Mono.fromCallable(
-                                () -> startedBinary(reactor, machineId, transfer, bytes))))
+                        .flatMap(bytes -> Mono.fromCallable(
+                                () -> startedBinary(reactor, machineId, transfer, bytes, preheatLines)))
                         // the slot is claimed before the read, so a read that fails has to give it
                         // back or this machine never takes another transfer.
                         .onErrorResume(unreadable -> {
@@ -479,28 +488,10 @@ public class SdUploader {
                                     + " could not be read: " + unreadable));
                         })
                 // fromCallable and not Mono.just: uploadToCard takes the connection when it is
-                // CALLED, so Mono.just would evaluate it at assembly - ahead of the preheat.
-                : preheated.then(Mono.fromCallable(() -> started(reactor, machineId, transfer,
-                        reactor.uploadToCard(transferOf(transfer.cardName,
-                                asciiContentOf(fileId, transfer), transfer.stop.asMono())))));
-    }
-
-    /**
-     * The preheat as a step to put <em>in front of</em> the transfer: empty when there is nothing to
-     * send, otherwise {@link PrinterReactor#handle}, whose {@code Mono} completes once the aggregate
-     * has applied both commands - the happens-before edge the ordering rests on.
-     *
-     * <p>{@code M104}/{@code M140} built by the DSL and tool 0 only, which is what
-     * {@code FileMetadata.preheat()} resolves. <strong>Never {@code M109}/{@code M190}</strong> - see
-     * the class javadoc's measured latencies.
-     */
-    private static Mono<Void> preheatOf(PrinterReactor reactor, Preheat preheat) {
-        if (preheat == null) {
-            return Mono.empty();
-        }
-        return reactor.handle(List.<GRq<?>>of(
-                MarlinG.INSTANCE.m104(preheat.hotend(), 0),
-                MarlinG.INSTANCE.m140(preheat.bed())));
+                // CALLED, so Mono.just would claim the wire at assembly rather than on subscribe.
+                : Mono.fromCallable(() -> started(reactor, machineId, transfer,
+                        reactor.uploadToCard(transferOf(preheatLines, transfer.cardName,
+                                asciiContentOf(fileId, transfer), transfer.stop.asMono()))));
     }
 
     /**
@@ -530,7 +521,7 @@ public class SdUploader {
      * gave up and {@code -> N4 M21*20} still went out.
      */
     private ControlOutcome startedBinary(PrinterReactor reactor, UUID machineId, Transfer transfer,
-                                         byte[] bytes) {
+                                         byte[] bytes, List<String> preheatLines) {
         var transferred = Sinks.<Void>empty();
 
         reactor.announce(transfer.at(SdUploadState.UPLOADING, null));
@@ -542,7 +533,7 @@ public class SdUploader {
                 .doFinally(signal -> transferred.tryEmitEmpty())
                 .subscribe();
 
-        var wire = reactor.uploadToCard(binaryTransferOf(transferred.asMono())).subscribe(
+        var wire = reactor.uploadToCard(binaryTransferOf(preheatLines, transferred.asMono())).subscribe(
                 nothing -> {
                 },
                 error -> finish(machineId, SdUploadState.FAILED, error.toString()),
@@ -707,18 +698,50 @@ public class SdUploader {
     }
 
     /**
-     * The blocks of one transfer: open, write, close. The close is concatenated rather than appended
-     * to the content - {@code takeUntilOther} completes the content when {@code stop} fires and
-     * {@code concat} moves on to it - so {@code M29} goes out either way and the card keeps a closed
-     * file; cancelling the transfer outright instead would leave it open for the next command to be
-     * written into. Package-private and taking its pieces rather than finding them, so this shape
-     * can be asserted without a printer on the end of it.
+     * The blocks of one transfer: preheat, open, write, close. The close is concatenated rather than
+     * appended to the content - {@code takeUntilOther} completes the content when {@code stop} fires
+     * and {@code concat} moves on to it - so {@code M29} goes out either way and the card keeps a
+     * closed file; cancelling the transfer outright instead would leave it open for the next command
+     * to be written into. Package-private and taking its pieces rather than finding them, so this
+     * shape can be asserted without a printer on the end of it.
+     *
+     * <p>The preheat leads, inside this source rather than in front of it, which is what makes it
+     * reach the wire before the {@code M28} - see the class javadoc. It is not cancellable, exactly
+     * as the {@code M28} is not: {@code stop} wraps only the content, so a cancel arriving
+     * immediately may still send the two temperature lines, and nothing cools the machine down
+     * again either way.
      */
-    static Flux<String> transferOf(String cardName, Flux<String> content, Mono<Void> stop) {
+    static Flux<String> transferOf(List<String> preheat, String cardName, Flux<String> content,
+                                   Mono<Void> stop) {
         return Flux.concat(
+                Flux.fromIterable(preheat),
                 Mono.just(openingLineFor(cardName)),
                 content.takeUntilOther(stop),
                 Mono.just("M29"));
+    }
+
+    /**
+     * The preheat as the lines it means, or nothing at all - {@code M104} for tool 0 and
+     * {@code M140}, built by the DSL and rendered by the same encoder {@link #openingLineFor} uses,
+     * at the two decimals {@link PrinterState#wireTemp} puts on every temperature this farm sends.
+     * Pure and package-private for the same reason {@link #transferOf} takes its pieces: the order
+     * is the feature, so it has to be assertable without a printer on the end of it.
+     *
+     * <p><strong>Never {@code M109}/{@code M190}</strong> - see the class javadoc's measured
+     * latencies.
+     */
+    static List<String> preheatLinesFor(Preheat preheat) {
+        if (preheat == null) {
+            return List.of();
+        }
+        return List.of(
+                lineFor(MarlinG.INSTANCE.m104(PrinterState.wireTemp(preheat.hotend()), 0)),
+                lineFor(MarlinG.INSTANCE.m140(PrinterState.wireTemp(preheat.bed()))));
+    }
+
+    /** One command as the bytes it becomes - the one construction every built line in here goes through. */
+    private static String lineFor(GRq<?> command) {
+        return GEncoder.INSTANCE.encode(command.encode());
     }
 
     /**
@@ -737,7 +760,7 @@ public class SdUploader {
      *                                  mis-framing
      */
     static String openingLineFor(String cardName) {
-        return GEncoder.INSTANCE.encode(new StartSDWrite(cardName).encode());
+        return lineFor(new StartSDWrite(cardName));
     }
 
     /**
@@ -756,8 +779,8 @@ public class SdUploader {
     }
 
     /**
-     * The blocks of one <em>binary</em> transfer: switch into the protocol, write nothing at all
-     * while the packets go, then remount the card. Takes a gate that fires when the packets are
+     * The blocks of one <em>binary</em> transfer: preheat, switch into the protocol, write nothing at
+     * all while the packets go, then remount the card. Takes a gate that fires when the packets are
      * over rather than the packet stream itself - see {@link #startedBinary} for why those cannot
      * be one subscription - so this shape can be asserted without a printer on the end of it, the
      * same reason {@link #transferOf} takes its pieces.
@@ -773,9 +796,15 @@ public class SdUploader {
      * <p>The {@code M21} is not optional - see the class javadoc's measured capture: the firmware
      * releases the card the moment the binary transfer closes, so without it every later
      * {@code M20} answers {@code echo:No media}.
+     *
+     * <p>The preheat leads here too, so the driver's wait for
+     * {@code echo:Switching to Binary Protocol} starts two ASCII lines earlier - which costs
+     * milliseconds against its ten-second budget, and is the only way those two lines can be
+     * ordered against an exclusive source at all.
      */
-    static Flux<String> binaryTransferOf(Mono<Void> transferred) {
+    static Flux<String> binaryTransferOf(List<String> preheat, Mono<Void> transferred) {
         return Flux.concat(
+                Flux.fromIterable(preheat),
                 Mono.just("M28 B1"),
                 Flux.<String>never().takeUntilOther(transferred),
                 Mono.just("M21"));

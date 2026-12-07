@@ -1,4 +1,4 @@
-import type {SliceInfo} from './api/types'
+import type {GcodeFile, Preheat, SliceInfo} from './api/types'
 
 /**
  * Numbers from the server, turned into something a person reads.
@@ -143,22 +143,55 @@ export function filamentUsed(slice: SliceInfo): string {
 }
 
 /**
- * The rest of what the slicer said, as one line for a tooltip - the program's name and layer height,
- * detail that does not earn a column. `known` is read here and nowhere else: a file with nothing
- * read gets a sentence explaining that, rather than a blank or three repetitions of
- * {@link NOT_STATED}.
+ * The two first-layer temperatures, long for a sentence and short for a badge: `240 °C hotend /
+ * 75 °C bed` and `240/75`.
+ *
+ * Null for a file that named none, as everywhere else `Preheat` appears - and null again for
+ * nonsense, as in {@link duration}, so neither reading can ever show a `NaN °C` or claim a heater
+ * was set to zero.
  */
-export function sliceDetail(slice: SliceInfo): string {
-    if (!slice.known) {
-        return 'No slicer summary could be read from this file. It is still printable.'
+export function preheatDetail(preheat: Preheat | null): string | null {
+    return readable(preheat) ? `${preheat.hotend} °C hotend / ${preheat.bed} °C bed` : null
+}
+
+export function preheatPair(preheat: Preheat | null): string | null {
+    return readable(preheat) ? `${preheat.hotend}/${preheat.bed}` : null
+}
+
+function readable(preheat: Preheat | null): preheat is Preheat {
+    return preheat !== null
+        && Number.isFinite(preheat.hotend) && Number.isFinite(preheat.bed)
+}
+
+/**
+ * The rest of what the slicer said about one file, as one line for a tooltip - the program's name,
+ * the layer height and what its first layer wants, detail that does not earn a column of its own.
+ * `known` is read here and nowhere else: a file with nothing read gets a sentence explaining that,
+ * rather than a blank or three repetitions of {@link NOT_STATED}.
+ *
+ * The parts are built first and the `known` sentence is only the fallback, which is deliberate and a
+ * change from when `preheat` did not exist: a file carrying a settings fence but no summary line has
+ * something to say - `first layer 240 °C hotend / 75 °C bed` - and used to be told "No slicer summary
+ * could be read". The sentence is for a file that yielded nothing at all, not for one that yielded
+ * nothing of the first two kinds.
+ */
+export function fileDetail(file: GcodeFile): string {
+    const parts: string[] = []
+    if (file.slice.slicer !== null) {
+        parts.push(file.slice.slicer)
+    }
+    if (file.slice.layerHeight !== null) {
+        parts.push(`${file.slice.layerHeight} mm layers`)
+    }
+    const preheat = preheatDetail(file.preheat)
+    if (preheat !== null) {
+        parts.push(`first layer ${preheat}`)
     }
 
-    const parts: string[] = []
-    if (slice.slicer !== null) {
-        parts.push(slice.slicer)
+    if (parts.length > 0) {
+        return parts.join(' · ')
     }
-    if (slice.layerHeight !== null) {
-        parts.push(`${slice.layerHeight} mm layers`)
-    }
-    return parts.length === 0 ? 'The slicer did not name itself.' : parts.join(' · ')
+    return file.slice.known
+        ? 'The slicer did not name itself.'
+        : 'No slicer summary could be read from this file. It is still printable.'
 }

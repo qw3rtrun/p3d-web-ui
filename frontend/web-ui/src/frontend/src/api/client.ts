@@ -1,4 +1,6 @@
-import type {Account, ConnectionStatus, Descriptor, EventMessage, GcodeFile} from './types'
+import type {
+    Account, ConnectionStatus, Descriptor, EventMessage, FileMetadata, GcodeFile,
+} from './types'
 
 /**
  * The one place the browser talks to the server - everything else in the UI goes through here, so
@@ -320,8 +322,15 @@ export function printer(uuid: string) {
         // required for the same reason - except that it only decides anything for a binary
         // transfer, since the ASCII path strips them unconditionally. What actually ran comes back
         // on SdUploadProgressed.trimmed, which is therefore not an echo of this.
-        uploadToCard: (fileId: string, name: string, binary: boolean, trim: boolean) =>
-            send(at('/sd/upload'), {fileId, name, binary, trim}),
+        //
+        // `preheat` asks for the file's own first-layer temperatures to be set while the transfer
+        // runs, which is minutes of heating taken off the front of the print. The server resolves
+        // them from the stored file and does nothing at all if it named none, so this is a hint and
+        // never a temperature: there is no way to say *what* to heat to from here. What it actually
+        // heated comes back on SdUploadProgressed.preheat.
+        uploadToCard: (fileId: string, name: string, binary: boolean, trim: boolean,
+                       preheat: boolean) =>
+            send(at('/sd/upload'), {fileId, name, binary, trim, preheat}),
 
         // A stop, not a cancel: the content ends but M29 still goes out, leaving a short closed file
         // (safe to delete, not to print). Expect state: 'CANCELLED'.
@@ -369,6 +378,14 @@ export const files = {
 
     remove: (id: string) =>
         request(`/api-files/${id}`, {method: 'DELETE'}).then(() => undefined),
+
+    /**
+     * Every key the slicer wrote for one file - see {@link FileMetadata} for what the values may be.
+     *
+     * Deliberately not part of `all()`: it is 15-20 strings per file, which a listing of twenty
+     * files has no use for. Ask for one file, when somebody asks to see it.
+     */
+    metadata: (id: string) => getJson<FileMetadata>(`/api-files/${id}/metadata`),
 
     // An address for an <img src>, not a fetch: the browser loads and caches it itself, and the
     // server marks it immutable since a stored file's picture never changes.

@@ -284,9 +284,38 @@ export interface SliceInfo {
 }
 
 /**
+ * What the file's first layer asks for, in degrees Celsius - `api.files.Preheat`.
+ *
+ * **Null wherever this appears, and null is not zero.** A file that named no usable first-layer
+ * temperature carries none at all - Cura writes no settings block, a hand-written file writes
+ * nothing - and that is exactly why the server does not flatten it to `{hotend: 0, bed: 0}`: zero is
+ * a request to heat nothing, absence is nobody having said. Never coalesce it, and never render
+ * `0 °C` for it.
+ */
+export interface Preheat {
+    hotend: number
+    bed: number
+}
+
+/**
+ * Everything the slicer wrote about one file - `GET /api-files/{id}/metadata`.
+ *
+ * Keys are the slicer's own names, lower-cased (`first_layer_temperature`, `filament_type`,
+ * `estimated printing time (normal mode)` - spaces and brackets included). **Values are strings and
+ * stay strings**, kept exactly as the slicer wrote them, so a reader must survive all four of: `nil`
+ * (PrusaSlicer's placeholder) and other non-numeric text where a number looks likely, a comma list
+ * (`215,215`, one entry per extruder), a `;` mid-value, and non-ASCII text with literal `\n`
+ * sequences in it (`start_gcode` does the last three at once). Render as text; never `parseFloat`.
+ *
+ * `{}` for a file nothing could be read from, 404 for an id the farm does not hold. Roughly 15-20
+ * keys for a PrusaSlicer file, which is why it is a request of its own rather than part of a listing.
+ */
+export type FileMetadata = Record<string, string>
+
+/**
  * One file the server holds - `api.files.GcodeFile`. `sizeBytes` is an upload's denominator.
  *
- * Nine fields, matching the record's nine components - this file carried six for a while, missing
+ * Ten fields, matching the record's ten components - this file carried six for a while, missing
  * `slice`, so everything the slicer said was parsed and stored and then discarded in the browser.
  * `GcodeFileContractTest` is what notices now.
  *
@@ -294,6 +323,10 @@ export interface SliceInfo {
  * file: one is generated and recorded only the first time a machine without `Cap:LFN_WRITE` needs
  * this file, so null means "never generated" and never "the name fits". Matching a stored file
  * against an `M20` listing therefore has to try both names.
+ *
+ * `preheat` is here rather than behind {@link FileMetadata} so a listing of twenty files stays one
+ * request - a row can show the first layer's temperatures, and offer to start heating, without
+ * asking for anything more.
  */
 export interface GcodeFile {
     id: string
@@ -307,6 +340,7 @@ export interface GcodeFile {
     // Whether `files.thumbnailUrl(id)` has a picture behind it. A flag, never the image: a listing
     // carries no picture bytes, and the page fetches only the ones it shows.
     thumbnail: boolean
+    preheat: Preheat | null
 }
 
 /**
@@ -340,6 +374,10 @@ export type SdUploadState = 'UPLOADING' | 'DONE' | 'CANCELLED' | 'FAILED'
  * byte for byte unless trimming was requested, so there it is the request. Which is why a page
  * showing what happened reads this rather than the checkbox the operator ticked.
  *
+ * `preheat` is the same kind of fact again: the temperatures the server actually started heating to
+ * alongside the transfer, null when it heated nothing. Not an echo of the request either - a tick on
+ * a file that named no first-layer temperature leaves this null.
+ *
  * Arrives about once a second while running, and once more, exact, when it ends.
  */
 export interface SdUploadProgressed {
@@ -351,6 +389,7 @@ export interface SdUploadProgressed {
     reason: string | null
     binary: boolean
     trimmed: boolean
+    preheat: Preheat | null
 }
 
 /**

@@ -9,6 +9,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import org.hibernate.annotations.DynamicUpdate;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
+import org.qw3rtrun.p3d.api.files.Preheat;
 import org.qw3rtrun.p3d.api.files.SliceInfo;
 
 import java.math.BigDecimal;
@@ -105,12 +106,14 @@ public class GcodeFileEntity {
     }
 
     /**
-     * This row as the record that leaves the module. An entity never does. Whether there is a
-     * thumbnail is the caller's to say: the picture is a row of {@link GcodeThumbnailEntity}'s,
-     * not a column here.
+     * This row as the record that leaves the module. An entity never does. The picture and the
+     * first-layer targets are the caller's to supply: both live in tables of their own
+     * ({@link GcodeThumbnailEntity}, {@link FileMetadataEntity}) rather than in columns here, so
+     * only something that has already read them can say. A null {@code preheat} is the common case.
      */
-    public GcodeFile describe(boolean thumbnail) {
+    public GcodeFile describe(boolean thumbnail, Preheat preheat) {
         return new GcodeFile(id, name, shortName, contentHash, sizeBytes, lineCount, uploadedAt,
-                new SliceInfo(slicer, estimatedSeconds, filamentMillimetres, layerHeight), thumbnail);
+                new SliceInfo(slicer, estimatedSeconds, filamentMillimetres, layerHeight), thumbnail,
+                preheat);
     }
 }

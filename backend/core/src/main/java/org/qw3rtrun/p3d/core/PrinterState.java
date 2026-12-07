@@ -482,8 +482,12 @@ public class PrinterState implements PrinterAggregate {
      * Two decimals, via {@code BigDecimal} rather than {@code String.format}'s locale-sensitive
      * default - which once put {@code M140 S60,00} on the wire under a comma-decimal locale, not a
      * number at all by the spec's sect. 3.1.
+     *
+     * <p>Package-private because {@link SdUploader} builds its preheat lines outside this aggregate
+     * (see that class's javadoc) and has to put the same scale on them - one copy of the rule, not
+     * two that drift.
      */
-    private static BigDecimal wireTemp(BigDecimal celsius) {
+    static BigDecimal wireTemp(BigDecimal celsius) {
         return celsius.setScale(2, RoundingMode.HALF_UP);
     }
 

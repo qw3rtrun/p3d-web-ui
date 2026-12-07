@@ -93,4 +93,20 @@ public interface GcodeFileService {
     default Optional<Thumbnail> thumbnail(UUID id) {
         return Optional.empty();
     }
+
+    /**
+     * Every key the farm read out of this file's comments, read once when it was stored.
+     *
+     * <p>Empty for an unknown id and for a file whose comments said nothing - the two are not told
+     * apart here, because a caller that needs to is asking about the <em>file</em> and should ask
+     * {@link #fetch}. Blocking, like every other method here that reads a row, and a query rather
+     * than a column read: the keys are a row each, which is what lets every key a slicer writes be
+     * kept without a schema change per question.
+     *
+     * <p>Defaults to {@link FileMetadata#empty()}, for the same reason as {@link #shortName} and
+     * {@link #thumbnail}: most test doubles have no use for it.
+     */
+    default FileMetadata metadata(UUID id) {
+        return FileMetadata.empty();
+    }
 }

@@ -75,7 +75,7 @@
 
       One row per file that has been read; media_type (and with it everything else) is null when
       the file carries no picture a browser can show. No row at all means "never read" - the files
-      stored before this changeset - which GcodeFileServiceImpl.backfillThumbnails reads once.
+      stored before this changeset - which GcodeFileServiceImpl.backfillReadings reads once.
     -->
     <changeSet id="3" author="agentic">
         <createTable tableName="gcode_thumbnail">
@@ -89,6 +89,47 @@
             <column name="height" type="int"/>
             <column name="data" type="blob"/>
         </createTable>
+    </changeSet>
+
+    <!--
+      Everything the slicer wrote about the print, one row per key (issue #186).
+
+      A row per key rather than a column per interesting value, chosen deliberately: a real
+      PrusaSlicer 2.9.6 file ends with 376 keys and nobody knows which of them the next feature
+      needs, so keeping all of them means a future question costs a query instead of a changeset
+      plus a re-read of every blob in the store. The honest cost is that other direction: looking
+      one value up is a query rather than a column read, and a listing that wants two of them
+      across every file loads two keys for the whole table rather than reading two columns it
+      already has.
+
+      meta_key/meta_value and not key/value: KEY and VALUE are reserved words in several engines,
+      and quoting them in every query and every changeset is a cost with nothing bought - the same
+      trap PrinterProfilePersistenceTest caught once with a column literally named "value".
+
+      The index is on meta_key alone, which is not redundant with the primary key: (file_id,
+      meta_key) can only be used by a query that knows the file, and the listing's preheat lookup
+      is exactly the other shape - two key names across every file at once.
+
+      Values are varchar(4000) because start_gcode is a whole startup script with embedded \n
+      escapes in it, and keys varchar(128) against a measured maximum of 45. Both bounds are
+      enforced in GcodeFileServiceImpl before the insert, so a freak line costs its own row rather
+      than the whole file's metadata.
+    -->
+    <changeSet id="4" author="agentic">
+        <createTable tableName="file_metadata">
+            <column name="file_id" type="uuid">
+                <constraints primaryKey="true" nullable="false"
+                             foreignKeyName="fk_file_metadata_file"
+                             references="gcode_file(id)" deleteCascade="true"/>
+            </column>
+            <column name="meta_key" type="varchar(128)">
+                <constraints primaryKey="true" nullable="false"/>
+            </column>
+            <column name="meta_value" type="varchar(4000)"/>
+        </createTable>
+        <createIndex tableName="file_metadata" indexName="idx_file_metadata_key">
+            <column name="meta_key"/>
+        </createIndex>
     </changeSet>
 
 </databaseChangeLog>

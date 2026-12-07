@@ -26,6 +26,7 @@ import reactor.core.scheduler.Schedulers;
 
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -107,6 +108,23 @@ public class GcodeFileController {
                         .cacheControl(CacheControl.maxAge(Duration.ofDays(365)).cachePrivate().immutable())
                         .body(picture.data()))
                 .defaultIfEmpty(ResponseEntity.notFound().build());
+    }
+
+    /**
+     * Every key the farm read out of this file's comments, as a flat object of key to string.
+     *
+     * <p>Empty, and still 200, for a file that was read and said nothing - most files, since Cura
+     * writes no settings fence at all. <strong>404 is reserved for an id the farm does not hold</strong>,
+     * which is the one case a caller can act on; a file with nothing to say is a fact rather than an
+     * absence, and the two are told apart by asking the store for the record first.
+     *
+     * <p>Not on {@code GET /api-files/{id}} and not in the listing: a page of a hundred files would
+     * carry tens of thousands of entries. What the listing carries is {@code preheat}, two numbers.
+     */
+    @GetMapping(value = "/{id}/metadata", produces = MediaType.APPLICATION_JSON_VALUE)
+    public Mono<ResponseEntity<Map<String, String>>> metadata(@PathVariable UUID id) {
+        return offLoop(() -> files.fetch(id).map(held -> files.metadata(id).values()))
+                .map(Outcomes::found);
     }
 
     @DeleteMapping("/{id}")

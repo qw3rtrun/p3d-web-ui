@@ -274,6 +274,78 @@ class GcodeFileServiceTest {
         assertEquals(12, files.thumbnail(stored.id()).orElseThrow().width());
     }
 
+    /** {@link #contentOf} with the trailing settings fence a real PrusaSlicer file ends with. */
+    private static String withFence(String marker, String hotend, String bed) {
+        return contentOf(marker) + """
+                ; prusaslicer_config = begin
+                ; filament_type = PET
+                ; first_layer_bed_temperature = %s
+                ; first_layer_temperature = %s
+                ; idle_temperature = nil
+                ; prusaslicer_config = end
+                """.formatted(bed, hotend);
+    }
+
+    // The fence is rows in a table of its own, read once when the file was stored - against the real
+    // Liquibase schema, which is what this class is for: a composite key and a 4000-character value
+    // column are exactly the kind of thing an entity and a changeset disagree about.
+    @Test
+    void theSlicersSettingsAreKeptAsRowsAndReadBackByKey() {
+        var stored = store("fenced.gcode", withFence("110", "240", "75"));
+
+        var metadata = files.metadata(stored.id());
+
+        assertEquals("240", metadata.get("first_layer_temperature").orElseThrow());
+        assertEquals("PET", metadata.get("filament_type").orElseThrow());
+        assertEquals("nil", metadata.get("idle_temperature").orElseThrow(), "kept as written");
+        assertTrue(metadata.values().size() >= 4, "the summary lines count too: " + metadata.values());
+    }
+
+    // Two numbers on the record itself, so a listing of a hundred files costs one extra query -
+    // and the whole fence stays off it.
+    @Test
+    void aFenceThatNamesTheFirstLayerOffersAPreheatEveryWayTheRowIsRead() {
+        var stored = store("preheatable.gcode", withFence("111", "215", "60"));
+
+        assertEquals(0, new BigDecimal("215").compareTo(stored.preheat().hotend()));
+        assertEquals(0, new BigDecimal("60").compareTo(stored.preheat().bed()));
+        assertEquals(0, new BigDecimal("215").compareTo(
+                files.fetch(stored.id()).orElseThrow().preheat().hotend()), "by id");
+        try (Stream<GcodeFile> all = files.fetchAll()) {
+            assertEquals(0, new BigDecimal("60").compareTo(all
+                    .filter(f -> f.id().equals(stored.id())).findFirst().orElseThrow()
+                    .preheat().bed()), "and in the listing");
+        }
+    }
+
+    // A Cura file names no first-layer temperature, and that is a fact rather than a failure: null,
+    // never a zeroed record, so a page can tell "nobody said" from "zero degrees".
+    @Test
+    void aFileWithNoFenceOffersNoPreheatAndStillReadsAsRead() {
+        var stored = store("unfenced.gcode", contentOf("112"));
+
+        assertNull(stored.preheat());
+        assertNull(files.fetch(stored.id()).orElseThrow().preheat());
+        assertFalse(files.metadata(stored.id()).isEmpty(),
+                "Cura's own ;TIME: and ;Layer height: lines are keys like any other");
+    }
+
+    @Test
+    void theMetadataOfAFileTheFarmDoesNotHoldIsEmptyRatherThanFailing() {
+        assertTrue(files.metadata(UUID.randomUUID()).isEmpty());
+    }
+
+    // the metadata rows refer to the file's, so this is also the foreign key not refusing the delete.
+    @Test
+    void deletingAFileTakesItsSettingsWithIt() {
+        var stored = store("fenced-doomed.gcode", withFence("113", "240", "75"));
+        assertFalse(files.metadata(stored.id()).isEmpty());
+
+        files.delete(stored.id());
+
+        assertTrue(files.metadata(stored.id()).isEmpty());
+    }
+
     // a row pointing at content the store does not hold would be a file that lists fine and fails
     // when a print starts.
     @Test

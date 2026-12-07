@@ -1,14 +1,21 @@
 package org.qw3rtrun.p3d.files.service;
 
+import lombok.extern.slf4j.Slf4j;
 import org.qw3rtrun.p3d.api.files.SliceInfo;
 import org.qw3rtrun.p3d.g.code.core.token.GComment;
 import org.qw3rtrun.p3d.g.code.core.token.GTokenizer;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
- * What the slicer said, read out of the file's comments.
+ * What the slicer said, read out of the file's comments - the four summary values, and every key of
+ * the settings fence it ends with.
  *
  * <p>Comments are found by {@code :gcode}'s tokenizer, not a pattern of this module's own (plan item
  * C1's third done-when condition) - "a comment" is a surprisingly deep question (a {@code ;} inside
@@ -22,10 +29,154 @@ import java.nio.charset.StandardCharsets;
  *
  * <p>Everything is optional; a value that does not parse is simply not taken, and a slicer nothing
  * here has heard of yields {@link SliceInfo#unknown()} - a fact, not a failure.
+ *
+ * <h2>The capture is fenced - a three-state pass over the comments</h2>
+ *
+ * <p>{@link #capture} is a second entry point over the same windows, and it is a state machine
+ * rather than a filter because <strong>base64 padding makes {@code …AAAEs=} look like a key-value to
+ * anything splitting on {@code =}</strong>, and a file with four thumbnail sizes carries hundreds of
+ * such lines. The picture has its own table and must not arrive in this one in pieces.
+ *
+ * <ul>
+ *   <li><strong>in a thumbnail</strong> - entered on the {@code thumbnail begin} form
+ *       {@link ThumbnailReader#opens} keys on, left on its {@code end}. Nothing is captured.</li>
+ *   <li><strong>in the settings fence</strong> - entered on {@code prusaslicer_config = begin}
+ *       (and the {@code slic3r}/{@code orcaslicer}/{@code bambustudio} spellings, which write
+ *       PrusaSlicer's format). Every {@code key = value} is captured; the markers themselves are
+ *       not.</li>
+ *   <li><strong>outside both</strong> - a {@code key separator value} comment is captured only when
+ *       the key is at most {@value #LOOSE_KEY_LIMIT} characters. That bound is what keeps a stray
+ *       base64 line outside any fence from becoming a key, and it comfortably admits every measured
+ *       one ({@code total filament used for wipe tower [g]} is 37).</li>
+ * </ul>
+ *
+ * <p>In every state: keys lower-cased and trimmed, values trimmed and otherwise verbatim (so
+ * {@code start_gcode} keeps its {@code ;}, its Cyrillic and its two-character {@code \n} escapes),
+ * an empty value skipped - there is nothing to keep - and the first value seen for a key winning,
+ * which is the same head-before-tail precedence {@link #read} has.
+ *
+ * <p><strong>Measured, PrusaSlicer 2.9.6, a 351,592-byte file:</strong> the fence runs from byte
+ * 339,067 to EOF - 12,525 bytes, 376 keys - and the tail window
+ * {@link GcodeBlobStore#headAndTail} hands over is 65,536, so everything needed is already being
+ * read and was being thrown away. {@code first_layer_temperature} sits 7,683 bytes from the end,
+ * {@code first_layer_bed_temperature} 7,872, {@code bed_temperature} 12,089. <strong>The keys are
+ * strictly alphabetical</strong>, {@code arc_fitting} to {@code z_offset}, so a fence that outgrew
+ * the window would lose {@code b} before {@code f} - a wrong answer with no symptom, which is why a
+ * {@code = end} seen without its {@code = begin} is logged at WARN against the content hash.
+ *
+ * <p>The six shapes a real fence contains that break a reader written from documentation, one line
+ * each: a {@code ;} inside a value ({@code start_gcode}, with Cyrillic and literal {@code \n}); a
+ * value that <em>begins</em> with {@code ;}
+ * ({@code compatible_printers_condition_cummulative}); {@code nil} where a number belongs
+ * ({@code idle_temperature} - kept verbatim, since it is reading it as a number that must decline);
+ * an empty value ({@code printer_model = }, no row); a comma list per extruder
+ * ({@code first_layer_temperature = 215,215} - kept whole); and the alphabetical ordering above.
  */
+@Slf4j
 final class SliceInfoReader {
 
+    /**
+     * The longest key accepted outside any fence. A settings key is bounded by this and a base64
+     * line usually is not - the rest of the defence against one is the fencing itself.
+     */
+    private static final int LOOSE_KEY_LIMIT = 48;
+
+    /**
+     * The keys whose {@code = begin}/{@code = end} open and close a settings fence. OrcaSlicer and
+     * SuperSlicer write PrusaSlicer's format, which is why {@link ThumbnailReader} works for all of
+     * them and why one capture covers all of them too.
+     */
+    private static final Set<String> CONFIG_FENCES = Set.of(
+            "prusaslicer_config", "slic3r_config", "orcaslicer_config", "bambustudio_config");
+
+    /** What {@link #capture} found: the keys it took, and the convention it recognised. */
+    record Capture(Map<String, String> values, String dialect) {
+    }
+
     private SliceInfoReader() {
+    }
+
+    /**
+     * Every key of the file's settings fence, plus the summary lines around it, from the same
+     * windows {@link #read} is given. The content hash is for the one thing that can go wrong
+     * silently - see the class note on truncation.
+     */
+    static Capture capture(String contentHash, byte[]... windows) {
+        var values = new LinkedHashMap<String, String>();
+        String dialect = null;
+        boolean inThumbnail = false;
+        boolean inConfig = false;
+        boolean sawConfigBegin = false;
+        boolean truncatedFence = false;
+
+        for (byte[] window : windows) {
+            var text = new String(window, StandardCharsets.UTF_8);
+            var tokens = GTokenizer.INSTANCE.parse((CharSequence) text).iterator();
+            while (tokens.hasNext()) {
+                if (!(tokens.next() instanceof GComment comment)) {
+                    continue;
+                }
+                var line = comment.getString().trim();
+                // Locale.ROOT, and the key lower-cased from the original rather than read out of
+                // this: a Turkish locale's toLowerCase can change a string's length, which would
+                // shift the separator's index.
+                var lower = line.toLowerCase(Locale.ROOT);
+
+                if (inThumbnail) {
+                    inThumbnail = !ThumbnailReader.closes(lower);
+                    continue;
+                }
+                if (ThumbnailReader.opens(lower)) {
+                    inThumbnail = true;
+                    continue;
+                }
+                if (lower.startsWith("generated with ") || lower.startsWith("generated by ")) {
+                    dialect = dialect != null ? dialect : dialectOf(lower);
+                    continue;
+                }
+
+                int split = separator(line);
+                if (split < 0) {
+                    continue;
+                }
+                var key = line.substring(0, split).trim().toLowerCase(Locale.ROOT);
+                var value = line.substring(split + 1).trim();
+
+                if (CONFIG_FENCES.contains(key)) {
+                    if ("begin".equals(value)) {
+                        inConfig = true;
+                        sawConfigBegin = true;
+                    } else if ("end".equals(value)) {
+                        truncatedFence |= !sawConfigBegin;
+                        inConfig = false;
+                    }
+                    continue;
+                }
+                if (key.isEmpty() || value.isEmpty()) {
+                    continue;
+                }
+                if (!inConfig && key.length() > LOOSE_KEY_LIMIT) {
+                    continue;
+                }
+                values.putIfAbsent(key, value);
+            }
+        }
+
+        if (truncatedFence) {
+            log.warn("the settings fence of {} ends outside the window the farm reads, so the keys"
+                    + " before it were lost - they are alphabetical, so bed_temperature goes before"
+                    + " first_layer_temperature does", contentHash);
+        }
+        return new Capture(Collections.unmodifiableMap(values),
+                dialect == null ? "none" : dialect);
+    }
+
+    /** The two conventions this host recognises by name; anything else is read anyway, unnamed. */
+    private static String dialectOf(String lowerCasedProse) {
+        if (lowerCasedProse.contains("prusaslicer")) {
+            return "prusaslicer";
+        }
+        return lowerCasedProse.contains("cura") ? "cura" : null;
     }
 
     /**

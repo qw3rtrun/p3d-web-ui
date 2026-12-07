@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d.files;
 
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
+import org.qw3rtrun.p3d.files.service.FileMetadataRepository;
 import org.qw3rtrun.p3d.files.service.GcodeBlobStore;
 import org.qw3rtrun.p3d.files.service.GcodeFileRepository;
 import org.qw3rtrun.p3d.files.service.GcodeFileServiceImpl;
@@ -32,7 +33,8 @@ public class GcodeFilesModule {
 
     @Bean
     public GcodeFileService gcodeFileService(GcodeFileRepository repo, GcodeBlobStore blobs,
-                                             GcodeThumbnailRepository thumbnails) {
-        return new GcodeFileServiceImpl(repo, blobs, thumbnails);
+                                             GcodeThumbnailRepository thumbnails,
+                                             FileMetadataRepository metadata) {
+        return new GcodeFileServiceImpl(repo, blobs, thumbnails, metadata);
     }
 }

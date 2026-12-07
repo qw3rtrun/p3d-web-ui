@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * The card in the machine - issue #43's {@code SdCard} feature, and the one with the worst
@@ -1063,6 +1064,252 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
                         + " the operator's last: " + commands);
     }
 
+    // ---------------------------------------------------------- preheating while it transfers (#186)
+
+    /**
+     * <strong>The order on the wire is the whole feature.</strong>
+     *
+     * <p>A transfer takes minutes and so does heating a nozzle, so the point of this option is to
+     * overlap them. {@code M28} turns the wire into a file sink until {@code M29} and
+     * {@code PrinterReactor.uploadToCard} is {@code addExclusivePublisher}, which takes the
+     * connection when it is <em>called</em> rather than when its {@code Mono} is subscribed - so a
+     * preheat issued a moment too late does not preheat at all: it is written into the G-code file
+     * as two junk lines, acknowledged exactly as if it had run, and nothing anywhere reports it.
+     * That failure answers 200, emits every event this test could ask for, and leaves a cold
+     * printer. It is the shape of the three features this repository has shipped dead.
+     *
+     * <p>So both halves are asserted and neither is sufficient: the two commands appear
+     * <em>before</em> {@code M28} in what the machine received, and they do <em>not</em> appear in
+     * what the card stored. The sibling assertion is
+     * {@link #theMachineTakesNothingElseWhileAFileIsGoingOntoTheCard()}, which pins the same
+     * inequality the other way round for an {@code M105} that arrives mid-transfer.
+     */
+    @Test
+    void thePreheatReachesTheWireBeforeTheFileSinkOpens() {
+        var printer = machine(MockPrinter.marlin());
+        var id = register("preheat-order", printer);
+        var file = GcodeFixture.prusaSlicerWithConfig("preheat-order").named("pre.gcode");
+        var events = connectAndSettle(id, printer);
+
+        writeToCard(id, file, "PRE.GCO", false, false, true);
+
+        awaitTransfer(events, "DONE");
+        closed(printer, "PRE.GCO");
+
+        var executed = beforeTheSinkOpened(printer);
+        var hotend = commandStarting(executed, "M104");
+        var bed = commandStarting(executed, "M140");
+
+        assertNotNull(hotend, "no M104 was executed before the file sink opened. The machine"
+                + " received " + withoutSdStatusPoll(printer));
+        assertNotNull(bed, "no M140 was executed before the file sink opened. The machine"
+                + " received " + withoutSdStatusPoll(printer));
+        assertTrue(hotend.contains("S" + file.preheatHotend()),
+                "the first-layer hotend target must be the one the file named: " + hotend);
+        assertTrue(bed.contains("S" + file.preheatBed()),
+                "the first-layer bed target must be the one the file named: " + bed);
+
+        assertEquals(file.blocks(), printer.written("PRE.GCO"),
+                "a preheat line was stored in the file instead of being executed, which is the"
+                        + " corruption M28's exclusivity exists to prevent");
+    }
+
+    /**
+     * The same for a binary transfer, where the opening line is {@code M28 B1} and the driver starts
+     * waiting for {@code echo:Switching to Binary Protocol} at subscribe. The preheat has to be out
+     * before that, for the same reason and with one extra consequence: an ASCII line landing between
+     * {@code M28 B1} and the packets is not a junk line in a file, it is a mis-framed packet stream.
+     */
+    @Test
+    void thePreheatGoesOutBeforeABinaryTransferSwitchesProtocol() {
+        var printer = machine(MockPrinter.marlin());
+        var id = register("preheat-binary", printer);
+        var file = GcodeFixture.prusaSlicerWithConfig("preheat-binary").named("preb.gcode");
+        var events = connectAndSettle(id, printer);
+
+        writeToCard(id, file, "PREB.GCO", true, false, true);
+
+        awaitTransfer(events, "DONE");
+
+        var executed = beforeTheSinkOpened(printer);
+
+        assertNotNull(commandStarting(executed, "M104"),
+                "the preheat was sent into a binary transfer already in progress, or not at all."
+                        + " The machine received " + withoutSdStatusPoll(printer));
+        assertNotNull(commandStarting(executed, "M140"),
+                "the machine received " + withoutSdStatusPoll(printer));
+    }
+
+    /**
+     * Unticked is the default and must send nothing. A file that names its first-layer temperatures
+     * is <em>not</em> permission to heat a machine nobody asked to heat - a 200 that silently warms
+     * up a printer in a room is worse than a feature that does not work.
+     */
+    @Test
+    void aTransferThatDidNotAskToPreheatSendsNoTemperature() {
+        var printer = machine(MockPrinter.marlin());
+        var id = register("preheat-off", printer);
+        var file = GcodeFixture.prusaSlicerWithConfig("preheat-off").named("off.gcode");
+        var events = connectAndSettle(id, printer);
+
+        writeToCard(id, file, "OFF.GCO", false, false, false);
+
+        awaitTransfer(events, "DONE");
+        closed(printer, "OFF.GCO");
+
+        var executed = beforeTheSinkOpened(printer);
+        assertNull(commandStarting(executed, "M104"),
+                "the file named a first-layer temperature and nobody asked for it: " + executed);
+        assertNull(commandStarting(executed, "M140"), executed.toString());
+        assertNull(preheatOf(awaitTransfer(events, "DONE")),
+                "nothing was preheated, so the event must not claim anything was");
+    }
+
+    /**
+     * Asking to preheat a file that says nothing is not an error and must not stop the transfer. A
+     * Cura file has no settings fence at all, so this is the common case rather than the edge: the
+     * file's own start G-code heats the printer when the print begins, which is why skipping is
+     * harmless and refusing would not be.
+     */
+    @Test
+    void preheatingAFileThatNamesNoTemperatureStillTransfersIt() {
+        var printer = machine(MockPrinter.marlin());
+        var id = register("preheat-unknown", printer);
+        var file = GcodeFixture.cura("preheat-unknown").named("unknown.gcode");
+        var events = connectAndSettle(id, printer);
+
+        writeToCard(id, file, "UNK.GCO", false, false, true);
+
+        var done = awaitTransfer(events, "DONE");
+        closed(printer, "UNK.GCO");
+
+        assertEquals(file.blocks(), printer.written("UNK.GCO"),
+                "the transfer itself must be untouched by a preheat that had nothing to send");
+        var executed = beforeTheSinkOpened(printer);
+        assertNull(commandStarting(executed, "M104"),
+                "there was no first-layer temperature to send: " + executed);
+        assertNull(commandStarting(executed, "M140"), executed.toString());
+        assertNull(preheatOf(done),
+                "the event must say nothing was preheated rather than reporting a zero");
+    }
+
+    /**
+     * {@code first_layer_temperature = 215,215}: the whole list is stored (asserted in
+     * {@code GcodeFileIntegrationTest}) and <strong>one</strong> command goes out, for tool 0 - v1's
+     * decision. Two commands would be the defensible other answer; sending {@code S215,215} as a
+     * single value would not be, and is what a reader that forgot the list shape produces.
+     */
+    @Test
+    void aDualExtruderSlicePreheatsToolZeroOnly() {
+        var printer = machine(MockPrinter.dualExtruder());
+        var id = register("preheat-dual", printer);
+        var file = GcodeFixture.prusaSlicerDualExtruder("preheat-dual").named("dual.gcode");
+        var events = connectAndSettle(id, printer);
+
+        writeToCard(id, file, "DUAL.GCO", false, false, true);
+
+        awaitTransfer(events, "DONE");
+        closed(printer, "DUAL.GCO");
+
+        var executed = beforeTheSinkOpened(printer);
+        var hotends = executed.stream().filter(c -> c.startsWith("M104")).toList();
+        assertEquals(1, hotends.size(), "tool 0 only in v1: " + executed);
+        assertTrue(hotends.getFirst().contains("S215"),
+                "the comma list must be read as a list, not sent whole: " + hotends.getFirst());
+        assertFalse(hotends.getFirst().contains("215,215"),
+                "the per-extruder list reached the wire as one value: " + hotends.getFirst());
+    }
+
+    /**
+     * What actually ran, at the SSE boundary - the same rule {@code binary} and {@code trimmed}
+     * follow, and for the same reason: the request says what was asked for and only the event can
+     * say what happened. The Storage tab renders it as a badge beside those two.
+     */
+    @Test
+    void theEventSaysWhatWasPreheated() {
+        var printer = machine(MockPrinter.marlin());
+        var id = register("preheat-event", printer);
+        var file = GcodeFixture.prusaSlicerWithConfig("preheat-event").named("ev.gcode");
+        var events = connectAndSettle(id, printer);
+
+        writeToCard(id, file, "EV.GCO", false, false, true);
+
+        var done = awaitTransfer(events, "DONE");
+        var preheat = preheatOf(done);
+
+        assertNotNull(preheat, "a transfer that preheated must say so: " + done);
+        assertEquals(240.0, ((Number) preheat.get("hotend")).doubleValue());
+        assertEquals(75.0, ((Number) preheat.get("bed")).doubleValue());
+    }
+
+    /**
+     * A refused transfer must leave the machine cold, and the file here is one that <em>could</em>
+     * have been preheated from - so this fails if the preheat sits anywhere in front of the
+     * refusals.
+     *
+     * <p>The one it is really aimed at is <strong>the web layer</strong>: a preheat implemented in
+     * {@code PrinterController} beside the request it arrived on would read the temperatures, send
+     * them, and only then discover the name cannot open a file. The refusal chosen is therefore the
+     * earliest one there is - a name carrying a {@code ;}, refused as a 400 by
+     * {@code UploadToCard}'s own constructor the way
+     * {@link #aFilenameThatWouldCorruptTheBlockIsRefused()} establishes - because the earliest
+     * refusal is the one a misplaced preheat beats. Heating a printer and then answering 400 leaves
+     * it hot with nothing coming and no reason for anyone to look.
+     */
+    @Test
+    void aRefusedTransferPreheatsNothing() {
+        var printer = machine(MockPrinter.marlin());
+        var id = register("preheat-refused", printer);
+        var file = GcodeFixture.prusaSlicerWithConfig("preheat-refused").named("ref.gcode");
+        connectAndSettle(id, printer);
+        var stored = idOf(upload(file));
+
+        uploadStored(id, stored, "BAD;NAME.GCO", false, false, true)
+                .expectStatus().isBadRequest();
+
+        quiet();
+        var received = withoutSdStatusPoll(printer);
+        assertNull(commandStarting(received, "M104"),
+                "the transfer was refused and the printer was heated anyway: " + received);
+        assertNull(commandStarting(received, "M140"), received.toString());
+        assertFalse(printer.sent("M28"), "a refused name must not reach the machine: " + received);
+    }
+
+    /**
+     * What the machine <strong>executed</strong>, which is everything up to the {@code M28} - and the
+     * only honest place to look for a preheat.
+     *
+     * <p>{@link MockPrinter#commands()} records every line the machine received, and during an ASCII
+     * transfer that includes the file's own content: every fixture here ends
+     * {@code M104 S0}{@code /}{@code M84}, so "the machine received no {@code M104}" is false of a
+     * correct implementation and this cut is what makes the question answerable. Past the
+     * {@code M28} a line is not a command at all - it is bytes in a file - which is exactly the
+     * confusion the feature can fail into, so the boundary the assertion needs and the boundary the
+     * bug lives on are the same one.
+     */
+    private static List<String> beforeTheSinkOpened(MockPrinter printer) {
+        var received = withoutSdStatusPoll(printer);
+        for (int i = 0; i < received.size(); i++) {
+            if (received.get(i).startsWith("M28")) {
+                return received.subList(0, i);
+            }
+        }
+        return fail("the file sink never opened, so there was no transfer: " + received);
+    }
+
+    /** The first command with this code, or null - {@code M104} matches {@code M104 T0 S240}. */
+    private static String commandStarting(List<String> received, String code) {
+        return received.stream()
+                .filter(c -> c.equals(code) || c.startsWith(code + " "))
+                .findFirst().orElse(null);
+    }
+
+    /** What the transfer reported it preheated, or null. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> preheatOf(Map<String, Object> progressed) {
+        return (Map<String, Object>) progressed.get("preheat");
+    }
+
     // ---------------------------------------------------------------- driving one transfer
 
     /** Puts a file in the store and asks the machine to write it to its card, as a browser does. */
@@ -1084,18 +1331,39 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
         uploadStored(id, stored, cardName, binary, trim).expectStatus().isOk();
     }
 
+    /** The same, also naming whether to preheat from the file's own first layer - issue #186. */
+    private void writeToCard(UUID id, GcodeFixture file, String cardName, boolean binary,
+                             boolean trim, boolean preheat) {
+        var stored = idOf(upload(file));
+        uploadStored(id, stored, cardName, binary, trim, preheat).expectStatus().isOk();
+    }
+
     /** The request itself, unasserted - for the tests whose subject is the refusal. */
     private WebTestClient.ResponseSpec uploadStored(UUID id, UUID stored, String cardName,
                                                     boolean binary) {
         return uploadStored(id, stored, cardName, binary, false);
     }
 
-    /** The same, also naming {@code trim} - omitted from the body everywhere else, the way an older client would. */
+    /**
+     * The same, also naming {@code trim} - and <strong>not</strong> {@code preheat}, which stays
+     * omitted from the body here the way an older client would leave it out. Every refusal test and
+     * every pre-#186 test goes through this overload, so the server's own default for a missing
+     * flag is exercised by all of them rather than asserted once.
+     */
     private WebTestClient.ResponseSpec uploadStored(UUID id, UUID stored, String cardName,
                                                     boolean binary, boolean trim) {
         return command(id, "/sd/upload",
                 "{\"fileId\":\"" + stored + "\",\"name\":\"" + cardName
                         + "\",\"binary\":" + binary + ",\"trim\":" + trim + "}");
+    }
+
+    /** The same, spelling out {@code preheat} - issue #186. */
+    private WebTestClient.ResponseSpec uploadStored(UUID id, UUID stored, String cardName,
+                                                    boolean binary, boolean trim, boolean preheat) {
+        return command(id, "/sd/upload",
+                "{\"fileId\":\"" + stored + "\",\"name\":\"" + cardName
+                        + "\",\"binary\":" + binary + ",\"trim\":" + trim
+                        + ",\"preheat\":" + preheat + "}");
     }
 
     /**

@@ -2,8 +2,12 @@
 import {computed, onMounted, onUnmounted, ref} from 'vue'
 import {Tab} from 'bootstrap'
 import {files as fileStore, printer, RequestFailed, watchPrinter, type Subscription} from '../api/client'
-import type {EventMessage, FarmRole, GcodeFile, SdFile, SdFileList, SdUploadProgressed} from '../api/types'
-import {clock, estimate, fileSize, filamentUsed, sliceDetail, transferRate} from '../format'
+import type {
+    EventMessage, FarmRole, FileMetadata, GcodeFile, Preheat, SdFile, SdFileList, SdUploadProgressed,
+} from '../api/types'
+import {
+    clock, estimate, fileDetail, fileSize, filamentUsed, preheatDetail, preheatPair, transferRate,
+} from '../format'
 import {useSessionScope} from '../session'
 import {groupStorage} from '../storage'
 import PreviousSession from './PreviousSession.vue'
@@ -55,6 +59,15 @@ import PreviousSession from './PreviousSession.vue'
  * is why the box carries a tooltip saying so rather than a label that would have to lie in one
  * direction or the other, and why the progress card shows the event's `trimmed` instead of echoing
  * the tick back at whoever made it.
+ *
+ * "Preheat" starts the file's own first-layer heating while the transfer runs - minutes of heating
+ * taken off the front of the print, since both take minutes. It is **unticked** where Binary Transfer
+ * is ticked, and the asymmetry is the decision: a file naming a temperature is not permission to heat
+ * a machine, and silently warming a printer in somebody's room is worse than a feature that has to be
+ * switched on. The temperatures themselves are read-only here and there is no way to override them -
+ * the server resolves them from the stored file, so this travels as a flag and never as a number, and
+ * a file that named none is simply not heated. That is why the tick is only offered for a file whose
+ * `preheat` is known, and why `preheatFor` below ANDs it with the file actually being sent.
  *
  * Elapsed, speed and time remaining are arithmetic over the progress events and the clock, done here
  * because no part of the protocol knows them: each event is one (`bytesSent`, now) sample, speed is
@@ -131,6 +144,25 @@ const useBinary = computed(() => mayUseBinary.value && binary.value)
 // for why one defaults on and the other off.
 const toCard = ref(true)
 const trim = ref(false)
+
+// Off by default, unlike binary - see the class doc.
+const preheat = ref(false)
+
+// What the tick actually sends, per file: the operator's intent ANDed with whether this file names
+// anything to heat to. The server is the authority either way - it resolves the temperatures itself
+// and does nothing for a file that named none - so this keeps the request honest rather than safe.
+const preheatFor = (file: GcodeFile) => preheat.value && file.preheat !== null
+
+// The picked file's own record, matched on name and exact size. Nothing in the browser reads a G-code
+// comment, so a file straight off disk has no temperatures to show until the server has stored it -
+// which the Upload button's first request does, after which they appear here. `undefined` is
+// therefore "not read yet" and must stay offerable (an unticked box for a new file would make the
+// whole feature unreachable on first upload); `null` is a file the server did read and that named
+// nothing, which is the one case the box goes dead.
+const pickedPreheat = computed<Preheat | null | undefined>(() => stored.value.find(file =>
+    file.name === chosen.value?.name && file.sizeBytes === chosen.value?.size)?.preheat)
+
+const mayPreheat = computed(() => pickedPreheat.value !== null)
 
 // The transfer's own clock and the last progress sample it was measured against (see the class doc).
 // `rate` is bytes a second, null until two samples exist to divide.
@@ -354,6 +386,46 @@ function removeStored(file: GcodeFile, onCard: boolean) {
     })
 }
 
+// The expanded row, and what has been read for it. One file at a time and one request per file ever:
+// a listing of twenty files is one request, and every key the slicer wrote is 15-20 strings nobody
+// wants twenty sets of. Absent from the map means "still reading"; an empty map entry is a real
+// answer - a file nothing could be read from.
+const detailed = ref<string | null>(null)
+const metadata = ref<Record<string, FileMetadata>>({})
+
+// Whether the expanded row's one request has come back. Told apart from the row having keys, since
+// a file nothing could be read from is a real answer and reads differently from "still reading".
+const detailsRead = computed(() =>
+    detailed.value !== null && metadata.value[detailed.value] !== undefined)
+
+// The expanded row's keys as pairs. Empty while the request is in flight and empty for a file that
+// said nothing, which `detailsRead` above is what distinguishes.
+const detailEntries = computed<[string, string][]>(() => {
+    const id = detailed.value
+    const read = id === null ? undefined : metadata.value[id]
+    return read === undefined ? [] : Object.entries(read)
+})
+
+// Nothing in a listing says whether a file has keys, and asking twenty files is exactly what the
+// request discipline above exists to avoid - so this is the proxy: the summary values and the
+// fence's keys come out of the same single pass over the comments (`SliceInfoReader`), so a file
+// that yielded neither a summary nor a first-layer temperature yielded no keys either.
+const hasDetail = (file: GcodeFile) => file.slice.known || file.preheat !== null
+
+function toggleMetadata(file: GcodeFile) {
+    if (detailed.value === file.id) {
+        detailed.value = null
+        return
+    }
+    detailed.value = file.id
+    if (metadata.value[file.id]) {
+        return
+    }
+    void guarded(async () => {
+        metadata.value[file.id] = await fileStore.metadata(file.id)
+    })
+}
+
 function choose(event: Event) {
     const input = event.target as HTMLInputElement
     chosen.value = input.files?.[0] ?? null
@@ -384,7 +456,10 @@ function send() {
                 return
             }
             startedAt.value = Date.now()
-            await api.uploadToCard(held.id, file.name, useBinary.value, trim.value)
+            // `held`, not the picked File: this is the record the server just made of these bytes,
+            // so it is the first moment anything knows what the file's first layer asks for.
+            await api.uploadToCard(held.id, file.name, useBinary.value, trim.value,
+                preheatFor(held))
         } catch (error) {
             sending.value = false
             throw error
@@ -402,7 +477,9 @@ function sendStored(file: GcodeFile) {
     startedAt.value = Date.now()
     void guarded(async () => {
         try {
-            await api.uploadToCard(file.id, file.name, useBinary.value, trim.value)
+            // This row's file decides, not whatever is in the picker above.
+            await api.uploadToCard(file.id, file.name, useBinary.value, trim.value,
+                preheatFor(file))
         } catch (error) {
             sending.value = false
             throw error
@@ -492,6 +569,22 @@ onUnmounted(() => {
                    :disabled="!canAct"/>
             <label class="form-check-label" for="storage-to-card">Send to card now</label>
           </div>
+          <!-- Short label, temperatures beside it rather than in it: the row was clipping "Binary
+               Transfer" before it was made inline-block (see the style below), and these are
+               read-only - the server resolves them, so there is nothing here to type into. -->
+          <div class="form-check form-check-inline"
+               :title="pickedPreheat === null
+                       ? 'This file does not say what its first layer needs, so there is nothing to preheat to.'
+                       : pickedPreheat
+                         ? `Start heating to ${preheatDetail(pickedPreheat)} while the file transfers, so the print can begin sooner.`
+                         : 'Start heating to whatever the file\'s first layer asks for while it transfers. What it asks for is read when the bytes reach the server.'">
+            <input id="storage-preheat" v-model="preheat" class="form-check-input" type="checkbox"
+                   :disabled="!canAct || !mayPreheat"/>
+            <label class="form-check-label" for="storage-preheat">
+              Preheat<span v-if="pickedPreheat" class="text-muted text-nowrap">
+                — {{ preheatPair(pickedPreheat) }} °C</span>
+            </label>
+          </div>
         </div>
       </div>
       <div class="col-auto">
@@ -543,6 +636,12 @@ onUnmounted(() => {
                         ? 'Comments and blank lines were left out of what reached the card.'
                         : 'The file was copied to the card byte for byte.'">
             {{ upload.trimmed ? 'trimmed' : 'verbatim' }}
+          </span>
+          <!-- What the server actually heated, not the tick: a ticked box on a file that named no
+               first-layer temperature leaves this null and shows no badge. -->
+          <span v-if="upload.preheat" class="badge bg-warning text-dark ms-1"
+                :title="`Heating to ${preheatDetail(upload.preheat)} started alongside this transfer.`">
+            preheat {{ preheatPair(upload.preheat) }} °C
           </span>
         </p>
 
@@ -614,7 +713,8 @@ onUnmounted(() => {
         </tr>
         </thead>
         <tbody>
-        <tr v-for="row in rows" :key="row.stored.id" :title="sliceDetail(row.stored.slice)">
+        <template v-for="row in rows" :key="row.stored.id">
+        <tr :title="fileDetail(row.stored)">
           <!-- The picture the slicer embedded, read when the file was stored. A link to the full size,
                since a 300px preview shrunk to a row's height is for recognising a part, not
                inspecting it. lazy: a long list loads only the pictures scrolled into view. -->
@@ -652,32 +752,62 @@ onUnmounted(() => {
             {{ filamentUsed(row.stored.slice) }}
           </td>
           <td class="text-end">
-            <div v-if="mayControl" class="btn-group btn-group-sm">
-              <!-- Print and Delete from card act on the card, by the name the card gave rather than
-                   the stored one - see `SdFile`'s own doc for why those differ. -->
-              <template v-if="row.card">
-                <button type="button" class="btn btn-outline-primary"
-                        :disabled="!canAct" @click="print(row.card.name)">Print
+            <div class="btn-group btn-group-sm">
+              <!-- Outside `mayControl`, unlike every button beside it: reading the keys is a GET, and
+                   GET /api-files/** is VIEWER-readable - the same reason this table renders for a
+                   viewer at all. Never disabled by `canAct` either; it asks the server, not the
+                   machine, so a transfer holding the wire is no reason to refuse it. -->
+              <button v-if="hasDetail(row.stored)" type="button" class="btn btn-outline-secondary"
+                      :aria-expanded="detailed === row.stored.id"
+                      title="Everything the slicer wrote about this file"
+                      @click="toggleMetadata(row.stored)">
+                {{ detailed === row.stored.id ? 'Hide settings' : 'Slicer settings' }}
+              </button>
+              <template v-if="mayControl">
+                <!-- Print and Delete from card act on the card, by the name the card gave rather than
+                     the stored one - see `SdFile`'s own doc for why those differ. -->
+                <template v-if="row.card">
+                  <button type="button" class="btn btn-outline-primary"
+                          :disabled="!canAct" @click="print(row.card.name)">Print
+                  </button>
+                  <button type="button" class="btn btn-outline-danger"
+                          :disabled="!canAct" @click="remove(row.card.name)">Delete from card
+                  </button>
+                </template>
+                <!-- There is nowhere to send it with no card in the slot, so the control says so. -->
+                <button v-else type="button" class="btn btn-outline-primary"
+                        :disabled="!canAct || card === 'absent'"
+                        :title="card === 'absent' ? 'Mount a card first.' : 'Write this file to the card'"
+                        @click="sendStored(row.stored)">Transfer to Printer
                 </button>
+                <!-- Disabled with everything else during a transfer, which may be reading these very
+                     bytes. -->
                 <button type="button" class="btn btn-outline-danger"
-                        :disabled="!canAct" @click="remove(row.card.name)">Delete from card
+                        :disabled="!canAct" title="Delete the server's copy of this file"
+                        @click="removeStored(row.stored, row.card !== null)">Delete from server
                 </button>
               </template>
-              <!-- There is nowhere to send it with no card in the slot, so the control says so. -->
-              <button v-else type="button" class="btn btn-outline-primary"
-                      :disabled="!canAct || card === 'absent'"
-                      :title="card === 'absent' ? 'Mount a card first.' : 'Write this file to the card'"
-                      @click="sendStored(row.stored)">Transfer to Printer
-              </button>
-              <!-- Disabled with everything else during a transfer, which may be reading these very
-                   bytes. -->
-              <button type="button" class="btn btn-outline-danger"
-                      :disabled="!canAct" title="Delete the server's copy of this file"
-                      @click="removeStored(row.stored, row.card !== null)">Delete from server
-              </button>
             </div>
           </td>
         </tr>
+        <!-- Values are the slicer's own text and are rendered as text: `nil` where a number looks
+             likely, `215,215` for one entry per extruder, a `;` and Cyrillic and literal \n inside
+             `start_gcode`. Nothing here parses one, which is what keeps a NaN off the page. -->
+        <tr v-if="detailed === row.stored.id">
+          <td colspan="6" class="bg-light">
+            <dl v-if="detailEntries.length > 0" class="row small mb-0">
+              <template v-for="[key, value] in detailEntries" :key="key">
+                <dt class="col-sm-4 fw-normal text-muted text-break">{{ key }}</dt>
+                <dd class="col-sm-8 text-break mb-1">{{ value }}</dd>
+              </template>
+            </dl>
+            <p v-else-if="detailsRead" class="text-muted small mb-0">
+              Nothing could be read from this file's comments. It is still printable.
+            </p>
+            <p v-else class="text-muted small mb-0">Reading this file's slicer settings…</p>
+          </td>
+        </tr>
+        </template>
         </tbody>
       </table>
     </div>

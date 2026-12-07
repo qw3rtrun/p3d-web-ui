@@ -290,7 +290,8 @@ class FarmSchedulerTest {
             // two are here to satisfy the interface and for no other reason.
             @Override
             public Publisher<ControlOutcome> uploadToCard(UUID id, UUID fileId, String cardName,
-                                                         boolean binary, boolean trim) {
+                                                         boolean binary, boolean trim,
+                                                         boolean preheat) {
                 return Mono.just(ControlOutcome.accepted(id));
             }
 

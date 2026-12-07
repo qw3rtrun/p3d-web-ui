@@ -1,6 +1,11 @@
-import {describe, expect, it} from 'vitest'
+// @vitest-environment happy-dom
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
+import {flushPromises, mount} from '@vue/test-utils'
 import {groupStorage, sameFile} from './storage'
-import type {GcodeFile, SdFile} from './api/types'
+import StorageTab from './components/StorageTab.vue'
+import type {
+    EventMessage, FarmRole, FileMetadata, GcodeFile, Preheat, SdFile, SdUploadProgressed,
+} from './api/types'
 
 /**
  * `storage.ts`'s matching rule, which is the whole of what this refactor added and is not visible
@@ -8,12 +13,20 @@ import type {GcodeFile, SdFile} from './api/types'
  * a machine with no `Cap:LFN_WRITE`, listing `AVER~A1F.GCO` for a file called
  * `a_very_long_benchy_name.gcode` - cannot be reproduced on the simulator, which has long filenames.
  *
- * `node` environment, no DOM: the function under test is pure, which is why it is a module and not a
- * computed inside `StorageTab.vue`.
+ * That rule is pure, which is why it is a module and not a computed inside `StorageTab.vue`. The
+ * second half of this file mounts that component instead - hence the `happy-dom` docblock above,
+ * which is per-file so the rest of the suite keeps its cheaper `node` environment - and covers the
+ * three decisions #186 put in the template, each of which nothing else can reach: which files the
+ * preheat tick is offered for (a tri-state, and only one of the three states disables it), what the
+ * transfer request actually carries, and that a slicer's own strings reach the page as strings.
+ *
+ * `fetch` and `EventSource` are stubbed on the global, as in `client.test.ts`, and the real
+ * `client.ts` runs on top of them - so a request assertion below is an assertion about the bytes the
+ * browser would put on the wire, not about a function having been called.
  */
 
 function stored(name: string, shortName: string | null = null,
-                sizeBytes = 1_000): GcodeFile {
+                sizeBytes = 1_000, preheat: Preheat | null = null): GcodeFile {
     return {
         id: `id-${name}-${shortName}`,
         name,
@@ -27,6 +40,10 @@ function stored(name: string, shortName: string | null = null,
             known: false,
         },
         thumbnail: false,
+        // Defaulted to null, not to a record: the `sameFile`/`groupStorage` rows below exist for the
+        // matching rule, and the absent case is the common one - a populated default would quietly
+        // change what they assert. The component rows pass one in where they mean to.
+        preheat,
     }
 }
 
@@ -130,5 +147,315 @@ describe('groupStorage', () => {
         const shown = [...rows.map(row => row.card).filter(card => card !== null), ...untracked]
         expect(shown).toHaveLength(listing.length)
         expect(new Set(shown.map(card => card.name)).size).toBe(listing.length)
+    })
+})
+
+// ------------------------------------------------------------------ the island
+
+const UUID = 'printer-1'
+
+// Ten bytes, so a stored file's sizeBytes can be made to match a File built from it - which is what
+// `pickedPreheat` matches a chosen file against, name and exact size.
+const CONTENT = 'G28\nG1 X1\n'
+
+const FIRST_LAYER: Preheat = {hotend: 240, bed: 75}
+
+/**
+ * Three values from a real PrusaSlicer fence, one per shape that breaks a reader: `nil` where a
+ * number looks likely, a comma list of one entry per extruder, and a value carrying a `;`, Cyrillic
+ * and two-character `\n` escapes at once. See `FileMetadata` in `types.ts`.
+ */
+const KEYS: FileMetadata = {
+    idle_temperature: 'nil',
+    first_layer_temperature: '215,215',
+    start_gcode: 'M862.3 P "MK3S" ; Кириллица\\nG28 W ; home',
+}
+
+class MockEventSource {
+    static readonly CLOSED = 2
+    static instances: MockEventSource[] = []
+
+    readyState = 1
+    private readonly listeners = new Set<(event: MessageEvent) => void>()
+
+    constructor(readonly url: string | URL) {
+        MockEventSource.instances.push(this)
+    }
+
+    addEventListener(type: string, listener: (event: MessageEvent) => void): void {
+        if (type === 'message') {
+            this.listeners.add(listener)
+        }
+    }
+
+    removeEventListener(_type: string, listener: (event: MessageEvent) => void): void {
+        this.listeners.delete(listener)
+    }
+
+    close(): void {
+        this.readyState = MockEventSource.CLOSED
+    }
+
+    emit(message: EventMessage): void {
+        const event = {data: JSON.stringify(message)} as MessageEvent
+        for (const listener of this.listeners) {
+            listener(event)
+        }
+    }
+}
+
+interface Sent {
+    path: string
+    method: string
+    body: string
+}
+
+const sent: Sent[] = []
+
+// What the server answers with, per test.
+let listing: GcodeFile[] = []
+let uploaded: GcodeFile = stored('cube.gcode')
+let keys: FileMetadata = {}
+
+function json(body: unknown): Response {
+    return new Response(JSON.stringify(body), {
+        status: 200, headers: {'Content-Type': 'application/json'},
+    })
+}
+
+beforeEach(() => {
+    sent.length = 0
+    listing = []
+    keys = {}
+    MockEventSource.instances = []
+    vi.stubGlobal('EventSource', MockEventSource)
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init: RequestInit = {}) => {
+        const method = (init.method ?? 'GET').toUpperCase()
+        sent.push({path, method, body: typeof init.body === 'string' ? init.body : ''})
+        if (path === '/api-files' && method === 'GET') {
+            return json(listing)
+        }
+        if (path === '/api-files' && method === 'POST') {
+            return json(uploaded)
+        }
+        if (path.endsWith('/metadata')) {
+            return json(keys)
+        }
+        // Every command endpoint on this tab answers 204 with no body.
+        return new Response(null, {status: 204})
+    }))
+    document.cookie = 'XSRF-TOKEN=tok'
+})
+
+async function mountTab(role: FarmRole = 'OPERATOR') {
+    const mounted = mount(StorageTab, {props: {uuid: UUID, role, binaryTransfer: 'true'}})
+    // The mount, the listing and the server's own files are all in flight from onMounted.
+    await flushPromises()
+    return mounted
+}
+
+type Tab = Awaited<ReturnType<typeof mountTab>>
+
+let tab: Tab | null = null
+
+afterEach(() => {
+    // The island owns closing the pooled EventSource it opened, so the next test starts with none.
+    tab?.unmount()
+    tab = null
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+})
+
+function buttonSaying(host: Tab, text: string) {
+    const buttons = host.findAll('button')
+    const found = buttons.find(button => button.text() === text)
+    if (!found) {
+        throw new Error(`no button saying "${text}" - found ${buttons.map(b => b.text())}`)
+    }
+    return found
+}
+
+// The file picker, as the browser would hand it over: happy-dom's `files` is read-only, so the list
+// is defined onto the element the way a real pick would populate it.
+async function choose(host: Tab, name: string) {
+    const input = host.get('#storage-upload')
+    Object.defineProperty(input.element, 'files', {
+        value: [new File([CONTENT], name, {type: 'text/plain'})], configurable: true,
+    })
+    await input.trigger('change')
+}
+
+const preheatBox = (host: Tab) => host.get('#storage-preheat').element as HTMLInputElement
+
+const preheatReason = (host: Tab) =>
+    preheatBox(host).parentElement?.getAttribute('title') ?? ''
+
+const transferRequest = () => sent.find(call => call.path === `/api-printer/${UUID}/sd/upload`)
+
+// Played onto the pooled EventSource the island subscribed to on mount - the only way a progress
+// event reaches this component, since the POST that starts a transfer says nothing about it.
+async function progress(event: Partial<SdUploadProgressed>) {
+    const full: SdUploadProgressed = {
+        file: 'cube.gcode', state: 'UPLOADING', bytesSent: 5, bytesTotal: 10, blocksSent: 2,
+        reason: null, binary: true, trimmed: false, preheat: null, ...event,
+    }
+    MockEventSource.instances[0].emit({id: UUID, type: 'SdUploadProgressed', event: full})
+    await flushPromises()
+}
+
+describe('StorageTab: the preheat tick', () => {
+    it('disables it for a file the server read and that named nothing, and says why', async () => {
+        listing = [stored('cube.gcode', null, CONTENT.length, null)]
+        tab = await mountTab()
+
+        await choose(tab, 'cube.gcode')
+
+        expect(preheatBox(tab).disabled).toBe(true)
+        expect(preheatReason(tab)).toContain('does not say what its first layer needs')
+    })
+
+    it('offers it for a file that named both temperatures, and shows them', async () => {
+        listing = [stored('cube.gcode', null, CONTENT.length, FIRST_LAYER)]
+        tab = await mountTab()
+
+        await choose(tab, 'cube.gcode')
+
+        expect(preheatBox(tab).disabled).toBe(false)
+        expect(tab.get('label[for="storage-preheat"]').text()).toContain('240/75')
+        expect(preheatReason(tab)).toContain('240 °C hotend / 75 °C bed')
+    })
+
+    it('leaves it offerable for a file the server has not read yet', async () => {
+        // The tri-state: nothing stored matches this pick, so `pickedPreheat` is undefined - "not
+        // read yet", which must stay offerable or the feature is unreachable on a first upload.
+        // Only null - read, and named nothing - disables it.
+        listing = []
+        tab = await mountTab()
+
+        await choose(tab, 'brand_new.gcode')
+
+        expect(preheatBox(tab).disabled).toBe(false)
+        expect(preheatReason(tab)).toContain('read when the bytes reach the server')
+    })
+
+    it('carries preheat: true in the transfer request when it is ticked', async () => {
+        uploaded = stored('cube.gcode', null, CONTENT.length, FIRST_LAYER)
+        listing = [uploaded]
+        tab = await mountTab()
+
+        await choose(tab, 'cube.gcode')
+        await tab.get('#storage-preheat').setValue(true)
+        await buttonSaying(tab, 'Upload').trigger('click')
+        await flushPromises()
+
+        const request = transferRequest()
+        expect(request?.method).toBe('POST')
+        expect(JSON.parse(request?.body ?? '{}')).toEqual({
+            fileId: uploaded.id, name: 'cube.gcode', binary: true, trim: false, preheat: true,
+        })
+    })
+
+    it('carries preheat: false, and never true, when it is left alone', async () => {
+        // The same file, which does name both temperatures - so false here is the unticked default
+        // and not an absence of anything to heat to.
+        uploaded = stored('cube.gcode', null, CONTENT.length, FIRST_LAYER)
+        listing = [uploaded]
+        tab = await mountTab()
+
+        await choose(tab, 'cube.gcode')
+        await buttonSaying(tab, 'Upload').trigger('click')
+        await flushPromises()
+
+        const request = transferRequest()
+        expect(JSON.parse(request?.body ?? '{}').preheat).toBe(false)
+        expect(request?.body).not.toContain('"preheat":true')
+    })
+})
+
+describe('StorageTab: the progress card', () => {
+    it('badges the temperatures a progress event says were heated', async () => {
+        tab = await mountTab()
+
+        await progress({preheat: FIRST_LAYER})
+
+        const badge = tab.findAll('.badge').find(span => span.text().startsWith('preheat'))
+        expect(badge?.text()).toBe('preheat 240/75 °C')
+    })
+
+    it('shows no preheat badge for a transfer that heated nothing', async () => {
+        tab = await mountTab()
+
+        await progress({preheat: null})
+
+        // The card itself is rendered - the other two badges are there - so this is an absence.
+        expect(tab.findAll('.badge').map(span => span.text())).toContain('binary')
+        expect(tab.findAll('.badge').some(span => span.text().startsWith('preheat'))).toBe(false)
+    })
+})
+
+describe('StorageTab: the slicer settings expander', () => {
+    it('asks for one file\'s keys only when the row is expanded, and only once', async () => {
+        keys = KEYS
+        listing = [
+            stored('a.gcode', null, 10, FIRST_LAYER),
+            stored('b.gcode', null, 20, FIRST_LAYER),
+            stored('c.gcode', null, 30, FIRST_LAYER),
+        ]
+        tab = await mountTab()
+
+        const asked = () => sent.filter(call => call.path.endsWith('/metadata'))
+        // Three rows on the page and no request made for any of them.
+        expect(asked()).toHaveLength(0)
+
+        await buttonSaying(tab, 'Slicer settings').trigger('click')
+        await flushPromises()
+        expect(asked()).toHaveLength(1)
+        expect(asked()[0].path).toBe(`/api-files/${listing[0].id}/metadata`)
+
+        // Collapsed and expanded again: the answer is kept, so nothing is asked a second time.
+        await buttonSaying(tab, 'Hide settings').trigger('click')
+        await buttonSaying(tab, 'Slicer settings').trigger('click')
+        await flushPromises()
+        expect(asked()).toHaveLength(1)
+    })
+
+    it('renders nil, a comma list and a value with a semicolon and Cyrillic as text', async () => {
+        keys = KEYS
+        listing = [stored('cube.gcode', null, 10, FIRST_LAYER)]
+        tab = await mountTab()
+
+        await buttonSaying(tab, 'Slicer settings').trigger('click')
+        await flushPromises()
+
+        const shown = tab.findAll('dd').map(value => value.text())
+        expect(shown).toEqual([
+            'nil', '215,215', 'M862.3 P "MK3S" ; Кириллица\\nG28 W ; home',
+        ])
+        expect(tab.findAll('dt').map(key => key.text())).toEqual(Object.keys(KEYS))
+        // Nothing here parses a value, so no reading of one can produce a NaN.
+        expect(tab.text()).not.toContain('NaN')
+    })
+
+    it('offers no expander for a file nothing could be read from', async () => {
+        listing = [stored('handwritten.gcode', null, 10, null)]
+        tab = await mountTab()
+
+        expect(tab.findAll('button').map(button => button.text()))
+            .not.toContain('Slicer settings')
+    })
+
+    it('offers the expander to a viewer, who may read but not control', async () => {
+        keys = KEYS
+        listing = [stored('cube.gcode', null, 10, FIRST_LAYER)]
+        tab = await mountTab('VIEWER')
+
+        // GET /api-files/** is VIEWER-readable; every other button on the row is not offered at all.
+        const buttons = tab.findAll('button').map(button => button.text())
+        expect(buttons).toContain('Slicer settings')
+        expect(buttons).not.toContain('Delete from server')
+
+        await buttonSaying(tab, 'Slicer settings').trigger('click')
+        await flushPromises()
+        expect(tab.findAll('dd').map(value => value.text())).toContain('nil')
     })
 })

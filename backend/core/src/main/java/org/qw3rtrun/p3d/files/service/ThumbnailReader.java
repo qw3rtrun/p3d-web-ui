@@ -33,6 +33,22 @@ final class ThumbnailReader {
     private ThumbnailReader() {
     }
 
+    /**
+     * Whether this comment, already lower-cased and trimmed, opens a thumbnail block.
+     *
+     * <p>Here rather than in {@link SliceInfoReader} so the fence is stated once: the capture there
+     * has to skip exactly these blocks, because base64 padding makes {@code …AAAEs=} look like a
+     * key-value to anything splitting on {@code =}.
+     */
+    static boolean opens(String lowerCasedComment) {
+        return BEGIN.matcher(lowerCasedComment).matches();
+    }
+
+    /** The matching {@code … end}, in any of the labelled forms {@link #opens} accepts. */
+    static boolean closes(String lowerCasedComment) {
+        return END.matcher(lowerCasedComment).matches();
+    }
+
     static Optional<Thumbnail> read(byte[] window) {
         var text = new String(window, StandardCharsets.UTF_8);
         var tokens = GTokenizer.INSTANCE.parse((CharSequence) text).iterator();
@@ -47,7 +63,7 @@ final class ThumbnailReader {
             var begin = BEGIN.matcher(lower);
             if (begin.matches()) {
                 open = new Block(Integer.parseInt(begin.group(1)), Integer.parseInt(begin.group(2)));
-            } else if (open != null && END.matcher(lower).matches()) {
+            } else if (open != null && closes(lower)) {
                 var decoded = open.decode();
                 if (decoded != null && (best == null || area(decoded) > area(best))) {
                     best = decoded;

@@ -1,5 +1,7 @@
 package org.qw3rtrun.p3d.api.msg;
 
+import org.qw3rtrun.p3d.api.files.Preheat;
+
 /**
  * How far a transfer to this machine's SD card has got.
  *
@@ -40,6 +42,14 @@ package org.qw3rtrun.p3d.api.msg;
  *                   is unconditional ({@code GcodeLines.blockOf}) and so a fact rather than a
  *                   choice; on a binary transfer it is whatever the request asked for, since nothing
  *                   gates or refuses it
+ * @param preheat    the first-layer targets this transfer actually started heating to while it ran,
+ *                   or {@code null} when it heated nothing - because the request did not ask, or
+ *                   because the stored file named no first-layer temperature (issue #186). Like
+ *                   {@link #binary} and {@link #trimmed}, what <em>ran</em> and not what was asked
+ *                   for, and for the same reason: a tick on a file with no settings fence is
+ *                   silently skipped, so the request cannot say whether anything was heated and
+ *                   this is the only place it can be proved. Carried on every event of the
+ *                   transfer, the 1 Hz ones and the terminal one alike
  */
 public record SdUploadProgressed(String file,
                                  SdUploadState state,
@@ -48,7 +58,8 @@ public record SdUploadProgressed(String file,
                                  long blocksSent,
                                  String reason,
                                  boolean binary,
-                                 boolean trimmed) {
+                                 boolean trimmed,
+                                 Preheat preheat) {
 
     /**
      * How much of the file has gone, between 0 and 1. Zero when there is nothing to divide by;

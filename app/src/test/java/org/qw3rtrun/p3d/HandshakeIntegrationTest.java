@@ -69,17 +69,30 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
  *
  * @see GracefulShutdownIntegrationTest#aFarmShutdownTurnsOffTheAutoReportsItStarted
  *
- * <h2>Why these exact-list assertions are not filtered for {@code SdStatusPoll} (#147)</h2>
- * {@code FarmIntegrationTest.withoutSdStatusPoll} exists because that scheduled {@code M27} can
- * land inside another test's exact-list assertion on {@code commands()} - but several lists here
- * expect a bare {@code M27} as the handshake's own last block, so filtering every {@code M27} would
- * hide the thing being asserted rather than the noise around it. Left as a named, accepted cost
- * instead: every assertion here runs within milliseconds of the connect it follows (the handshake
- * is a handful of blocks a mock answers synchronously), against a poll ticking once every three
- * real seconds, and it has not been the one to fail in any run that measured the two that do -
- * {@code PrintJobIntegrationTest}'s feed and {@code TerminalIntegrationTest}'s negative assertion,
- * both long enough to matter. If this file ever does flake on it, the fix is the same shape as
- * theirs, keeping exactly the handshake's own {@code M27} and dropping any that follow it.
+ * <h2>How these exact-list assertions survive {@code SdStatusPoll} (#147, and #192 for the fix)</h2>
+ * That scheduled {@code M27} can land inside an exact-list assertion on {@code commands()}, which is
+ * why {@code FarmIntegrationTest.withoutSdStatusPoll} exists - but several lists here expect a bare
+ * {@code M27} as the handshake's own last block, so filtering every {@code M27} would hide the thing
+ * being asserted rather than the noise around it.
+ *
+ * <p>This file carried that as an accepted cost, on the grounds that every assertion here runs
+ * within milliseconds of the connect it follows. <strong>It flaked anyway, and the reasoning was
+ * wrong rather than unlucky</strong> - the poll can tick <em>before</em> the capability-gated tail,
+ * not only after it, on any session where the machine's card is already known. CI, PR #191, in
+ * {@link #aDroppedLinkSendsNoTeardownOverASocketThatHasGone()}:
+ *
+ * <pre>
+ * expected: &lt;[M110 N0, M115, M155 S1, M114, M27]&gt;
+ * but was:  &lt;[M110 N0, M115, M155 S1, M27, M114, M27]&gt;
+ * </pre>
+ *
+ * <p>So the lists are read through {@code FarmIntegrationTest.withoutPolledSdStatus}, which keeps
+ * the handshake's own {@code M27} and drops a tick wherever it lands; its javadoc holds the rule,
+ * the invariant it rests on and which sessions are exposed. The two profiles that must
+ * <em>not</em> be filtered read {@code commands()} raw and say so at the call site:
+ * {@link #aMachineWithNoCardIsNotAskedWhetherItIsPrinting()} and
+ * {@link #aMachineThatAnswersNothingIsAskedNothingFurther()}, where the absence of any {@code M27}
+ * is the claim and a filter would hide the defect instead of the chatter.
  */
 class HandshakeIntegrationTest extends FarmIntegrationTest {
 
@@ -103,7 +116,8 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
         connectAndLearn(id);
 
         awaitCommands(printer, List.of("M110 N0", "M115", "M155 S1", "M114", "M27"));
-        assertEquals(List.of("M110 N0", "M115", "M155 S1", "M114", "M27"), printer.commands(),
+        assertEquals(List.of("M110 N0", "M115", "M155 S1", "M114", "M27"),
+                withoutPolledSdStatus(printer),
                 "the session must open its numbering, ask what the machine is, start temperatures,"
                         + " then read once what it cannot have reported to it");
     }
@@ -124,7 +138,8 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
         connectAndLearn(id);
 
         awaitCommands(printer, List.of("M110 N0", "M115", "M155 S1", "M154 S1", "M27"));
-        assertEquals(List.of("M110 N0", "M115", "M155 S1", "M154 S1", "M27"), printer.commands(),
+        assertEquals(List.of("M110 N0", "M115", "M155 S1", "M154 S1", "M27"),
+                withoutPolledSdStatus(printer),
                 "a machine that reports its position must be asked to and must not also be polled");
         assertFalse(printer.sent("M114"),
                 "M114 is the fallback for a machine that cannot report, and this one can: "
@@ -154,7 +169,7 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
 
         awaitCommands(printer, List.of("M110 N0", "M115", "M155 S1", "M114", "M27", "M27 S3"));
         assertEquals(List.of("M110 N0", "M115", "M155 S1", "M114", "M27", "M27 S3"),
-                printer.commands(),
+                withoutPolledSdStatus(printer),
                 "the card is announced before the auto-report, so the one-shot read is already on"
                         + " the wire by the time the farm learns the report exists");
     }
@@ -163,6 +178,11 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
      * No card, no question about one. {@code Cap:SDCARD:0} is the same server-side gate the Storage
      * tab has: the farm decides from the capability and never from a reply, so what a machine with
      * no reader answers an {@code M27} is never needed and is never measured.
+     *
+     * <p><strong>Read raw, unlike its neighbours.</strong> {@code SdStatusPoll} reads the same
+     * capability ({@code reactor.profile().hasSdCard()}), so it must skip this machine too - and here
+     * the absence of any {@code M27} is the whole claim, which {@code withoutPolledSdStatus} would
+     * quietly grant.
      */
     @Test
     void aMachineWithNoCardIsNotAskedWhetherItIsPrinting() {
@@ -183,6 +203,10 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
      * handshake is reached by a reply or not at all.
      *
      * <p>{@link #quiet()} rather than an await, per §3.2: the claim is that nothing happened.
+     *
+     * <p>Read raw for the same reason as the profile above: a machine that answered no {@code M115}
+     * reported no card either, so {@code SdStatusPoll} must not reach it, and the single-element list
+     * is how that is said.
      */
     @Test
     void aMachineThatAnswersNothingIsAskedNothingFurther() {
@@ -250,7 +274,8 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
         connectAndLearn(id);
 
         awaitCommands(printer, List.of("M110 N0", "M115", "M155 S1", "M114", "M27"));
-        assertEquals(List.of("M110 N0", "M115", "M155 S1", "M114", "M27"), printer.commands(),
+        assertEquals(List.of("M110 N0", "M115", "M155 S1", "M114", "M27"),
+                withoutPolledSdStatus(printer),
                 "the roster already held every capability, so a gate keyed on what changed would"
                         + " have sent nothing after M155 S1");
     }
@@ -283,7 +308,7 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
                         + printer.commands(),
                 () -> printer.commands().contains("M155 S0"));
         await("the socket to close at the machine", () -> !printer.sessionOpen());
-        assertEquals(List.of("M155 S0"), printer.commands(),
+        assertEquals(List.of("M155 S0"), withoutPolledSdStatus(printer),
                 "a hang-up turns off what it turned on and sends nothing else");
     }
 
@@ -309,7 +334,7 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
         await(() -> "both off-switches to reach the machine. It received " + printer.commands(),
                 () -> printer.commands().containsAll(List.of("M155 S0", "M154 S0")));
         await("the socket to close at the machine", () -> !printer.sessionOpen());
-        assertEquals(List.of("M155 S0", "M154 S0"), printer.commands(),
+        assertEquals(List.of("M155 S0", "M154 S0"), withoutPolledSdStatus(printer),
                 "the teardown undoes what this session started, in the order it started it, and"
                         + " must not send M27 S0 for a report it never began");
     }
@@ -328,7 +353,7 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
 
         await(() -> "both off-switches to reach the machine. It received " + printer.commands(),
                 () -> printer.commands().containsAll(List.of("M155 S0", "M27 S0")));
-        assertEquals(List.of("M155 S0", "M27 S0"), printer.commands(),
+        assertEquals(List.of("M155 S0", "M27 S0"), withoutPolledSdStatus(printer),
                 "M27 S3 was a subscription and is turned off; the bare M27 was a read and is not");
     }
 
@@ -341,6 +366,12 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
      * <p>The observable is the machine's own session count and command log across a redial: the
      * second session must open with a fresh {@code M110 N0} handshake and carry no off-switch from
      * the first, because the first's was never sendable.
+     *
+     * <p><strong>This is the test the poll's tick actually fell into (#192)</strong> - see the class
+     * javadoc for the capture. A redial is the one journey where the aggregate still holds the
+     * previous session's profile while a new session's handshake is in flight, which is what makes
+     * the poll eligible to interleave with it; an {@code M155 S0} appearing here is still a failure,
+     * because {@code withoutPolledSdStatus} drops bare {@code M27}s and nothing else.
      */
     @Test
     void aDroppedLinkSendsNoTeardownOverASocketThatHasGone() {
@@ -351,16 +382,24 @@ class HandshakeIntegrationTest extends FarmIntegrationTest {
         dropTheLinkAndWait(id, printer);
 
         awaitCommands(printer, List.of("M110 N0", "M115", "M155 S1", "M114", "M27"));
-        assertEquals(List.of("M110 N0", "M115", "M155 S1", "M114", "M27"), printer.commands(),
+        assertEquals(List.of("M110 N0", "M115", "M155 S1", "M114", "M27"),
+                withoutPolledSdStatus(printer),
                 "the second session is a whole new handshake and nothing else; an M155 S0 here"
                         + " would be the host answering a dead socket");
     }
 
-    /** Waits for a whole list to have arrived, so the equality that follows reads a settled log. */
+    /**
+     * Waits for a whole list to have arrived, so the equality that follows reads a settled log.
+     *
+     * <p>Through the same filter as the assertions, and that matters: an unfiltered
+     * {@code containsAll} is satisfied by a <em>poll's</em> {@code M27} standing in for the
+     * handshake's own, so the equality would then be read with this session's real {@code M27} still
+     * in flight and fail for the opposite reason.
+     */
     private static void awaitCommands(MockPrinter printer, List<String> expected) {
         await(() -> "the machine to have received " + expected + ". It received "
                         + printer.commands(),
-                () -> printer.commands().containsAll(expected));
+                () -> withoutPolledSdStatus(printer).containsAll(expected));
     }
 
     // ------------------------------------------------------------------ issue #144, folding Cap: lines

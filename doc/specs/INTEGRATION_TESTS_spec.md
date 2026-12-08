@@ -243,6 +243,112 @@ wait on list equality reports a missing final command as a timeout with no diff,
 failure the form exists to diagnose; waiting on the last element names the expectation and the
 arrivals in its own message, and the `assertEquals` after it gives the diff for everything else.
 
+#### 3.3.1 One sender ticks on its own clock, and it impersonates the handshake's last block
+
+Everything else on the wire is something a test asked for. `SdStatusPoll` (#147) is not: it sends a
+bare `M27` to every linked, SD-capable machine every three seconds, and the period is deliberately
+*not* overridden for tests — a `@TestPropertySource` forks the Spring context, which was measured
+twice to turn a different handful of unrelated tests red each run (`application-test.properties`
+and `PrintStatusIntegrationTest` both carry that finding). So a tick inside an exact-list assertion
+is a fact of the shared context, and a test asserting a list has to say which `M27`s are its own.
+
+Two filters, and **which one is right depends on whether the handshake's own `M27` is the thing
+being asserted**:
+
+* `withoutSdStatusPoll(printer)` drops *every* `M27`. Right wherever the list is about something
+  else entirely — a move, a print, a typed line.
+* `withoutPolledSdStatus(printer)` keeps the handshake's own and drops the ticks. Required wherever
+  the list contains the handshake, because for every SD-capable profile `M27` **is** the last block
+  `lastHandshakeBlock()` names, so the advice above — wait on the last element, then compare —
+  is satisfied by a tick standing in for it.
+
+The rule it uses is **adjacency**: the handshake's `M27` is the one immediately behind `M114` or
+`M154 S1`, because `PrinterState.startReportsFor` queues both inside a single
+`on(CapabilitiesReport)` task and every other sender reaches the aggregate through
+`PrinterReactor.handle`'s `publishOn(executor)` onto that machine's one thread — so a tick is
+serialised strictly before or strictly after the pair, never inside it.
+
+**And a tick can land before the handshake's tail, not only after it.** That was got wrong first
+time: `ConnectivityIntegrationTest` truncated at the first `M27` on the grounds that the poll "only
+starts ticking once a machine is connected". `linked()` is true from `ONLINE`, which
+`PrinterState.onOnline` reaches *before* it queues `M115`, and `onOnline` does not reset the
+profile — so the card is already known and the poll has the whole `M115` round trip to tick in. CI
+caught it on PR #191 (#192):
+
+```
+expected: <[M110 N0, M115, M155 S1, M114, M27]>
+but was:  <[M110 N0, M115, M155 S1, M27, M114, M27]>
+```
+
+A tick's earliest slot is **exactly after `M155 S1`** — `linkEstablished()` and both `g.` calls are
+one task on the machine's single thread, so nothing can get between `M110 N0`, `M115` and
+`M155 S1`. That leaves three positions: there, behind the finished handshake, and the head of a log
+`connectAndSettle` has just cleared. `HandshakePollFilterTest` pins the filter against the capture
+above and against all three.
+
+**The immune case is narrower than "a first connect"**, and the short form of it is a trap worth
+naming: it is a machine whose *roster row carries no* `Cap:SDCARD`, because the profile is then
+`MachineProfile.unknown()` until `on(CapabilitiesReport)` replaces it and that is the same task
+that queues the tail. Every test in this module registers a fresh machine through
+`POST /api-manager`, so every first connect here is in that case — which is why only the reconnect
+tests ever flaked. The first connect after a **restart** of an established farm is *not*:
+`CoreConfiguration.aggregates` seeds the aggregate from `PrinterDirectory`'s persisted
+capabilities, so the card is known before the socket opens.
+
+Two limits of the adjacency rule, both properties of the filter and never of production, both
+named rather than guarded because a guard would need a fact the log does not carry: the anchor
+needs an `AUTOREPORT_POS` line in the `M115` answer (a firmware with `Cap:SDCARD:1` and no
+`AUTOREPORT_POS` at all would have its handshake `M27` behind `M155 S1`, where the filter drops it
+— no `MockPrinter` profile is like that, and a new one that was would fail its own test loudly);
+and a bare `M27` from `PrinterControl.sendRaw` or from fed file content is indistinguishable from a
+tick, neither of which can happen inside a handshake window.
+
+**Do not filter where the absence of `M27` is the claim.** A profile answering `Cap:SDCARD:0`, or
+answering no `M115` at all, must be asked nothing about a card by the handshake *or* by the poll —
+both read the same `hasSdCard()`. Those tests read `commands()` raw and say so at the call site.
+
+Both halves of this are measured rather than argued, 2026-12-08, against
+`FIRMWARE_NAME:Marlin bugfix-2.1.x (Nov 18 2026 11:55:10) MACHINE_TYPE:MarlinSim` on
+`localhost:8099`.
+
+**That it happens at all**, in the assembled application and not only under `MockPrinter`:
+`:app:bootRun` against the simulator with `p3d.printer.sd-status-poll-interval=60` (sixty times the
+production rate, because the window between `M155 S1` going out and `M114` following it is three to
+five milliseconds on loopback) and `HostTerminal#traffic` at `DEBUG`, driven through
+`POST /api-printer/{id}/connect` for thirty connect/disconnect cycles. The opening five blocks of
+each session, tabulated:
+
+```
+ 17 x  [M110 N0, M115, M155 S1, M114, M27, M110 N0]
+  5 x  [M110 N0, M115, M155 S1, M114, M27, M27]
+  4 x  [M110 N0, M115, M155 S1, M27, M114, M27]      <- the CI failure, on a real printer
+  3 x  [M110 N0, M115, M155 S1, M27, M114, M110 N0]
+  1 x  [M110 N0]                                      <- session 1, never answered; see below
+```
+
+Seven of the twenty-nine complete sessions put a tick between `M155 S1` and `M114`, as framed:
+
+```
+>> N1 M110 N0*124    >> N1 M115*39    >> N2 M155 S1*98    >> N3 M27*21    >> N4 M114*35
+```
+
+Two things in that table are *not* the finding. The trailing `M110 N0` is the documented
+resynchronisation of spec 7.2 — thirty rapid redials to one simulator instance leave its line
+counter where the last session left it, so it answers `Error:Line Number is not Last Line Number+1,
+Last Line: 0` / `Resend: 1` and the host reopens the numbering; it appears in clean and interleaved
+sessions alike. And session 1 is the immune case, caught by accident: it never got an `M115` answer,
+so the card was still unknown when session 2 opened, and session 2's handshake came out clean while
+every session after it was exposed.
+
+**That it costs nothing**: `:backend:terminal:probeHandshakeInterleave` ran the handshake with and
+without an `M27` inserted after `M155 S1`, numbered the way `GSendWindow` numbers. The inserted
+block answered `Not SD printing` / `ok N3 P15 B3`, every block in both runs was acknowledged by its
+own `N` 1:1 and in order, neither run produced an `Error:` or a `Resend:`, and the interleaved run
+with the insertion removed is identical to the control. So the production code is left alone and the
+tests do the distinguishing — suppressing the tick would mean the scheduler reading whether this
+session's tail has fired, and `PrinterState.handshakeTailStarted` is confined to the aggregate
+thread by design.
+
 ---
 
 ## 4. The mocked printer

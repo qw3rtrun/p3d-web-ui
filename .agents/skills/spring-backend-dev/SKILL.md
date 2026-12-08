@@ -520,7 +520,8 @@ iterates the answer's capabilities once, in the firmware's own order (which
 property of the machine rather than a constant, there is no "is the handshake over yet" state and no
 timer, and the precondition of every block is exactly the fact that permits it.
 `MockPrinter.Profile.lastHandshakeBlock()` is how a test knows which block is last, and
-`HandshakeIntegrationTest` is the specification.
+`HandshakeIntegrationTest` is the specification - on an SD-capable machine that last block is a bare
+`M27`, which is the identical string a `SdStatusPoll` tick puts on the wire; see that bullet below.
 
 **A bare `CapabilityRs` never reaches `:backend:core` at all** - `HostTerminal.ReplyFlux` folds the
 burst and emits one `CapabilitiesReport` per answer, after the `ok`-adjacent line that ends it. Two
@@ -594,6 +595,22 @@ Five rules fall out, each paid for by a measurement:
   **107 `M27` polls before a run and zero during it**, the `M303` being the only host write in the
   whole run window. **A third operation that takes the wire for more than a pass owes this skip a
   third condition**, and the measurement above is the precedent to cite for it.
+  **A pass can also land inside the opening handshake of any session after the first** (#192):
+  `linked()` is true from `ONLINE`, which `onOnline` reaches before it queues `M115`, and the profile
+  is not reset by a new session, so a redial or a restarted farm is eligible for the whole `M115`
+  round trip while the tail is still unqueued - a machine the roster holds no `Cap:SDCARD` for is the
+  only immune case, which is why only reconnect tests ever flaked. CI saw
+  `[M110 N0, M115, M155 S1, M27, M114, M27]` on PR #191. Measured harmless and therefore left alone
+  (`:backend:terminal:probeHandshakeInterleave`, 2026-12-08, `Marlin bugfix-2.1.x (Nov 18 2026
+  11:55:10)` on MarlinSim: one extra block answering `Not SD printing` / `ok N3 P15 B3`, numbering
+  1:1 and in order, no `Error:` and no `Resend:`), so **anything asserting an exact command list that
+  contains a bare `M27` has to tell the handshake's own from a tick.** The rule is adjacency: the
+  handshake's is the one `startReportsFor` queues immediately behind `M114` or `M154 S1`, and nothing
+  can get between them, because both go out from one `on(CapabilitiesReport)` task while every other
+  sender reaches the aggregate through `PrinterReactor.handle`'s `publishOn(executor)` onto that
+  machine's single thread. `:app` has `FarmIntegrationTest.withoutPolledSdStatus` for exactly this;
+  the older `withoutSdStatusPoll` drops *every* `M27` and is wrong wherever the handshake's own is
+  the thing being asserted.
 - **The spelling on the wire is `AUTOREPORT_POS`.** Marlin's build macro is `AUTOREPORT_POSITION`
   and the G-code is `M154`; no line under any longer spelling appears among the simulator's 38, so a
   host keyed on the macro name finds nothing and says nothing.

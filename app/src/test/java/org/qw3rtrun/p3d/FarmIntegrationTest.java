@@ -426,13 +426,21 @@ abstract class FarmIntegrationTest {
      * which it is, and the match here is exact rather than by prefix, because {@code M27} is a
      * prefix of {@code M27 S3} and waiting on the shorter one would clear the log with the longer
      * one still in flight - the same race this helper exists to close, one block further along.
+     *
+     * <p><strong>And it is read through {@link #withoutPolledSdStatus(MockPrinter)}, which is the
+     * same race a third time</strong> (#192). For every SD-capable profile the last block
+     * {@code lastHandshakeBlock()} names is a bare {@code M27} - and so is every tick of
+     * {@code SdStatusPoll}, which on a reconnect is eligible from the moment the link comes back.
+     * An unfiltered {@code contains("M27")} is therefore satisfied by a <em>poll's</em> {@code M27}
+     * arriving before the capability-gated tail, and would clear the log with this session's own
+     * {@code M114} and {@code M27} still in flight, letting them land as the test's own blocks.
      */
     protected Events connectAndSettle(UUID id, MockPrinter printer) {
         var events = connectAndLearn(id);
         var last = printer.profile().lastHandshakeBlock();
         await(() -> "the opening handshake of " + printer.profile() + " to finish at " + last
                         + ". The machine received " + printer.commands(),
-                () -> printer.commands().contains(last));
+                () -> withoutPolledSdStatus(printer).contains(last));
         printer.forget();
         return events;
     }
@@ -773,6 +781,99 @@ abstract class FarmIntegrationTest {
     protected static List<String> withoutSdStatusPoll(MockPrinter printer) {
         return printer.commands().stream().filter(c -> !c.equals("M27")).toList();
     }
+
+    /**
+     * The same, but <strong>keeping the opening handshake's own {@code M27}</strong> and dropping
+     * only the ones {@code SdStatusPoll} contributed - which the blanket filter above cannot do,
+     * because the two are the identical string on the wire. Issue #192.
+     *
+     * <p><strong>The rule is adjacency, and it rests on one production invariant.</strong> A bare
+     * {@code M27} is the handshake's own exactly when it immediately follows the capability-gated
+     * position block - {@code M114}, or {@code M154 S1} on a machine that reports its position -
+     * because {@code PrinterState.startReportsFor} queues both inside a single
+     * {@code on(CapabilitiesReport)} task while every other sender reaches the aggregate through
+     * {@code PrinterReactor.handle}'s {@code publishOn(executor)} onto that machine's one
+     * {@code p3d-printer-<uuid>} thread. A tick is therefore serialised strictly before or strictly
+     * after the pair, never inside it, and the queue is FIFO from there to the socket.
+     *
+     * <p><strong>A tick can land before the tail, which is what was got wrong.</strong> This file
+     * and {@code ConnectivityIntegrationTest} both used to assume it could only land after the
+     * handshake's own {@code M27}; CI disproved that on PR #191:
+     *
+     * <pre>
+     * expected: &lt;[M110 N0, M115, M155 S1, M114, M27]&gt;
+     * but was:  &lt;[M110 N0, M115, M155 S1, M27, M114, M27]&gt;
+     * </pre>
+     *
+     * The poll's gates are {@code reactor.linked()} - true from {@code ONLINE}, which
+     * {@code PrinterState.onOnline} reaches <em>before</em> it queues {@code M115} - and
+     * {@code reactor.profile().hasSdCard()}, which {@code onOnline} deliberately does not reset, so
+     * a redial knows the card already and the poll has the whole {@code M115} round trip to tick in.
+     *
+     * <p>Its earliest slot is <strong>exactly after {@code M155 S1}</strong>, which is why the
+     * capture reads as it does and not as something worse: {@code linkEstablished()} and both
+     * {@code g.} calls are one task on that single thread, so a tick cannot get between
+     * {@code M110 N0}, {@code M115} and {@code M155 S1} either. The three positions a tick can
+     * therefore occupy are that one, behind the finished handshake, and the head of a log
+     * {@link #connectAndSettle} has just cleared - {@link HandshakePollFilterTest} covers all three.
+     *
+     * <p><strong>The immune case is narrower than "a first connect".</strong> It is a machine whose
+     * <em>roster row carries no</em> {@code Cap:SDCARD}: the profile is then
+     * {@code MachineProfile.unknown()} until {@code on(CapabilitiesReport)} replaces it, and that is
+     * the same task that queues the tail. Every test here registers a fresh machine through
+     * {@code POST /api-manager}, so every first connect in this module is in that case - but the
+     * first connect after a <em>restart</em> of an established farm is not, because
+     * {@code CoreConfiguration.aggregates} seeds the aggregate from {@code PrinterDirectory}'s
+     * persisted capabilities. §3.3.1 of {@code doc/specs/INTEGRATION_TESTS_spec.md} is the full
+     * account and the measurement that the extra block costs nothing on the wire.
+     *
+     * <p><strong>Not for a machine with no card, or one that answers no {@code M115}.</strong> There
+     * the <em>absence</em> of any {@code M27} is the assertion - the handshake must not ask a
+     * machine with no reader and neither must the poll, both reading the same {@code hasSdCard()} -
+     * so filtering would grant the claim instead of testing it. Those tests read
+     * {@link MockPrinter#commands()} raw and say so at the call site.
+     *
+     * <h2>Two limits of the anchor, neither reachable today</h2>
+     * Both are properties of this filter and never of production, and both are named rather than
+     * guarded because a guard would need a fact the log does not carry:
+     *
+     * <ul>
+     *   <li><strong>the anchor needs an {@code AUTOREPORT_POS} line in the answer.</strong> A
+     *       firmware reporting {@code Cap:SDCARD:1} and no {@code AUTOREPORT_POS} at all would have
+     *       its handshake {@code M27} immediately behind {@code M155 S1}, where this would drop it
+     *       as a tick. No {@link MockPrinter} profile is like that - every one that sets
+     *       {@code SDCARD} also sets {@code AUTOREPORT_POS}, true or false - and a new profile that
+     *       was would fail its own test loudly rather than silently, which is the right outcome for
+     *       a derivation that has drifted;</li>
+     *   <li><strong>a bare {@code M27} from somewhere else looks the same.</strong> Two routes can
+     *       put those bytes on the wire without being a {@code ReportSDPrintStatus}:
+     *       {@code PrinterControl.sendRaw} (a line typed into the Terminal tab) and a fed file whose
+     *       content happens to contain one, since job content is never re-parsed. Neither can happen
+     *       inside a handshake window, so neither affects what this filter is for.</li>
+     * </ul>
+     */
+    protected static List<String> withoutPolledSdStatus(MockPrinter printer) {
+        return withoutPolledSdStatus(printer.commands());
+    }
+
+    /** The rule above as a function of the log alone, so {@link HandshakePollFilterTest} can pin it. */
+    static List<String> withoutPolledSdStatus(List<String> commands) {
+        var kept = new ArrayList<String>(commands.size());
+        for (int i = 0; i < commands.size(); i++) {
+            var command = commands.get(i);
+            var handshakes = i > 0 && HANDSHAKE_POSITION_BLOCKS.contains(commands.get(i - 1));
+            if (!"M27".equals(command) || handshakes) {
+                kept.add(command);
+            }
+        }
+        return List.copyOf(kept);
+    }
+
+    /**
+     * The block {@code startReportsFor} queues immediately before the handshake's {@code M27} - one
+     * per branch of its {@code AUTOREPORT_POS} arm, which is the only thing that can precede it.
+     */
+    private static final List<String> HANDSHAKE_POSITION_BLOCKS = List.of("M114", "M154 S1");
 
     /** JSON has one number type; which Java box it arrives in depends on its magnitude. */
     protected static long number(Object value) {

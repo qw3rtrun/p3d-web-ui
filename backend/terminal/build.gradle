@@ -214,6 +214,27 @@ tasks.register('probeHandshake', JavaExec) {
 }
 
 /**
+ * Issue #192: measure what one unasked `M27` costs when `SdStatusPoll` lands it in the middle of the
+ * opening handshake - a control run of `M110 N0`/`M115`/`M155 S1`/`M114`/`M27` and then the same
+ * sequence with a bare `M27` between `M155 S1` and `M114`, every block numbered and checksummed by
+ * `GSendWindow` the way production frames it.
+ *
+ * Hand-run only, like the probes above: it needs a listener on the far end, so it is deliberately not
+ * wired into `check`. It opens two sockets in turn - the simulator reboots between them - and leaves
+ * the temperature auto-report it turns on with `M155 S1` running, which the reboot clears.
+ */
+tasks.register('probeHandshakeInterleave', JavaExec) {
+    group = 'verification'
+    description = 'Measure whether a bare M27 inserted into the opening handshake costs anything (default localhost:8099).'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'org.qw3rtrun.p3d.terminal.HandshakeInterleaveProbe'
+    args = [
+            (findProperty('probeHost') ?: 'localhost').toString(),
+            (findProperty('probePort') ?: '8099').toString(),
+    ]
+}
+
+/**
  * Measure, for issue #35's redo, whether anything can land between the first line of an M119/M503
  * multi-line reply and the `ok` that ends it - with a temperature auto-report ticking throughout,
  * since that is the one thing this host asks for that keeps firing on its own.

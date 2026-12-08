@@ -69,7 +69,26 @@ function enableTooltips(bootstrap: typeof import('bootstrap')) {
         .forEach(element => new bootstrap.Tooltip(element))
 }
 
+// Light or dark. The inline script in the page head has already applied the saved choice (or the
+// OS setting) before first paint; this only flips it and remembers the flip. data-bs-theme follows
+// data-theme so Bootstrap's own components switch too. Storage can throw in a private window, so
+// the choice then lasts only for the page.
+function toggleColourTheme() {
+    const root = document.documentElement
+    const next = root.dataset.theme === 'dark' ? 'light' : 'dark'
+    root.dataset.theme = next
+    root.dataset.bsTheme = next
+    try {
+        localStorage.setItem('p3d-theme', next)
+    } catch {
+        // not persisted; fine
+    }
+}
+
 export function startTheme(bootstrap: typeof import('bootstrap')) {
+    document.querySelectorAll('[data-p3d-toggle="theme"]')
+        .forEach(control => control.addEventListener('click', toggleColourTheme))
+
     document.querySelectorAll('[data-bs-toggle="minimize"]')
         .forEach(control => control.addEventListener('click', minimiseSidebar))
 

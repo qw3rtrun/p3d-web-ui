@@ -12,7 +12,7 @@ import type {
     SdPrinting,
     TemperatureRs,
 } from '../api/types'
-import {isTemperature, isUsable} from '../api/types'
+import {isLinked, isTemperature, isUsable} from '../api/types'
 
 /**
  * Every printer in the farm, live, on **one** subscription - plan item D2.
@@ -59,6 +59,28 @@ function blank(uuid: string, name = 'unknown'): Row {
         state: 'OFFLINE', attempt: 0, reason: null,
         hotend: null, bed: null, printing: null,
     }
+}
+
+/** The page head's one-line census, so a glance says how the farm is without reading tiles. */
+const census = computed(() => {
+    const all = ordered.value
+    return {
+        total: all.length,
+        printing: all.filter(row => progressOf(row) !== null).length,
+        usable: all.filter(row => isUsable(row.state)).length,
+        failed: all.filter(row => row.state === 'ERROR').length,
+        offline: all.filter(row => row.state === 'OFFLINE').length,
+    }
+})
+
+/** The tile header's state dot - the same reading as ConnectionBadge, in the theme's state colours. */
+function toneOf(row: Row): string {
+    if (row.state === 'ERROR') return 't-err'
+    if (progressOf(row) !== null) return 'text-primary'
+    if (isUsable(row.state)) return 't-ok'
+    if (row.state === 'CONNECTING') return 't-warn'
+    if (isLinked(row.state)) return 't-info'
+    return 't-off'
 }
 
 /** A row's print as a whole percentage, or null when the row is not printing. */
@@ -206,11 +228,18 @@ onUnmounted(() => {
 
 <template>
   <div>
-    <div class="d-sm-flex align-items-center justify-content-between mb-3">
-      <h3 class="mb-0">Farm</h3>
-      <a v-if="mayAdminister" class="btn btn-primary text-white" href="/printers/add.html">
-        Add a printer
-      </a>
+    <!-- One line, not a heading block: the page title, the census, and the one primary action. -->
+    <div class="page-head">
+      <h3>Farm</h3>
+      <span v-if="anyMachines" class="summary">
+        {{ census.total }} machines · <span class="t-ok">{{ census.usable }} usable</span>
+        · {{ census.printing }} printing
+        <template v-if="census.failed"> · <span class="t-err">{{ census.failed }} error</span></template>
+        · {{ census.offline }} offline
+      </span>
+      <div class="tools">
+        <a v-if="mayAdminister" class="btn btn-sm btn-primary" href="/printers/add.html">Add a printer</a>
+      </div>
     </div>
 
     <div v-if="failure" class="alert alert-warning" role="alert">{{ failure }}</div>
@@ -227,64 +256,52 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-else class="row">
-      <div v-for="row in ordered" :key="row.uuid" class="col-md-6 col-xl-4 grid-margin stretch-card">
-        <div class="card card-rounded">
-          <div class="card-body">
-            <div class="d-flex justify-content-between align-items-start">
-              <div>
-                <h4 class="card-title card-title-dash mb-1">
-                  <a :href="`/printers/${row.uuid}`">{{ row.name }}</a>
-                </h4>
-                <p class="card-subtitle card-subtitle-dash mb-0">
-                  {{ row.host }}<span v-if="row.port">:{{ row.port }}</span>
-                </p>
-              </div>
-              <div class="d-flex align-items-center gap-2">
-                <!-- A badge, the same shape the connection already uses, rather than a second
-                     progress bar - the printer's own page has the full one. -->
-                <span v-if="progressOf(row) !== null" class="badge bg-primary"
-                      title="Printing from the card. Open the printer for the full progress.">
-                  Printing {{ progressOf(row) }}%
-                </span>
-                <ConnectionBadge :state="row.state" :attempt="row.attempt" :reason="row.reason"/>
-              </div>
+    <!-- Tiles in an auto-fill grid (#190): about 120px each, seven across at 1920px, so a farm
+         fits one window. -->
+    <div v-else class="tiles">
+      <div v-for="row in ordered" :key="row.uuid" class="card tile">
+        <div class="card-header">
+          <span class="dot" :class="toneOf(row)"></span>
+          <a :href="`/printers/${row.uuid}`">{{ row.name }}</a>
+          <span class="badges">
+            <!-- A badge rather than a second progress bar - the printer's own page has the full one. -->
+            <span v-if="progressOf(row) !== null" class="badge bg-primary"
+                  title="Printing from the card. Open the printer for the full progress.">
+              <span class="num">{{ progressOf(row) }}%</span>
+            </span>
+            <ConnectionBadge :state="row.state" :attempt="row.attempt" :reason="row.reason"/>
+          </span>
+        </div>
+
+        <div class="card-body">
+          <div class="readouts">
+            <div class="readout">
+              <span class="lbl"><span class="marker t-hotend"></span>Nozzle</span>
+              <span v-if="row.hotend !== null" class="value">{{ row.hotend.toFixed(1) }}<span class="unit">°C</span></span>
+              <span v-else class="value text-muted">—</span>
             </div>
-
-            <div class="row mt-3">
-              <div class="col">
-                <p class="mb-0 text-muted">Nozzle</p>
-                <h5 class="mb-0">
-                  <span v-if="row.hotend !== null">{{ row.hotend.toFixed(1) }} °C</span>
-                  <span v-else class="text-muted">—</span>
-                </h5>
-              </div>
-              <div class="col">
-                <p class="mb-0 text-muted">Bed</p>
-                <h5 class="mb-0">
-                  <span v-if="row.bed !== null">{{ row.bed.toFixed(1) }} °C</span>
-                  <span v-else class="text-muted">—</span>
-                </h5>
-              </div>
+            <div class="readout text-end">
+              <span class="lbl"><span class="marker t-bed"></span>Bed</span>
+              <span v-if="row.bed !== null" class="value">{{ row.bed.toFixed(1) }}<span class="unit">°C</span></span>
+              <span v-else class="value text-muted">—</span>
             </div>
+          </div>
 
-            <div v-if="mayControl" class="mt-3 d-flex gap-2 flex-wrap align-items-center">
-              <button type="button" class="btn btn-sm btn-primary text-white"
-                      :disabled="isUsable(row.state)" @click="act(row.uuid, 'connect')">
-                Connect
+          <div class="foot">
+            <span class="host">{{ row.host }}<template v-if="row.port">:{{ row.port }}</template></span>
+            <span v-if="mayControl" class="actions">
+              <button type="button" class="btn btn-sm btn-primary" :disabled="isUsable(row.state)"
+                      @click="act(row.uuid, 'connect')">Connect
               </button>
-              <button type="button" class="btn btn-sm btn-outline-danger"
-                      :disabled="row.state === 'OFFLINE'" @click="act(row.uuid, 'disconnect')">
-                Disconnect
+              <button type="button" class="btn btn-sm btn-outline-danger" :disabled="row.state === 'OFFLINE'"
+                      @click="act(row.uuid, 'disconnect')">Disconnect
               </button>
-
               <template v-if="mayAdminister">
-                <a class="btn btn-sm btn-outline-secondary ms-auto"
-                   :href="`/printers/${row.uuid}/edit.html`">Edit</a>
+                <a class="btn btn-sm" :href="`/printers/${row.uuid}/edit.html`">Edit</a>
                 <button type="button" class="btn btn-sm btn-outline-danger"
                         @click="remove(row)">Remove</button>
               </template>
-            </div>
+            </span>
           </div>
         </div>
       </div>

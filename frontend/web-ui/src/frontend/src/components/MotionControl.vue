@@ -50,95 +50,90 @@ function jog(axis: 'x' | 'y' | 'z', direction: 1 | -1) {
 </script>
 
 <template>
-  <div class="row pt-3">
-    <div class="col-12">
-      <h4 class="card-title">Motion</h4>
-    </div>
-
+  <div class="motion">
     <!-- Where it is -->
-    <div class="col-12 mb-3">
-      <div class="d-flex align-items-center gap-3 flex-wrap">
-        <template v-if="known">
-          <div v-for="a in axes" :key="a.axis">
-            <span class="text-muted">{{ a.axis }}</span>
-            <strong class="ms-1">{{ a.value.toFixed(2) }}</strong>
-          </div>
-        </template>
-        <span v-else class="text-muted">Position unknown — ask the machine.</span>
+    <div class="position">
+      <template v-if="known">
+        <div v-for="a in axes" :key="a.axis" class="readout">
+          <span class="lbl">{{ a.axis }}</span>
+          <span class="value">{{ a.value.toFixed(2) }}</span>
+        </div>
+      </template>
+      <span v-else class="text-muted">Position unknown — ask the machine.</span>
+      <button type="button" class="btn btn-sm btn-ghost ms-auto"
+              :disabled="!canControl" @click="emit('readPosition')">
+        Read position
+      </button>
+    </div>
 
+    <div class="motion-grid">
+      <!-- Jog -->
+      <div class="jog" role="group" aria-label="Jog X and Y">
+        <span></span>
         <button type="button" class="btn btn-sm btn-outline-secondary"
-                :disabled="!canControl" @click="emit('readPosition')">
-          Read position
+                :disabled="!canControl" @click="jog('y', 1)">&uarr; Y
         </button>
-      </div>
-    </div>
-
-    <!-- Homing -->
-    <div class="col-12 mb-3">
-      <label class="form-label mb-1">Home</label>
-      <div class="btn-group d-block">
-        <button type="button" class="btn btn-sm btn-primary text-white"
-                :disabled="!canControl" @click="emit('home', {})">All
-        </button>
-        <button type="button" class="btn btn-sm btn-outline-primary"
-                :disabled="!canControl" @click="emit('home', {x: true})">X
-        </button>
-        <button type="button" class="btn btn-sm btn-outline-primary"
-                :disabled="!canControl" @click="emit('home', {y: true})">Y
-        </button>
-        <button type="button" class="btn btn-sm btn-outline-primary"
-                :disabled="!canControl" @click="emit('home', {z: true})">Z
-        </button>
-      </div>
-    </div>
-
-    <!-- Step size -->
-    <div class="col-12 mb-3">
-      <label class="form-label mb-1">Step</label>
-      <div class="btn-group d-block">
-        <button
-            v-for="size in STEPS"
-            :key="size"
-            type="button"
-            class="btn btn-sm"
-            :class="step === size ? 'btn-secondary text-white' : 'btn-outline-secondary'"
-            @click="step = size"
-        >
-          {{ size }} mm
-        </button>
-      </div>
-    </div>
-
-    <!-- Jog -->
-    <div class="col-auto">
-      <label class="form-label mb-1 d-block">X / Y</label>
-      <div class="d-flex gap-2 align-items-center">
-        <button type="button" class="btn btn-sm btn-outline-dark"
+        <span></span>
+        <button type="button" class="btn btn-sm btn-outline-secondary"
                 :disabled="!canControl" @click="jog('x', -1)">&larr; X
         </button>
-        <div class="d-flex flex-column gap-1">
-          <button type="button" class="btn btn-sm btn-outline-dark"
-                  :disabled="!canControl" @click="jog('y', 1)">&uarr; Y
-          </button>
-          <button type="button" class="btn btn-sm btn-outline-dark"
-                  :disabled="!canControl" @click="jog('y', -1)">&darr; Y
-          </button>
-        </div>
-        <button type="button" class="btn btn-sm btn-outline-dark"
+        <button type="button" class="btn btn-sm btn-outline-primary"
+                :disabled="!canControl" @click="emit('home', {x: true, y: true})"
+                title="Home X and Y">&#8962;
+        </button>
+        <button type="button" class="btn btn-sm btn-outline-secondary"
                 :disabled="!canControl" @click="jog('x', 1)">X &rarr;
         </button>
+        <span></span>
+        <button type="button" class="btn btn-sm btn-outline-secondary"
+                :disabled="!canControl" @click="jog('y', -1)">&darr; Y
+        </button>
+        <span></span>
       </div>
-    </div>
 
-    <div class="col-auto">
-      <label class="form-label mb-1 d-block">Z</label>
-      <div class="d-flex flex-column gap-1">
-        <button type="button" class="btn btn-sm btn-outline-dark"
+      <div class="jog-z" role="group" aria-label="Jog Z">
+        <button type="button" class="btn btn-sm btn-outline-secondary"
                 :disabled="!canControl" @click="jog('z', 1)">&uarr; Z
         </button>
-        <button type="button" class="btn btn-sm btn-outline-dark"
+        <button type="button" class="btn btn-sm btn-outline-secondary"
                 :disabled="!canControl" @click="jog('z', -1)">&darr; Z
         </button>
+      </div>
+
+      <div class="motion-opts">
+        <div>
+          <span class="lbl d-block mb-1">Step, mm</span>
+          <div class="btn-group btn-group-sm">
+            <button
+                v-for="size in STEPS"
+                :key="size"
+                type="button"
+                class="btn num"
+                :class="step === size ? 'btn-secondary' : 'btn-outline-secondary'"
+                :aria-pressed="step === size"
+                @click="step = size"
+            >
+              {{ size }}
+            </button>
+          </div>
+        </div>
+        <div>
+          <span class="lbl d-block mb-1">Home</span>
+          <div class="btn-group btn-group-sm">
+            <button type="button" class="btn btn-primary"
+                    :disabled="!canControl" @click="emit('home', {})">All
+            </button>
+            <button type="button" class="btn btn-outline-primary"
+                    :disabled="!canControl" @click="emit('home', {x: true})">X
+            </button>
+            <button type="button" class="btn btn-outline-primary"
+                    :disabled="!canControl" @click="emit('home', {y: true})">Y
+            </button>
+            <button type="button" class="btn btn-outline-primary"
+                    :disabled="!canControl" @click="emit('home', {z: true})">Z
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

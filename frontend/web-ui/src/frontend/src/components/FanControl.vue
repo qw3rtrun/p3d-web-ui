@@ -48,17 +48,16 @@ function apply(value: number) {
 </script>
 
 <template>
-  <div class="row pt-2 align-items-center">
-    <div class="col-12 col-md-3">
-      <h4 class="card-title mb-0">
-        {{ percent }} %
-        <small v-if="running" class="text-muted">requested</small>
-      </h4>
-      <p class="card-subtitle mb-0">Part fan</p>
+  <div class="ctl-row">
+    <div class="readout">
+      <span class="lbl"><span class="marker t-fan"></span>Part fan</span>
+      <span class="value">{{ percent }}<span class="unit">%</span><span v-if="running" class="target">requested</span></span>
     </div>
 
-    <div class="col">
-      <label for="fan-speed" class="form-label mb-0">Speed</label>
+    <div class="ctl-slider">
+      <label for="fan-speed" class="visually-hidden">Fan speed</label>
+      <!-- Holds the place of the heaters' target box, so all three sliders start in one column. -->
+      <span class="ctl-spacer" aria-hidden="true"></span>
       <input
           id="fan-speed"
           v-model.number="percent"
@@ -74,18 +73,16 @@ function apply(value: number) {
       />
     </div>
 
-    <div class="col-auto">
-      <div class="btn-group">
-        <button type="button" class="btn btn-sm btn-outline-secondary"
-                :disabled="!canControl" @click="apply(0)">Off
-        </button>
-        <button type="button" class="btn btn-sm btn-outline-secondary"
-                :disabled="!canControl" @click="apply(50)">50%
-        </button>
-        <button type="button" class="btn btn-sm btn-outline-secondary"
-                :disabled="!canControl" @click="apply(100)">Full
-        </button>
-      </div>
+    <div class="btn-group btn-group-sm">
+      <button type="button" class="btn btn-outline-secondary"
+              :disabled="!canControl" @click="apply(50)"><span class="num">50%</span>
+      </button>
+      <button type="button" class="btn btn-outline-secondary"
+              :disabled="!canControl" @click="apply(100)">Full
+      </button>
+      <button type="button" class="btn btn-outline-secondary"
+              :disabled="!canControl" @click="apply(0)">Off
+      </button>
     </div>
   </div>
 </template>

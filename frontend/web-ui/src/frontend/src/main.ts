@@ -1,8 +1,8 @@
-// The theme's stylesheet, bundled rather than served from /static (Vite emits assets/p3d-ui.css),
-// so that directory holds nothing but images. The themify icon font once imported beside it is
-// gone: nothing ever used a `ti-` class, and three of its four font files were committed empty -
-// the one with bytes was an SVG font browsers dropped support for years ago.
-import './theme/style.css'
+// The stylesheets, bundled rather than served from /static (Vite emits assets/p3d-ui.css), so that
+// directory holds nothing but images: Bootstrap's own CSS, then the Print3d theme over it (#190).
+// The theme replaced the Star Admin2 admin template, whose 976 KB sheet this app used a sliver of.
+import 'bootstrap/dist/css/bootstrap.min.css'
+import './theme/p3d.css'
 
 import * as bootstrap from 'bootstrap'
 import {createApp, type Component} from 'vue'

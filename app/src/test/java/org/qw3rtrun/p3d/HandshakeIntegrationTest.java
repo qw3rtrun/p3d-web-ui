@@ -88,7 +88,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
  *
  * <p>So the lists are read through {@code FarmIntegrationTest.withoutPolledSdStatus}, which keeps
  * the handshake's own {@code M27} and drops a tick wherever it lands; its javadoc holds the rule,
- * the invariant it rests on and why a first connect is immune. The two profiles that must
+ * the invariant it rests on and which sessions are exposed. The two profiles that must
  * <em>not</em> be filtered read {@code commands()} raw and say so at the call site:
  * {@link #aMachineWithNoCardIsNotAskedWhetherItIsPrinting()} and
  * {@link #aMachineThatAnswersNothingIsAskedNothingFurther()}, where the absence of any {@code M27}

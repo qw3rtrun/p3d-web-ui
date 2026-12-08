@@ -268,36 +268,32 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="card-body">
-    <div class="d-sm-flex justify-content-between align-items-start">
-      <div>
-        <h4 class="card-title card-title-dash mb-1">{{ name }}</h4>
-        <p class="card-subtitle card-subtitle-dash mb-0">{{ uuid }}</p>
-      </div>
-      <div class="d-flex align-items-center gap-2">
-        <ConnectionBadge :state="state" :attempt="attempt" :reason="reason"/>
-        <template v-if="mayControl">
-          <button type="button" class="btn btn-sm btn-primary text-white"
-                  :disabled="live" @click="connect()">Connect
-          </button>
-          <button type="button" class="btn btn-sm btn-outline-danger"
-                  :disabled="state === 'OFFLINE'" @click="disconnect()">Disconnect
-          </button>
-          <!-- Solid rather than outlined, and set apart from the print controls below: this is not
-               the gentle end of a print. Gated on the link and the role only - never on a print
-               being believed to be running, since that belief is what an emergency stop is for. -->
-          <button type="button" class="btn btn-sm btn-danger text-white ms-2"
-                  :disabled="!controlsEnabled" @click="emergencyStop()"
-                  title="M112. Halts the firmware at once, ahead of anything queued. The machine needs a reset afterwards.">
-            Emergency stop
-          </button>
-        </template>
-      </div>
+  <div class="card-header monitor-head">
+    <h3 class="card-title mb-0">{{ name }}</h3>
+    <span class="uuid">{{ uuid }}</span>
+    <ConnectionBadge :state="state" :attempt="attempt" :reason="reason"/>
+    <div v-if="mayControl" class="tools">
+      <button type="button" class="btn btn-sm btn-primary"
+              :disabled="live" @click="connect()">Connect
+      </button>
+      <button type="button" class="btn btn-sm btn-outline-danger"
+              :disabled="state === 'OFFLINE'" @click="disconnect()">Disconnect
+      </button>
+      <!-- Solid rather than outlined, and set apart from the print controls below: this is not
+           the gentle end of a print. Gated on the link and the role only - never on a print
+           being believed to be running, since that belief is what an emergency stop is for. -->
+      <button type="button" class="btn btn-sm btn-danger ms-2"
+              :disabled="!controlsEnabled" @click="emergencyStop()"
+              title="M112. Halts the firmware at once, ahead of anything queued. The machine needs a reset afterwards.">
+        Emergency stop
+      </button>
     </div>
+  </div>
 
-    <div v-if="failure" class="alert alert-warning mt-3" role="alert">{{ failure }}</div>
+  <div class="card-body">
+    <div v-if="failure" class="alert alert-warning" role="alert">{{ failure }}</div>
 
-    <div v-if="!live" class="alert alert-secondary mt-3" role="alert">
+    <div v-if="!live" class="alert alert-secondary" role="alert">
       <span v-if="state === 'ONLINE'">
         A socket is open, but the firmware has not acknowledged anything yet — controls stay off
         until it does.
@@ -307,93 +303,96 @@ onUnmounted(() => {
     </div>
 
     <!-- The bar shows only while the card says something is printing; the buttons stay, because a
-         pause is not something this view can see (see printControlsEnabled). The bar's markup is
-         StorageTab.vue's upload bar - the only progress bar this theme is used for here. -->
-    <div v-if="mayControl || sdPrinting !== null" class="card card-rounded mt-3">
-      <div class="card-body py-3">
-        <div class="d-flex justify-content-between align-items-center"
-             :class="sdPrinting !== null ? 'mb-2' : ''">
-          <strong>
-            <template v-if="sdPrinting !== null">Printing from the card</template>
-            <template v-else>Card print</template>
-          </strong>
-          <div v-if="mayControl" class="btn-group btn-group-sm">
-            <button type="button" class="btn btn-outline-secondary"
-                    :disabled="!printControlsEnabled" @click="pausePrint()">Pause
-            </button>
-            <button type="button" class="btn btn-outline-secondary"
-                    :disabled="!controlsEnabled" @click="resumePrint()">Resume
-            </button>
-            <button type="button" class="btn btn-outline-danger"
-                    :disabled="!printControlsEnabled" @click="stopPrint()">Stop
-            </button>
-          </div>
+         pause is not something this view can see (see printControlsEnabled). -->
+    <section v-if="mayControl || sdPrinting !== null" class="panel">
+      <div class="panel-head">
+        <h4 class="card-title">
+          <template v-if="sdPrinting !== null">Printing from the card</template>
+          <template v-else>Card print</template>
+        </h4>
+        <div v-if="mayControl" class="btn-group btn-group-sm ms-auto">
+          <button type="button" class="btn btn-outline-secondary"
+                  :disabled="!printControlsEnabled" @click="pausePrint()">Pause
+          </button>
+          <button type="button" class="btn btn-outline-secondary"
+                  :disabled="!controlsEnabled" @click="resumePrint()">Resume
+          </button>
+          <button type="button" class="btn btn-outline-danger"
+                  :disabled="!printControlsEnabled" @click="stopPrint()">Stop
+          </button>
+        </div>
+      </div>
+
+      <div v-if="sdPrinting !== null" class="print-row">
+        <span class="num pct">{{ percent }}<span class="unit">%</span></span>
+        <div class="progress flex-grow-1" role="progressbar" :aria-valuenow="percent"
+             aria-valuemin="0" aria-valuemax="100" aria-label="Card print progress">
+          <div class="progress-bar" :style="{width: percent + '%'}"></div>
+        </div>
+        <!-- "Watched" and not "elapsed": see the elapsed computed for why this view cannot say
+             when the print began. -->
+        <span v-if="elapsed" class="num small text-muted">
+          {{ elapsed }} watched<template v-if="remaining"> · ~{{ remaining }} left</template>
+          <template v-else> · estimating…</template>
+        </span>
+      </div>
+      <p v-else class="text-muted small mb-0">
+        Nothing is reported as printing from the card. Resume stays available anyway — nothing the
+        machine reports says a print is paused rather than finished.
+      </p>
+    </section>
+
+    <div class="monitor-grid">
+      <section class="panel">
+        <div class="panel-head">
+          <h4 class="card-title">Heaters &amp; fan</h4>
+          <button type="button" class="btn btn-sm btn-ghost ms-auto"
+                  :disabled="!controlsEnabled" @click="readNow()">
+            Read temperatures now
+          </button>
         </div>
 
-        <template v-if="sdPrinting !== null">
-          <div class="progress" style="height: 1rem;">
-            <div class="progress-bar" role="progressbar" :style="{width: percent + '%'}"
-                 :aria-valuenow="percent" aria-valuemin="0" aria-valuemax="100">{{ percent }}%
-            </div>
-          </div>
+        <TemperatureControl
+            name="Nozzle"
+            :current="hotend.current"
+            :target="hotend.target"
+            :power="hotend.power"
+            :presets="HOTEND_PRESETS"
+            :max="350"
+            :can-control="controlsEnabled"
+            @change="setHotend"
+        />
 
-          <!-- "Watched" and not "elapsed": see the elapsed computed for why this view cannot say
-               when the print began. -->
-          <p v-if="elapsed" class="text-muted small mb-0 mt-2">
-            {{ elapsed }} watched<template v-if="remaining">, ~{{ remaining }} remaining</template>
-            <template v-else>, estimating what is left…</template>
-          </p>
-        </template>
-        <p v-else class="text-muted small mb-0">
-          Nothing is reported as printing from the card. Resume stays available anyway — nothing the
-          machine reports says a print is paused rather than finished.
-        </p>
-      </div>
+        <TemperatureControl
+            name="Bed"
+            :current="bed.current"
+            :target="bed.target"
+            :power="bed.power"
+            :presets="BED_PRESETS"
+            :max="120"
+            :can-control="controlsEnabled"
+            @change="setBed"
+        />
+
+        <FanControl
+            :speed="fanSpeed"
+            :can-control="controlsEnabled"
+            @change="setFan"
+        />
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h4 class="card-title">Motion</h4>
+        </div>
+        <MotionControl
+            :position="position"
+            :can-control="controlsEnabled"
+            @home="home"
+            @jog="jog"
+            @read-position="readPosition"
+        />
+      </section>
     </div>
-
-    <TemperatureControl
-        name="Nozzle"
-        :current="hotend.current"
-        :target="hotend.target"
-        :power="hotend.power"
-        :presets="HOTEND_PRESETS"
-        :max="350"
-        :can-control="controlsEnabled"
-        @change="setHotend"
-    />
-
-    <TemperatureControl
-        name="Bed"
-        :current="bed.current"
-        :target="bed.target"
-        :power="bed.power"
-        :presets="BED_PRESETS"
-        :max="120"
-        :can-control="controlsEnabled"
-        @change="setBed"
-    />
-
-    <div class="row pt-3">
-      <div class="col-auto">
-        <button type="button" class="btn btn-sm btn-outline-secondary"
-                :disabled="!controlsEnabled" @click="readNow()">
-          Read temperatures now
-        </button>
-      </div>
-    </div>
-
-    <FanControl
-        :speed="fanSpeed"
-        :can-control="controlsEnabled"
-        @change="setFan"
-    />
-
-    <MotionControl
-        :position="position"
-        :can-control="controlsEnabled"
-        @home="home"
-        @jog="jog"
-        @read-position="readPosition"
-    />
   </div>
 </template>

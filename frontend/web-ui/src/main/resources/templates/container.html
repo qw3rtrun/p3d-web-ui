@@ -6,13 +6,30 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
     <title>Print3d</title>
     <link rel="shortcut icon" href="/images/favicon.svg"/>
+    <!-- Before anything paints: the saved light/dark choice, else the OS setting (#190). Inline so
+         the page never flashes the wrong theme; theme.ts only flips it afterwards. -->
+    <script>
+        (function () {
+            var t = null;
+            try { t = localStorage.getItem('p3d-theme'); } catch (e) { }
+            if (t !== 'light' && t !== 'dark') {
+                t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+            }
+            document.documentElement.setAttribute('data-theme', t);
+            document.documentElement.setAttribute('data-bs-theme', t);
+        })();
+    </script>
+    <!-- IBM Plex Sans for the interface, IBM Plex Mono for every number (#190). -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet"
+          href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
 
     <link rel="stylesheet" href="/webjars/bootstrap-icons/1.13.1/font/bootstrap-icons.min.css">
     <link rel="stylesheet" href="/webjars/mdi/2.1.19/css/materialdesignicons.min.css">
-    <link rel="stylesheet" href="/webjars/simple-line-icons/2.4.1/css/simple-line-icons.css">
 
-    <!-- The theme's stylesheet, built by Vite from src/frontend/src/theme - bundled so /static holds
-         nothing but images. -->
+    <!-- Bootstrap and the Print3d theme, built by Vite from src/frontend/src/theme - bundled so
+         /static holds nothing but images. -->
     <link rel="stylesheet" href="/assets/p3d-ui.css">
 
     <!-- No import map any more - the bundle below now carries Vue, Bootstrap and the theme's own
@@ -36,14 +53,6 @@
         <nav th:replace="~{sidebar :: common_sidebar(active='fdms')}" id="sidebar"></nav>
         <div class="main-panel">
             <th:block th:replace="${content}"/>
-            <footer class="footer">
-                <div class="d-sm-flex justify-content-center justify-content-sm-between">
-                <span class="text-muted text-center text-sm-left d-block d-sm-inline-block">Premium <a
-                        href="https://www.bootstrapdash.com/" target="_blank">Bootstrap admin template</a> from BootstrapDash.</span>
-                    <span class="float-none float-sm-right d-block mt-1 mt-sm-0 text-center">Copyright © 2021. All rights reserved.</span>
-                </div>
-            </footer>
-            <!-- partial -->
         </div>
     </div>
 </div>

@@ -3,70 +3,57 @@
 
 <body>
 <div class="container-scroller">
-    <!-- partial:../../partials/_navbar.html -->
-    <nav th:fragment="common_nav(name)"
-         class="navbar default-layout col-lg-12 col-12 p-0 fixed-top d-flex align-items-top flex-row">
-        <div class="text-center navbar-brand-wrapper d-flex align-items-center justify-content-start">
-            <div class="me-3">
-                <button class="navbar-toggler navbar-toggler align-self-center" type="button" data-bs-toggle="minimize">
-                    <span class="icon-menu"></span>
-                </button>
-            </div>
-            <div>
-                <a class="navbar-brand brand-logo" th:href="@{/dashboard.html}">
-                    <img src="/images/logo.svg" alt="logo"/>
-                </a>
-                <a class="navbar-brand brand-logo-mini" th:href="@{/dashboard.html}">
-                    <img src="/images/logo-mini.svg" alt="logo"/>
-                </a>
-            </div>
-        </div>
-        <div class="navbar-menu-wrapper d-flex align-items-top">
-            <ul class="navbar-nav">
-                <li class="nav-item font-weight-semibold d-none d-lg-block ms-0">
-                    <h1 class="welcome-text"><span class="text-black fw-bold"
-                                                   th:text="${printer?.name ?: 'Good morning!'}">Unknown</span>, Marlin
-                        2.0.1</h1>
-                    <h3 class="welcome-sub-text"
-                        th:text="${printer?.connection ?: 'Your Machine-controlling panel is ready!'}">Your performance
-                        summary this week </h3>
-                </li>
-            </ul>
-            <ul class="navbar-nav ms-auto">
-                <li class="nav-item dropdown d-none d-lg-block user-dropdown">
-                    <a class="nav-link" id="UserDropdown" href="#" data-bs-toggle="dropdown" aria-expanded="false">
-                        <img class="img-xs rounded-circle" src="/images/face1.jpg" alt="Profile image"> </a>
-                    <div class="dropdown-menu dropdown-menu-right navbar-dropdown" aria-labelledby="UserDropdown">
-                        <div class="dropdown-header text-center">
-                            <img class="img-md rounded-circle" src="/images/face1.jpg" alt="Profile image">
-                            <p class="mb-1 mt-3 font-weight-semibold" th:text="${currentUser}">signed in</p>
-                            <p class="fw-light text-muted mb-0" th:text="${currentRole}">role</p>
-                        </div>
-                        <a class="dropdown-item" th:href="@{/profile}"><i
-                                class="dropdown-item-icon mdi mdi-account-outline text-primary me-2"></i> My Profile</a>
-                        <a class="dropdown-item"><i
-                                class="dropdown-item-icon mdi mdi-message-text-outline text-primary me-2"></i> Messages</a>
-                        <a class="dropdown-item"><i
-                                class="dropdown-item-icon mdi mdi-calendar-check-outline text-primary me-2"></i>
-                            Activity</a>
-                        <a class="dropdown-item"><i
-                                class="dropdown-item-icon mdi mdi-help-circle-outline text-primary me-2"></i> FAQ</a>
-                        <!-- A form, not a link: a GET would let any page on the internet sign a user out
-                             with an <img> tag. -->
-                        <form method="post" th:action="@{/logout}" class="m-0">
-                            <input type="hidden" th:if="${_csrf != null}"
-                                   th:name="${_csrf.parameterName}" th:value="${_csrf.token}"/>
-                            <button type="submit" class="dropdown-item border-0 bg-transparent w-100 text-start">
-                                <i class="dropdown-item-icon mdi mdi-power text-primary me-2"></i>Sign Out
-                            </button>
-                        </form>
-                    </div>
-                </li>
-            </ul>
-            <button class="navbar-toggler navbar-toggler-right d-lg-none align-self-center" type="button"
-                    data-bs-toggle="offcanvas">
-                <span class="mdi mdi-menu"></span>
+    <!-- The 40px top bar (#190) - it replaced Star Admin's 97px welcome banner, whose "Good morning!"
+         and hard-coded "Marlin 2.0.1" said nothing about the farm. What is left is what an operator
+         reaches for: the sidebar toggle, the way home, which printer this page is about, the light/dark
+         switch and the account menu. -->
+    <nav th:fragment="common_nav(name)" class="navbar topbar">
+        <!-- Two togglers because the sidebar does two different things: on a wide screen it
+             collapses to icons, on a narrow one it slides in over the content (theme.ts). -->
+        <button class="navbar-toggler d-none d-lg-block" type="button" data-bs-toggle="minimize"
+                aria-label="Collapse the sidebar" title="Collapse the sidebar">
+            <i class="mdi mdi-menu"></i>
+        </button>
+        <button class="navbar-toggler d-lg-none" type="button" data-bs-toggle="offcanvas"
+                aria-label="Show the sidebar" title="Show the sidebar">
+            <i class="mdi mdi-menu"></i>
+        </button>
+        <!-- The wordmark as text: logo.svg draws black live text in Lucida Sans, which disappears on
+             the dark theme and renders in a fallback face where Lucida is missing. -->
+        <a class="brand" th:href="@{/dashboard.html}">
+            <img src="/images/logo-mini.svg" alt="" width="20" height="20"/>
+            <span>Print<b>3d</b></span>
+        </a>
+        <h1 class="page-title" th:if="${printer != null}" th:text="${printer.name}">printer</h1>
+
+        <div class="tools">
+            <button class="navbar-toggler" type="button" data-p3d-toggle="theme"
+                    aria-label="Switch between light and dark" title="Switch between light and dark">
+                <i class="mdi mdi-theme-light-dark"></i>
             </button>
+            <div class="dropdown">
+                <button class="btn btn-sm btn-ghost dropdown-toggle user" type="button" id="UserDropdown"
+                        data-bs-toggle="dropdown" aria-expanded="false">
+                    <i class="mdi mdi-account-outline"></i>
+                    <span th:text="${currentUser}">user</span>
+                    <span class="badge bg-light" th:text="${currentRole}">ROLE</span>
+                </button>
+                <!-- Messages, Activity and FAQ were the template's placeholders, links to nowhere;
+                     they went with it. -->
+                <div class="dropdown-menu dropdown-menu-end" aria-labelledby="UserDropdown">
+                    <a class="dropdown-item" th:href="@{/profile}">
+                        <i class="dropdown-item-icon mdi mdi-account-outline me-2"></i>My profile</a>
+                    <!-- A form, not a link: a GET would let any page on the internet sign a user out
+                         with an <img> tag. -->
+                    <form method="post" th:action="@{/logout}" class="m-0">
+                        <input type="hidden" th:if="${_csrf != null}"
+                               th:name="${_csrf.parameterName}" th:value="${_csrf.token}"/>
+                        <button type="submit" class="dropdown-item">
+                            <i class="dropdown-item-icon mdi mdi-power me-2"></i>Sign out
+                        </button>
+                    </form>
+                </div>
+            </div>
         </div>
     </nav>
 </div>

@@ -93,38 +93,27 @@ function off() {
 </script>
 
 <template>
-  <div class="row pt-2 align-items-center">
-    <div class="col-12 col-md-3">
-      <h4 class="card-title mb-0">
-        {{ current.toFixed(1) }} °C
-        <small v-if="heating" class="text-muted">&rarr; {{ target }} °C</small>
-      </h4>
-      <p class="card-subtitle mb-0">
-        {{ name }}
-        <span v-if="(power ?? 0) > 0" class="badge bg-warning text-dark ms-1">{{ powerPercent }}%</span>
-      </p>
+  <div class="ctl-row">
+    <div class="readout">
+      <span class="lbl"><span class="marker" :class="name === 'Bed' ? 't-bed' : 't-hotend'"></span>{{ name }}
+        <span v-if="(power ?? 0) > 0" class="badge bg-warning ms-1">{{ powerPercent }}%</span>
+      </span>
+      <span class="value">{{ current.toFixed(1) }}<span class="unit">°C</span><span v-if="heating" class="target">&rarr; {{ target }}</span></span>
     </div>
 
-    <div class="col">
-      <div class="row justify-content-between">
-        <div class="col">
-          <label :for="`${name}-target`" class="form-label mb-0">Target</label>
-        </div>
-        <div class="col-auto">
-          <input
-              :id="`${name}-target`"
-              v-model.number="input"
-              type="number"
-              class="form-control form-control-sm d-inline-block"
-              style="width: 6rem"
-              min="0"
-              :max="max"
-              :disabled="!canControl"
-              @focus="editing = true"
-              @change="apply(input)"
-          />
-        </div>
-      </div>
+    <div class="ctl-slider">
+      <label :for="`${name}-target`" class="visually-hidden">{{ name }} target</label>
+      <input
+          :id="`${name}-target`"
+          v-model.number="input"
+          type="number"
+          class="form-control form-control-sm"
+          min="0"
+          :max="max"
+          :disabled="!canControl"
+          @focus="editing = true"
+          @change="apply(input)"
+      />
       <input
           v-model.number="input"
           type="range"
@@ -132,6 +121,7 @@ function off() {
           min="0"
           :max="max"
           step="5"
+          :aria-label="`${name} target`"
           :disabled="!canControl"
           @mousedown="editing = true"
           @touchstart="editing = true"
@@ -139,26 +129,21 @@ function off() {
       />
     </div>
 
-    <div class="col-auto">
-      <button type="button" class="btn btn-sm btn-outline-secondary"
+    <div class="btn-group btn-group-sm">
+      <button
+          v-for="preset in presets"
+          :key="preset.label"
+          type="button"
+          class="btn btn-outline-secondary"
+          :disabled="!canControl"
+          @click="apply(preset.value)"
+      >
+        {{ preset.label }} <span class="num">{{ preset.value }}</span>
+      </button>
+      <button type="button" class="btn btn-outline-secondary"
               :disabled="!canControl" @click="off()">
         Off
       </button>
-    </div>
-
-    <div v-if="presets.length" class="col-auto">
-      <div class="btn-group">
-        <button
-            v-for="preset in presets"
-            :key="preset.label"
-            type="button"
-            class="btn btn-sm btn-outline-danger"
-            :disabled="!canControl"
-            @click="apply(preset.value)"
-        >
-          {{ preset.label }} {{ preset.value }}°
-        </button>
-      </div>
     </div>
   </div>
 </template>

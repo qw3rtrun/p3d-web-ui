@@ -141,8 +141,8 @@
                          machine connects while this page is open, until reload - debt, not a poll. -->
                     <div class="tab-pane fade" id="demographics" role="tabpanel"
                          aria-labelledby="contact-tab">
-                        <div class="row pt-3">
-                            <div class="col-md-6">
+                        <div class="row pt-2">
+                            <div class="col-md-5">
                                 <h4 class="card-title">Firmware</h4>
                                 <p class="text-muted" th:if="${!printer.profile.isKnown()}">
                                     This machine has not reported yet. Connect it and reload.
@@ -151,7 +151,7 @@
                                     <tbody>
                                     <tr th:each="entry : ${printer.profile.firmware()}">
                                         <td class="text-muted" th:text="${entry.key}">KEY</td>
-                                        <td th:text="${entry.value}">value</td>
+                                        <td class="font-monospace" th:text="${entry.value}">value</td>
                                     </tr>
                                     </tbody>
                                 </table>
@@ -159,24 +159,23 @@
                                    th:text="'Reported ' + ${printer.profile.learnedAt()}">when</p>
                             </div>
 
-                            <div class="col-md-6">
+                            <div class="col-md-7">
                                 <h4 class="card-title">Capabilities</h4>
                                 <p class="text-muted"
                                    th:if="${printer.profile.capabilities().isEmpty()}">
                                     None reported.
                                 </p>
-                                <table class="table table-sm">
-                                    <tbody>
-                                    <tr th:each="cap : ${printer.profile.capabilities()}">
-                                        <td class="text-muted" th:text="${cap.key}">CAP</td>
-                                        <td>
-                                            <span class="badge"
-                                                  th:classappend="${cap.value} ? 'bg-success' : 'bg-secondary'"
-                                                  th:text="${cap.value} ? 'yes' : 'no'">yes</span>
-                                        </td>
-                                    </tr>
-                                    </tbody>
-                                </table>
+<!-- A grid of chips rather than a table: forty-odd yes/no rows read in one glance this way
+                                     instead of a page of scrolling. -->
+                                <ul class="caps">
+                                    <li th:each="cap : ${printer.profile.capabilities()}"
+                                        th:classappend="${cap.value} ? 'on' : 'off'">
+                                        <span class="name" th:text="${cap.key}">CAP</span>
+                                        <span class="badge"
+                                              th:classappend="${cap.value} ? 'bg-success' : 'bg-secondary'"
+                                              th:text="${cap.value} ? 'yes' : 'no'">yes</span>
+                                    </li>
+                                </ul>
                             </div>
                         </div>
 
@@ -188,40 +187,32 @@
                                 </p>
                             </div>
                             <div class="col-md-3" th:if="${printer.spec.bedVolume() != null}">
-                                <p class="text-muted mb-0">Bed</p>
-                                <strong th:text="${printer.spec.bedVolume().x()} + ' x ' +
+                                <p class="lbl mb-0">Bed</p>
+                                <strong class="num" th:text="${printer.spec.bedVolume().x()} + ' x ' +
                                                  ${printer.spec.bedVolume().y()} + ' x ' +
                                                  ${printer.spec.bedVolume().z()} + ' mm'">bed</strong>
                             </div>
                             <div class="col-md-3">
-                                <p class="text-muted mb-0">Extruders</p>
-                                <strong th:text="${printer.extruderCount()}">1</strong>
+                                <p class="lbl mb-0">Extruders</p>
+                                <strong class="num" th:text="${printer.extruderCount()}">1</strong>
                             </div>
                             <div class="col-md-3" th:if="${!printer.spec.nozzleDiameters().isEmpty()}">
-                                <p class="text-muted mb-0">Nozzles</p>
-                                <strong th:text="${#strings.listJoin(printer.spec.nozzleDiameters(), ', ')}">0.4</strong>
+                                <p class="lbl mb-0">Nozzles</p>
+                                <strong class="num" th:text="${#strings.listJoin(printer.spec.nozzleDiameters(), ', ')}">0.4</strong>
                             </div>
                             <div class="col-md-3" th:if="${!printer.spec.materials().isEmpty()}">
-                                <p class="text-muted mb-0">Materials</p>
+                                <p class="lbl mb-0">Materials</p>
                                 <strong th:text="${#strings.setJoin(printer.spec.materials(), ', ')}">PLA</strong>
                             </div>
                         </div>
                     </div>
 
                     <div class="tab-pane fade show active" id="overview" role="tabpanel" aria-labelledby="overview">
-                        <div class="row">
-                            <div class="col-lg-8 d-flex flex-column">
-                                <div class="row flex-grow">
-                                    <div class="col-12 grid-margin stretch-card">
-                                        <div class="card card-rounded printer"
-                                             data-p3d="printer-monitor"
-                                             th:attr="data-uuid=${printer.uuid},
-                                                      data-name=${printer.name},
-                                                      data-role=${currentRole}"></div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
+                        <div class="card printer"
+                             data-p3d="printer-monitor"
+                             th:attr="data-uuid=${printer.uuid},
+                                      data-name=${printer.name},
+                                      data-role=${currentRole}"></div>
                     </div>
                 </div>
             </div>

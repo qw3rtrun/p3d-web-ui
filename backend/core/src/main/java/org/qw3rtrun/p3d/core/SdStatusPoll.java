@@ -23,17 +23,15 @@ import java.util.List;
  *
  * <p>So the one-shot form is sent repeatedly instead. Without this, {@code M27} went out exactly
  * once per session - from the {@code Cap:SDCARD} branch of {@code PrinterState.startReportsFor} -
- * and a print's progress ({@code SdPrinting(position, size)}) was whatever that single read found,
- * for the rest of the session, however the print was started: from the Storage tab's Print button
- * ({@code M23}+{@code M24}), or from the printer's own screen, which the host hears about through
- * nothing but {@code M27}.
+ * and a print's progress ({@code SdPrinting(position, size)}) stayed whatever that single read
+ * found, however the print was started: the Storage tab's Print button ({@code M23}+{@code M24}),
+ * or the printer's own screen, which the host hears about through nothing but {@code M27}.
  *
- * <p>Three seconds is not a new number: it is the period
- * {@code PrinterState.startReportsFor} already chose for {@code M27 S3} on firmware that supports
- * the subscription, for the reason stated there - a percentage does not move at 1 Hz, and every
- * report is a message on every open SSE stream. Configurable as
- * {@code p3d.printer.sd-status-poll-interval}, the way {@code JobFeeder.reportProgress} takes
- * {@code p3d.jobs.progress-interval}.
+ * <p>Three seconds is not a new number: it is the period {@code PrinterState.startReportsFor}
+ * already chose for {@code M27 S3} on firmware that supports the subscription, for the reason
+ * stated there - a percentage does not move at 1 Hz, and every report is a message on every open
+ * SSE stream. Configurable as {@code p3d.printer.sd-status-poll-interval}, the way
+ * {@code JobFeeder.reportProgress} takes {@code p3d.jobs.progress-interval}.
  *
  * <p>It adds no event type and no emission: {@code SdCardControl} already folds the answer into the
  * aggregate's state and {@code PrinterState.on(SdCardRs)} already emits every card reply, so it
@@ -74,10 +72,55 @@ import java.util.List;
  *
  * <p>The status is asked again on the first pass after whichever of the two ends.
  *
- * <p>Known cost, named rather than fixed: a machine that <em>does</em> report
+ * <p>Known costs, named rather than fixed. A machine that <em>does</em> report
  * {@code Cap:AUTOREPORT_SD_STATUS:1} has {@code M27 S3} running and gets this poll as well, so it
  * answers twice as often as it needs to. No machine in this farm does, and suppressing it would mean
  * a second capability accessor on {@code MachineProfile} for a case nothing has measured.
+ *
+ * <p><strong>And a pass can land inside the opening handshake of any session after the
+ * first</strong> (#192). {@code reactor.linked()} is true from {@code ONLINE}, which
+ * {@code PrinterState.onOnline} reaches before it queues {@code M115}, and the profile is one of the
+ * few things a new session does <em>not</em> forget - so a redial, or a restart that seeded the
+ * profile from the roster, is eligible for the whole {@code M115} round trip, while the
+ * capability-gated tail that carries {@code M114} and the handshake's own {@code M27} is queued only
+ * when that answer arrives. Only a machine whose roster row carries no {@code Cap:SDCARD} is immune,
+ * its profile being {@code MachineProfile.unknown()} until the same aggregate task that queues the
+ * tail replaces it.
+ *
+ * <p>Reproduced in the assembled application, 2026-12-08: {@code :app:bootRun} against MarlinSim on
+ * {@code localhost:8099} with {@code p3d.printer.sd-status-poll-interval=60} and
+ * {@code HostTerminal#traffic} at {@code DEBUG}, driven through
+ * {@code POST /api-printer/{id}/connect} for thirty connect/disconnect cycles - sixty milliseconds
+ * rather than the production three seconds because the window between {@code M155 S1} going out and
+ * {@code M114} following it is three to five milliseconds on loopback, and that ratio is what makes
+ * the coincidence likely enough to observe. <strong>Seven of the twenty-nine complete sessions</strong>
+ * put a tick between the two, framed as {@code N1 M110 N0*124}, {@code N1 M115*39},
+ * {@code N2 M155 S1*98}, {@code N3 M27*21}, {@code N4 M114*35}. The opening five blocks per session:
+ *
+ * <pre>
+ *  17 x  [M110 N0, M115, M155 S1, M114, M27, M110 N0]
+ *   5 x  [M110 N0, M115, M155 S1, M114, M27, M27]
+ *   4 x  [M110 N0, M115, M155 S1, M27, M114, M27]
+ *   3 x  [M110 N0, M115, M155 S1, M27, M114, M110 N0]
+ *   1 x  [M110 N0]
+ * </pre>
+ *
+ * The trailing {@code M110 N0} is the spec 7.2 resynchronisation that thirty rapid redials to one
+ * simulator instance provoke ({@code Error:Line Number is not Last Line Number+1, Last Line: 0} /
+ * {@code Resend: 1}); it appears in clean and interleaved sessions alike and is not part of this
+ * finding.
+ *
+ * <p>Left alone because the interleaving is measured to cost one block and nothing else:
+ * {@code :backend:terminal:probeHandshakeInterleave}, 2026-12-08, against
+ * {@code FIRMWARE_NAME:Marlin bugfix-2.1.x (Nov 18 2026 11:55:10) MACHINE_TYPE:MarlinSim} on
+ * {@code localhost:8099}. Two numbered runs over two sockets: the inserted {@code M27} answered
+ * {@code Not SD printing} / {@code ok N3 P15 B3}, numbering stayed 1:1 and in order, the interleaved
+ * run less its insertion was identical to the control, and neither produced an {@code Error:} or a
+ * {@code Resend:}. Suppressing the tick would mean this scheduler reading whether the session's tail
+ * has fired, and {@code PrinterState.handshakeTailStarted} is confined to the aggregate thread by
+ * design - a reader on another thread is a design change rather than a field modifier, the wrong
+ * price for one harmless block. What would change it: evidence the extra block can displace or
+ * renumber a handshake block, or a real firmware that answers it differently.
  */
 @Slf4j
 @RequiredArgsConstructor

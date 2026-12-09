@@ -721,7 +721,7 @@ The rules that follow:
 `PrinterReactor.connect()` puts everything from `TerminalManager.connect()` to the end of the
 session inside one `retryWhen`, so a link that drops after an hour re-enters the chain exactly where
 a refused connection does - "reconnect a machine that dropped" needs no second mechanism with its
-own backoff and its own bugs. Three things about it that are easy to get wrong:
+own backoff and its own bugs. Four things about it that are easy to get wrong:
 
 - **A clean close is turned into an error on purpose.** `onConnected` completes when the socket
   closes cleanly, and left as a completion it falls straight out of the chain - the printer would
@@ -735,6 +735,13 @@ own backoff and its own bugs. Three things about it that are easy to get wrong:
   the minus one. Jitter is left at Reactor's default on purpose, so several printers dropped by one
   network blip do not all redial on the same tick - which means a test asserts the *sequence* and
   not the instants.
+- **IMPORTANT - a hook that writes to the aggregate goes through `onExecutor`, because a companion
+  hook does not run on the thread that delivered the failure** (#187). `doBeforeRetry` and the
+  `doOnError` behind it can both be reached from the `retries` scheduler, so what they do to
+  `PrinterState` is queued on the machine's own thread rather than done where the hook runs. The
+  mechanism, the measurement and why `.scheduler(executor)` is not the answer are under
+  *One aggregate, one thread*; the rule to carry here is that **the retry chain is the one place in
+  this layer where a `publishOn` upstream does not tell you what thread your code is on.**
 
 ### A safe sink refuses a concurrent emission; it does not serialise one
 
@@ -946,27 +953,59 @@ Issues #54 and #80. Three properties, three mechanisms, and they are separate on
   `connect()`'s "is an attempt already in flight" is now **serialised** rather than merely visible,
   which `volatile` never bought. **If a change in this area ends in more `volatile`, it is a patch
   and not a fix**; the test of a confinement fix is that the keyword count goes down.
-- **The retry chain needed nothing, and that is measured rather than assumed.**
-  `Retry.backoff(...).scheduler(retries)` reads as though its `filter`, `doBeforeRetry` and
-  `doOnError` run on the shared `parallel()` scheduler. They do not: those hooks are applied
-  synchronously inside the retry companion, on whichever thread delivered the failure, and
-  `publishOn(executor)` sits between the dial and the `retryWhen` - so the thread is this machine's
-  own. `PrinterReactorThreadingTest.theRetryChainTouchesTheAggregateOnTheAggregatesThread` asserts
-  it by thread name, because the next person to reshuffle that chain will have no other way to know.
-- **Five reads are deliberately answered from the caller's thread, and each is one `volatile`
+- ~~**The retry chain needed nothing, and that is measured rather than assumed.**~~ **Wrong, and it
+  cost a flaky test for a month before anybody read it as a bug** (#187). It said the companion's
+  `filter`, `doBeforeRetry` and `doOnError` run "on whichever thread delivered the failure", which
+  `publishOn(executor)` makes this machine's own. The first half is false: **a `retryWhen`
+  companion's hooks do not run on the thread that delivered the failure, and no `publishOn` upstream
+  of the `retryWhen` can make them.** `RetryBackoffSpec.generateCompanion` is a `concatMap` over the
+  failure signals - it calls `filter` and `doBeforeRetry` from that drain loop, and
+  `FluxConcatMap`'s drain is entered by whichever of two threads reaches it first: the one
+  delivering the next failure, or the one that completed the previous backoff and is still inside
+  `FluxRetryWhen`'s `resubscribe` (the `retries` scheduler's, i.e. a farm-wide `parallel-N`). The
+  second wins whenever a dial fails inside the window between `resubscribe` being called and
+  `innerComplete` setting `active = false`, which is microseconds - so it never happened on a
+  developer's machine and happened in CI, and when it did, `doBeforeRetry` moved the aggregate and
+  `doOnError` gave up on it from `parallel-15`.
+  **Both writing hooks go through `onExecutor` now**, which closes the gap rather than narrowing it:
+  what reaches `PrinterState` is a task on that machine's own FIFO queue whichever thread queued it,
+  and the hook runs before the backoff delay is even subscribed, so an `onOffline` cannot overtake
+  the dial it precedes. The `filter` stays a caller-thread read (the list below is six now): a
+  predicate has nowhere to put an answer that has not arrived, and hopping it would mean blocking a
+  scheduler thread.
+  **`.scheduler(executor)` is not the fix and the reason is measured**: `PrinterThreads`' per-machine
+  scheduler wraps a plain `ExecutorService`, so Reactor hands it to
+  `DelegateServiceScheduler.UnsupportedScheduledExecutorService`, whose `schedule(task, delay, unit)`
+  throws `failWithRejectedNotTimeCapable()` - the first backoff would end the series.
+  **Two lessons generalise.** *An operator's documented thread is not a promise unless the
+  documentation names the mechanism* - "it runs on the thread that delivered the signal" was read off
+  one code path and was true of one of two. And **a confinement test that asserts on the thread a
+  third-party operator chose will flake**; assert on the thread the aggregate was *moved* from, which
+  is the thing this layer controls.
+  `PrinterReactorThreadingTest.aRetryHookRunningOnTheBackoffSchedulerStillMovesTheAggregateOnItsOwnThread`
+  forces the interleaving deterministically rather than waiting for it - the dial holds the
+  resubscribing thread inside its own `doFinally` (which `FluxDoFinally` runs *after* propagating the
+  error, so the refusal is already on the executor's queue) until a marker task of the test's own has
+  drained on the aggregate's thread. It fails every run against the unhopped version, naming
+  `backoff-1`.
+- **Six reads are deliberately answered from the caller's thread, and each is one `volatile`
   read.** `blocksInFlight()` (a progress poll on `JobFeeder`'s timer - putting it on the executor
   would queue a progress question behind every reply), `linked()` (an upload asking whether there is
   a link at all), `busyWith()` and `autotuning()` (both asked by the three-second `SdStatusPoll`,
-  and `busyWith()` also by an upload) and `snapshot()` (built from volatile references, so a
+  and `busyWith()` also by an upload), `snapshot()` (built from volatile references, so a
   subscriber attaching does
-  not wait for the machine to be quiet). **`blocksInFlight` is the shape to copy** when the same
+  not wait for the machine to be quiet), and the retry chain's own
+  `filter(cause -> printer.wantsToBeConnected())` (#187 - a predicate, so there is nowhere to put an
+  answer that has not arrived; one stale read costs one dial that `connect()`'s own gate and the
+  disconnect behind it already undo). **`blocksInFlight` is the shape to copy** when the same
   question comes up again: a value the aggregate *publishes* beats a question *asked* of it.
-  **Five is the whole list, and the javadoc has to keep saying so** (#138): naming exceptions is
+  **Six is the whole list, and the javadoc has to keep saying so** (#138): naming exceptions is
   what makes "everything, in both directions" checkable, so a method that reads the aggregate off
   the executor and is *not* on it leaves the next reader believing a guarantee they do not have.
-  The discriminator is whether the read answers **synchronously to something on a hot path** -
-  these five return a value to a progress timer, a transfer, a poll and every attaching subscriber,
-  where
+  The discriminator is having to answer **synchronously** - to something on a hot path, or to a
+  caller with no callback to hand the answer to -
+  these six return a value to a progress timer, a transfer, a poll, every attaching subscriber and a
+  retry operator, where
   `connection()`/`state()` hand back a `Mono` no caller can get a value out of without going
   through `executor` anyway, asked once per page load and once per five-second scheduling sweep.
   **A question the aggregate asks of *itself* lives on the aggregate and the reactor delegates**

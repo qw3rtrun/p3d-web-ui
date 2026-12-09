@@ -666,7 +666,10 @@ to the end of the session is one chain, so a link that drops after an hour re-en
 a refused connection does - "reconnect a machine that dropped" needed no second mechanism. A clean
 close is turned into an error on purpose, because a clean close is still the connection being gone.
 The failure is announced from `doBeforeRetry` rather than a `doOnError`, so a machine never announces
-that it is backing off towards an attempt that will never be made.
+that it is backing off towards an attempt that will never be made. Both of those hooks reach the
+aggregate through its own thread rather than from where they run (#187): a `retryWhen` companion's
+hooks are called from a `concatMap` drain loop, which under load is the backoff scheduler's thread
+and not the one that delivered the failure - see `spring-backend-dev`, *One aggregate, one thread*.
 
 **The persisted column is now `connection_state`, and it finally has a reader.** `connected` was
 write-only: `MachineManagementService.connect`/`disconnect` were called by nothing but a test, since

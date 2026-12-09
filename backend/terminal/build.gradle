@@ -368,6 +368,28 @@ tasks.register('probeBedLeveling', JavaExec) {
 }
 
 /**
+ * Issue #194: count how many host commands reach the wire once a printer's `ok`s report B0. Phase 1's
+ * dozen G4 dwells is the control - 12 of 12 either way, since a host pacing itself off B never drives
+ * B to zero; phase 2's twenty M27 polls during a card print do, and go 20 of 20 with the floor in
+ * canProcess() against 3 of 20 and then nothing without it. Capture in the probe's javadoc.
+ *
+ * Hand-run only, like the probes above: it needs a listener on the far end, so it is deliberately not
+ * wired into `check`. It moves nothing - every line it sends or prints is a G4, which only waits - but
+ * phase 2 does upload a file of dwells to the card and print it, deleting it again on the way out.
+ */
+tasks.register('probeBlockQueueFloor', JavaExec) {
+    group = 'verification'
+    description = 'Measure whether a host can still send to a printer reporting B0 (default localhost:8099).'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'org.qw3rtrun.p3d.terminal.BlockQueueFloorProbe'
+    args = [
+            (findProperty('probeHost') ?: 'localhost').toString(),
+            (findProperty('probePort') ?: '8099').toString(),
+            (findProperty('probeBudget') ?: '45').toString(),
+    ]
+}
+
+/**
  * Issue #186: time how long M104/M140 and M109/M190 take to be acknowledged, and measure whether a
  * preheat queued beside an SD transfer lands before M28 or inside the file. See
  * `SdPreheatProbe`'s javadoc for the capture.

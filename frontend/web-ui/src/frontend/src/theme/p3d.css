@@ -592,8 +592,9 @@ code { color: var(--p3d-ink-2); font-size: 12px; }
 .monitor-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .monitor-head .uuid { font-family: var(--p3d-mono); font-size: 11px; color: var(--p3d-ink-3); }
 .monitor-head .tools { margin-left: auto; display: flex; gap: 4px; }
-.monitor-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 8px; }
-@media (max-width: 1199.98px) { .monitor-grid { grid-template-columns: minmax(0, 1fr); } }
+/* Stacked, not side by side: the heater rows want the whole width for their tracks, and Motion is
+   short enough that putting it underneath costs less height than squeezing the tracks costs length. */
+.monitor-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .panel { border: 1px solid var(--p3d-border); border-radius: 4px; background: var(--p3d-surface); padding: 8px; margin-bottom: 8px; }
 .monitor-grid .panel { margin-bottom: 0; }
 .panel-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }

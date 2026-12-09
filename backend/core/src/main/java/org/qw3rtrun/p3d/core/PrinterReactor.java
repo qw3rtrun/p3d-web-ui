@@ -53,7 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * blocks the other.
  *
  * <p><strong>Everything that moves the aggregate goes through {@code executor}, in both
- * directions</strong> (#80), and so does every query of it bar the three named below (#138).
+ * directions</strong> (#80), and so does every query of it bar the six named below (#138, #187).
  * Replies take {@code publishOn(executor)} in {@link #gEvent()};
  * commands take it in {@link #handle(List)}, {@link #handleConnectCmd(Mono)} and - as a scheduled
  * task, since their callers are listeners that must not wait - {@link #handleConnectCmd(ConnectCmd)},
@@ -62,23 +62,25 @@ import java.util.concurrent.atomic.AtomicInteger;
  * {@code publishOn}: they were {@code Mono.defer(...).publishOn(executor)} and a deferred supplier
  * runs on whichever thread <em>subscribes</em>, so both read the aggregate from the caller's thread
  * while this paragraph's own structure claimed otherwise. {@code connect()} and
- * {@code disconnect()} are private so that stays true. The retry chain's hooks need nothing extra
- * and that is worth knowing rather than guessing: {@code filter}, {@code doBeforeRetry} and
- * {@code doOnError} run
- * inside the retry companion on whichever thread delivered the failure, and
- * {@code publishOn(executor)} sits between the dial and the {@code retryWhen}, so that thread is
- * this machine's own ({@code PrinterReactorThreadingTest} asserts it by name).
+ * {@code disconnect()} are private so that stays true. The retry chain's two <em>writing</em> hooks
+ * take {@link #onExecutor}, because a {@code retryWhen} companion hook does <strong>not</strong> run
+ * on the thread that delivered the failure and no {@code publishOn} can make it - see the
+ * <em>Connect and retry</em> section. Its {@code filter} is the one aggregate touch here left on
+ * whatever thread asks, and it is a read.
  *
  * <p>So {@code attempts} is a plain field and its "is an attempt already in flight" check-then-act
  * is serialised rather than merely visible - it was {@code volatile}, which bought the
  * happens-before and not the atomicity, and a concurrent connect and disconnect could both decide
- * to act. <strong>Five things are answered from the caller's thread, deliberately, and they are
+ * to act. <strong>Six things are answered from the caller's thread, deliberately, and they are
  * the whole list</strong>: {@link #blocksInFlight()}, {@link #linked()}, {@link #busyWith()} and
  * {@link #autotuning()}, each a single volatile read a progress timer, an upload or the
  * three-second {@link SdStatusPoll} makes often enough that queueing them behind a reply backlog
- * would be the wrong trade, and {@link #snapshot()}, built from volatile references so a subscriber
- * attaching does not wait for the machine to be quiet. What puts a read on that list is answering
- * <em>synchronously</em> to something on a hot path; {@link #connection()} and {@link #state()}
+ * would be the wrong trade; {@link #snapshot()}, built from volatile references so a subscriber
+ * attaching does not wait for the machine to be quiet; and the retry chain's own
+ * {@code filter(cause -> printer.wantsToBeConnected())}, which is a predicate and therefore has
+ * nowhere to put an answer that has not arrived yet. What puts a read on that list is having to
+ * answer <em>synchronously</em> - to something on a hot path, or to an operator with no callback to
+ * hand it to; {@link #connection()} and {@link #state()}
  * hand back a {@code Mono} nobody can get a value out of without going through {@code executor}
  * regardless, and are asked once per page load and once per five-second scheduling sweep.
  * <strong>And {@code terminal} and {@code commandQueue} have no edge
@@ -189,6 +191,31 @@ import java.util.concurrent.atomic.AtomicInteger;
  * of a series, not just its continuation - without that gate,
  * {@code ConnectivityIntegrationTest.disconnectingClosesTheSocket} spent thirty seconds waiting for
  * {@code OFFLINE} on a machine a queued roster announcement kept redialling.
+ *
+ * <p><strong>IMPORTANT - a {@code retryWhen} companion hook does not run on the thread that
+ * delivered the failure, and no {@code publishOn} upstream of the {@code retryWhen} can make it</strong>
+ * (#187). {@code RetryBackoffSpec} is a {@code concatMap} over the failure signals, so it calls
+ * {@code filter} and {@code doBeforeRetry} from that drain loop - and the drain loop is entered by
+ * whichever of two threads reaches it first: the one delivering the next failure (this machine's
+ * own, via the {@code publishOn(executor)} above) or the one that completed the previous backoff
+ * and is still inside {@code resubscribe}, which is {@code retries}'. Normally the first wins by
+ * microseconds. Under load the second does, and then every hook - including the
+ * {@code RetryExhaustedException} that leaves through {@code doOnError} - runs on a farm-wide
+ * {@code parallel-N} worker. So both hooks that <em>write</em> go through {@link #onExecutor}: that
+ * closes the gap rather than narrowing it, because what reaches {@link PrinterState} is a task on
+ * this machine's own queue whichever thread queued it. {@code onOffline} cannot overtake the dial
+ * it precedes either, since the hook runs before the backoff delay is even subscribed and the
+ * executor is FIFO.
+ *
+ * <p>This was a real race and not only a broken assertion: {@code PrinterState.onOffline} and
+ * {@code onGaveUp} null out {@code PrinterState.g}, a <strong>plain</strong> field every command arm
+ * reads on this machine's thread, so a link failure announced from {@code parallel-N} left no
+ * happens-before and the aggregate could go on writing to a dead {@code GSender}. The one hook left
+ * unhopped is the {@code filter}, which only reads - see the Threading section's list of six.
+ * <strong>{@code .scheduler(executor)} is not the fix</strong>: {@link PrinterThreads}' per-machine
+ * scheduler wraps a plain {@code ExecutorService}, so Reactor's {@code UnsupportedScheduledExecutorService}
+ * refuses a delayed task outright ({@code failWithRejectedNotTimeCapable}) and the first backoff
+ * would end the series.
  *
  * <h3>The command queue</h3>
  * Four priorities share one {@link PublisherQueue}: a job feeds at {@code BACKGROUND} (preemptible
@@ -497,9 +524,14 @@ public class PrinterReactor {
                 .retryWhen(Retry.backoff(Math.max(0, policy.maxAttempts() - 1), policy.firstBackoff())
                         .maxBackoff(policy.maxBackoff())
                         .scheduler(retries)
+                        // one volatile read, answered on whichever thread the companion is running
+                        // on - the one hook here that is not hopped. See the class javadoc.
                         .filter(cause -> printer.wantsToBeConnected())
-                        .doBeforeRetry(signal -> printer.onOffline(describe(signal.failure()))))
-                .doOnError(cause -> printer.onGaveUp(describe(cause)))
+                        // hopped, because this hook writes: a companion hook does not run on the
+                        // thread that delivered the failure (#187, class javadoc's Connect and retry).
+                        .doBeforeRetry(signal -> onExecutor(() ->
+                                printer.onOffline(describe(signal.failure())))))
+                .doOnError(cause -> onExecutor(() -> printer.onGaveUp(describe(cause))))
                 .subscribe(ignored -> {
                 }, cause -> log.warn("gave up on {}: {}", printer.getId(), describe(cause)));
     }
@@ -745,11 +777,11 @@ public class PrinterReactor {
      * {@code BlockAcknowledged}, since the window itself is internal to the transport and no
      * subscriber can see it.
      *
-     * <p>One of three members answered from the caller's thread rather than the aggregate's, and
+     * <p>One of six reads answered from the caller's thread rather than the aggregate's, and
      * deliberately so: it is a {@code volatile int} the aggregate <em>publishes</em> rather than a
      * question asked of it, its one caller is {@code JobFeeder.checkpoint} on a progress timer, and
      * routing it through {@code executor} would put a progress poll behind every reply queued ahead
-     * of it. See the class javadoc's Threading section for the other two.
+     * of it. See the class javadoc's Threading section for the rest of the list.
      */
     public int blocksInFlight() {
         return printer.getBlocksInFlight();

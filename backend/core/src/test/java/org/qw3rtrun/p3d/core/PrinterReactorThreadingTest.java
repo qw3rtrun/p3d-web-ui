@@ -59,12 +59,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code @Transactional} write shared one thread - invisible with one printer in the test farm,
  * the farm's bottleneck with forty auto-reporting once a second.
  *
- * <p>Seven properties, each with a hard bound so a broken one fails rather than hangs. Isolation:
+ * <p>Eight properties, each with a hard bound so a broken one fails rather than hangs. Isolation:
  * one machine's slow hop does not delay another's replies; a slow listener still sees one
  * aggregate's events in the order produced; a released printer leaves no thread behind, and does
  * not even when the release races another thread mid-emission. Confinement (#80, where #54 reached
  * the reply path only): a command arriving on a foreign thread is applied on the aggregate's
- * thread, so is the retry chain's own, and a disconnect racing a connect leaves no dial running.
+ * thread, so is what the retry chain's own hooks decide - whichever thread the retry companion
+ * happens to call them from (#187) - and a disconnect racing a connect leaves no dial running.
  *
  * <p>Ordering is per aggregate and deliberately not global - nothing in the farm decides anything
  * from "A spoke before B" - so one test asserts in-order for a single machine and another asserts
@@ -399,12 +400,12 @@ class PrinterReactorThreadingTest {
         onAThreadCalled("foreign-connect", () -> reactor.handleConnectCmd(new ConnectCmd(true)));
         onAThreadCalled("foreign-declare", () -> reactor.declared(MachineSpec.undeclared()));
 
-        assertTrue(watched.touches.await(10, TimeUnit.SECONDS),
-                "the aggregate was touched only " + watched.touchedBy.size() + " times, so the "
-                        + "assertion below would prove nothing. It saw " + watched.touchedBy);
-        assertEquals(Set.of("p3d-printer-" + machine), Set.copyOf(watched.touchedBy),
+        assertTrue(watched.counted.await(10, TimeUnit.SECONDS),
+                "the aggregate was touched only " + watched.touches.size() + " times, so the "
+                        + "assertion below would prove nothing. It saw " + watched.touches);
+        assertEquals(Set.of("p3d-printer-" + machine), Set.copyOf(watched.threads()),
                 "a command has to reach the aggregate on the aggregate's own thread; these did "
-                        + "not: " + watched.touchedBy);
+                        + "not: " + watched.touches);
     }
 
     /**
@@ -469,19 +470,22 @@ class PrinterReactorThreadingTest {
     }
 
     /**
-     * The retry chain touches the aggregate on the aggregate's thread too, which is the half issue
-     * #80's own list of three offenders missed. {@code filter(cause -> wantsToBeConnected())} and
-     * {@code doBeforeRetry(signal -> onOffline(...))} are hooks on {@code Retry.backoff}, whose
-     * delay runs on the shared {@code retries} scheduler - so it is reasonable to read them as
-     * running there, and this test exists because that reading is wrong and nothing said so. They
-     * run inside the retry companion, synchronously on whichever thread delivered the failure, and
-     * the chain's {@code publishOn(executor)} sits between the dial and the {@code retryWhen}, so
-     * that thread is this machine's own. {@code doOnError(onGaveUp)} is the same. The assertion is
-     * on the thread names, so a chain reshuffled in a way that moves any of them off it fails here
-     * instead of becoming a second silent exception.
+     * The retry chain <em>moves</em> the aggregate on the aggregate's thread too, which is the half
+     * issue #80's own list of three offenders missed. {@code doBeforeRetry(signal -> onOffline(...))}
+     * and {@code doOnError(cause -> onGaveUp(...))} are the two hooks that write, and both reach
+     * {@link PrinterState} through {@code executor} rather than from whatever thread the retry
+     * companion happens to be running on.
+     *
+     * <p><strong>Asserted on the two writes alone, and that is the fix for #187 rather than a
+     * loosening.</strong> This test used to assert that <em>every</em> touch the retry chain makes
+     * is on this machine's thread, including {@code filter(cause -> wantsToBeConnected())}'s read -
+     * and that was flaky, because where a companion hook runs is not something {@code retryWhen}
+     * promises. {@link #aRetryHookRunningOnTheBackoffSchedulerStillMovesTheAggregateOnItsOwnThread()}
+     * is the deterministic form of the interleaving that caught it, and the authority on why a read
+     * is allowed where a write is not.
      */
     @Test
-    void theRetryChainTouchesTheAggregateOnTheAggregatesThread() throws Exception {
+    void theRetryChainMovesTheAggregateOnTheAggregatesThread() throws Exception {
         var machine = UUID.randomUUID();
         var watched = new Watched(machine, 1);
         var threads = new Recorded(PrinterThreads.virtualPerPrinter());
@@ -495,10 +499,112 @@ class PrinterReactorThreadingTest {
 
         assertTrue(watched.gaveUp.await(10, TimeUnit.SECONDS),
                 "the attempts never ran out, so the retry hooks under test never fired. The "
-                        + "aggregate saw " + watched.touchedBy);
-        assertEquals(Set.of("p3d-printer-" + machine), Set.copyOf(watched.touchedBy),
-                "the retry's own hooks have to reach the aggregate on its thread as well; these "
-                        + "did not: " + watched.touchedBy);
+                        + "aggregate saw " + watched.touches);
+        assertEquals(Set.of("p3d-printer-" + machine),
+                Set.copyOf(watched.threadsOf("onOffline", "onGaveUp")),
+                "the retry's own hooks have to move the aggregate on its thread as well; these "
+                        + "did not: " + watched.touches);
+    }
+
+    /**
+     * A retry hook running on the backoff scheduler still moves the aggregate on the aggregate's
+     * own thread - issue #187, and the interleaving is forced rather than waited for.
+     *
+     * <p><strong>Where a {@code retryWhen} companion hook runs is not the thread that delivered the
+     * failure, and {@code publishOn} cannot make it so.</strong> {@code RetryBackoffSpec} is a
+     * {@code concatMap} over the failure signals: it calls {@code filter} and {@code doBeforeRetry}
+     * from that drain loop, and the drain loop is entered by whichever of two threads gets there
+     * first - the one delivering the next failure (this machine's own, thanks to
+     * {@code publishOn(executor)}), or the one that completed the previous backoff and is still
+     * inside {@code resubscribe} (the {@code retries} scheduler's). Normally the first wins by
+     * microseconds, which is why the old assertion passed ~11 runs in 12 and failed in CI under load.
+     *
+     * <p>Forced here: the dial holds the resubscribing thread inside its own {@code doFinally} -
+     * which {@code FluxDoFinally} runs <em>after</em> propagating the error, so the refusal has
+     * already been handed to {@code executor} - until this machine's thread has drained it. The
+     * failure signal is therefore queued on the companion while the backoff thread owns the next
+     * drain, so {@code onOffline} (attempt 2) and {@code onGaveUp} (attempt 3) are both reached from
+     * {@code backoff-1}. Against the unconfined version this fails every run naming that thread.
+     *
+     * <p><strong>{@code filter}'s read is deliberately still answered from the companion's thread</strong>
+     * and asserted to have been, so the force cannot silently stop working. A predicate decides
+     * synchronously whether another dial happens, so hopping it would mean blocking a scheduler
+     * thread for an answer; it is one volatile read of {@code ConnectionLifecycle.wanted}, on the
+     * same terms as {@code linked()}, and the cost of reading it a microsecond stale is one dial
+     * that {@code connect()}'s own gate and the disconnect behind it already undo. The writes have
+     * no such excuse: {@code PrinterState.onOffline}/{@code onGaveUp} null out {@code g}, a
+     * <em>plain</em> field every command arm reads on this machine's thread.
+     */
+    @Test
+    void aRetryHookRunningOnTheBackoffSchedulerStillMovesTheAggregateOnItsOwnThread()
+            throws Exception {
+        var machine = UUID.randomUUID();
+        var aggregateThread = "p3d-printer-" + machine;
+        var watched = new Watched(machine, 1);
+        var threads = new Recorded(PrinterThreads.virtualPerPrinter());
+        var executor = threads.aggregateOf(machine);
+        // a scheduler of its own rather than Schedulers.parallel(), so a hook that ran on it is
+        // named in the failure message instead of being one of N shared workers.
+        var backoff = Schedulers.newSingle("backoff");
+        teardown.add(backoff::dispose);
+        var refused = new HeldDial(executor);
+        var reactor = new PrinterReactor(refused, watched, event -> {
+        }, new ConnectionPolicy(3, Duration.ofMillis(1), Duration.ofMillis(5)),
+                executor, threads.listenersOf(machine), backoff);
+        teardown.add(reactor::stop);
+
+        reactor.handleConnectCmd(new ConnectCmd(true));
+
+        assertTrue(watched.gaveUp.await(15, TimeUnit.SECONDS),
+                "the attempts never ran out, so the retry hooks under test never fired. The "
+                        + "aggregate saw " + watched.touches);
+        assertTrue(watched.threadsOf("wantsToBeConnected").stream()
+                        .anyMatch(thread -> !aggregateThread.equals(thread)),
+                "every retry hook still ran on the aggregate's own thread, so the interleaving "
+                        + "this test exists to force did not happen and the assertion below would "
+                        + "prove nothing. The aggregate saw " + watched.touches);
+        assertEquals(Set.of(aggregateThread), Set.copyOf(watched.threadsOf("onOffline", "onGaveUp")),
+                "a retry hook may run on the backoff scheduler, but what it does to the aggregate "
+                        + "may not; these did: " + watched.touches);
+    }
+
+    /**
+     * A dial that always refuses, and from the second attempt on holds the thread that resubscribed
+     * it until the aggregate's own thread has drained that refusal - see the test that uses it.
+     *
+     * <p>The barrier is a task of the test's own on the aggregate's scheduler, not a sleep: the
+     * refusal was handed to that scheduler before this callback ran, and the scheduler is
+     * single-threaded and FIFO, so a marker queued now cannot run before it.
+     */
+    private static final class HeldDial extends TerminalManager {
+
+        private final Scheduler aggregate;
+        private final AtomicInteger attempts = new AtomicInteger();
+
+        private HeldDial(Scheduler aggregate) {
+            super(new ConnectionDetails("localhost", 1));
+            this.aggregate = aggregate;
+        }
+
+        @Override
+        public Mono<HostTerminal> connect() {
+            return Mono.<HostTerminal>error(() -> new ConnectException("Connection refused"))
+                    .doFinally(signal -> {
+                        if (attempts.incrementAndGet() > 1) {
+                            holdUntilTheAggregateHasCaughtUp();
+                        }
+                    });
+        }
+
+        private void holdUntilTheAggregateHasCaughtUp() {
+            var drained = new CountDownLatch(1);
+            try {
+                aggregate.schedule(drained::countDown);
+            } catch (RejectedExecutionException alreadyGone) {
+                return;
+            }
+            park(drained);
+        }
     }
 
     /**
@@ -570,73 +676,97 @@ class PrinterReactorThreadingTest {
     }
 
     /**
-     * An aggregate that records which thread touched it. Every public mutator is overridden, plus
-     * {@code wantsToBeConnected()} - the one read {@code connect()} makes before it decides to dial,
-     * and therefore half of the same check-then-act. The three reads deliberately answered from the
-     * caller's thread ({@code blocksInFlight}, {@code linked}, {@code snapshot}) are <em>not</em>
-     * overridden, so recording one would be a failure rather than noise.
+     * An aggregate that records which thread touched it, and <em>which call</em> did - because the
+     * two halves are held to different standards. Every public mutator is overridden, plus
+     * {@code wantsToBeConnected()}, the one read {@code connect()} and the retry's own filter make
+     * before deciding to dial. The reads deliberately answered from the caller's thread
+     * ({@code blocksInFlight}, {@code linked}, {@code snapshot}) are <em>not</em> overridden, so
+     * recording one would be a failure rather than noise.
      */
     private static class Watched extends PrinterState {
 
-        private final List<String> touchedBy = new CopyOnWriteArrayList<>();
-        private final CountDownLatch touches;
+        /** One call into the aggregate: what was called, and the thread that called it. */
+        private record Touch(String what, String thread) {
+
+            @Override
+            public String toString() {
+                return what + " on " + thread;
+            }
+        }
+
+        private final List<Touch> touches = new CopyOnWriteArrayList<>();
+        private final CountDownLatch counted;
         private final CountDownLatch gaveUp = new CountDownLatch(1);
 
         private Watched(UUID id, int expected) {
             super(id);
-            this.touches = new CountDownLatch(expected);
+            this.counted = new CountDownLatch(expected);
         }
 
-        private void touched() {
-            touchedBy.add(Thread.currentThread().getName());
-            touches.countDown();
+        private void touched(String what) {
+            touches.add(new Touch(what, Thread.currentThread().getName()));
+            counted.countDown();
+        }
+
+        /** Every thread that touched the aggregate, in the order the touches happened. */
+        private List<String> threads() {
+            return touches.stream().map(Touch::thread).toList();
+        }
+
+        /** The same, for named calls only - how a test holds a mutation to a stricter rule than a read. */
+        private List<String> threadsOf(String... what) {
+            var wanted = Set.of(what);
+            return touches.stream()
+                    .filter(touch -> wanted.contains(touch.what()))
+                    .map(Touch::thread)
+                    .toList();
         }
 
         @Override
         public void handle(ConnectCmd cmd) {
-            touched();
+            touched("handle(ConnectCmd)");
             super.handle(cmd);
         }
 
         @Override
         public void declared(MachineSpec spec) {
-            touched();
+            touched("declared");
             super.declared(spec);
         }
 
         @Override
         public boolean wantsToBeConnected() {
-            touched();
+            touched("wantsToBeConnected");
             return super.wantsToBeConnected();
         }
 
         @Override
         public void onEvent(Object event) {
-            touched();
+            touched("onEvent");
             super.onEvent(event);
         }
 
         @Override
         public void onCommand(GRq<?> command) {
-            touched();
+            touched("onCommand");
             super.onCommand(command);
         }
 
         @Override
         public void onOnline(GSender sender) {
-            touched();
+            touched("onOnline");
             super.onOnline(sender);
         }
 
         @Override
         public void onOffline(String why) {
-            touched();
+            touched("onOffline");
             super.onOffline(why);
         }
 
         @Override
         public void onGaveUp(String why) {
-            touched();
+            touched("onGaveUp");
             super.onGaveUp(why);
             gaveUp.countDown();
         }

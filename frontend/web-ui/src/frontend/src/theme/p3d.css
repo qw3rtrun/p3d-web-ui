@@ -601,13 +601,46 @@ code { color: var(--p3d-ink-2); font-size: 12px; }
 .print-row { display: flex; align-items: center; gap: 8px; }
 .print-row .pct { font-size: 16px; min-width: 48px; }
 
-/* A control row: reading | target input + slider | presets. */
-.ctl-row { display: grid; grid-template-columns: 128px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 6px 0; border-top: 1px solid var(--p3d-border); }
+/* A control row: reading | number box | track | presets | off.
+   Every column but the track is a fixed width, so the tracks of the rows stacked in one panel start
+   and end at the same x whatever their preset labels say - an `auto` presets column used to give
+   each row its own track length. */
+.ctl-row { display: grid; grid-template-columns: 168px 56px minmax(0, 1fr) 186px 34px; gap: 8px; align-items: center; padding: 6px 0; border-top: 1px solid var(--p3d-border); }
 .panel-head + .ctl-row { border-top: 0; }
-.ctl-slider { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.ctl-slider .form-control { width: 64px; flex: none; }
-.ctl-slider .form-range { flex: 1; min-width: 60px; }
-@media (max-width: 575.98px) { .ctl-row { grid-template-columns: 1fr; } }
+.ctl-row .lbl { display: flex; align-items: center; gap: 5px; }
+.ctl-state { margin-left: auto; }
+.ctl-row .value.t-ok { color: var(--p3d-ok); } .ctl-row .value.t-warn { color: var(--p3d-warn); }
+.ctl-power { font-family: var(--p3d-mono); letter-spacing: 0; color: var(--p3d-ink-3); }
+.ctl-row .form-control { width: 56px; text-align: right; }
+/* The track draws the reading: solid to the current value, faint on to the target; the thumb is the
+   target. The rail is inset by half a thumb so a percentage of it lands under the thumb's centre. */
+.ctl-track { position: relative; height: 22px; min-width: 60px; --accent: var(--p3d-brand); }
+.ctl-track.t-hotend { --accent: var(--p3d-hotend); } .ctl-track.t-bed { --accent: var(--p3d-bed); } .ctl-track.t-fan { --accent: var(--p3d-fan); }
+.ctl-track .rail { position: absolute; left: 7px; right: 7px; top: 9px; height: 4px; border-radius: 2px; background: var(--p3d-border); }
+.ctl-track .fill { position: absolute; left: 0; top: 0; height: 100%; max-width: 100%; border-radius: 2px; background: var(--accent); }
+.ctl-track .fill.to-target { opacity: .3; }
+.ctl-track .tick { position: absolute; top: 8px; width: 1px; height: 5px; margin-left: -1px; background: var(--p3d-ink-3); }
+.ctl-range { position: absolute; inset: 0; width: 100%; height: 22px; margin: 0; padding: 0; background: transparent; -webkit-appearance: none; appearance: none; cursor: pointer; }
+.ctl-range:disabled { cursor: default; }
+.ctl-range:focus-visible { box-shadow: none !important; }
+.ctl-range::-webkit-slider-runnable-track { height: 22px; background: transparent; border: 0; }
+.ctl-range::-moz-range-track { height: 22px; background: transparent; border: 0; }
+.ctl-range::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; box-sizing: border-box; width: 14px; height: 14px; margin-top: 4px; border-radius: 50%; background: var(--p3d-surface); border: 3px solid var(--accent); }
+.ctl-range::-moz-range-thumb { box-sizing: border-box; width: 14px; height: 14px; border-radius: 50%; background: var(--p3d-surface); border: 3px solid var(--accent); }
+.ctl-track.idle .ctl-range::-webkit-slider-thumb, .ctl-range:disabled::-webkit-slider-thumb { border: 2px solid var(--p3d-border-control); }
+.ctl-track.idle .ctl-range::-moz-range-thumb, .ctl-range:disabled::-moz-range-thumb { border: 2px solid var(--p3d-border-control); }
+.ctl-range:focus-visible::-webkit-slider-thumb { box-shadow: var(--p3d-focus); }
+.ctl-range:focus-visible::-moz-range-thumb { box-shadow: var(--p3d-focus); }
+/* Presets share one width, however many a row has; the active one is marked like a selected row. */
+.ctl-presets > .btn { flex: 1 1 0; min-width: 0; padding-left: 0; padding-right: 0; white-space: nowrap; }
+.ctl-presets > .btn.active { background: var(--p3d-selected); border-color: var(--p3d-brand); color: var(--p3d-ink); z-index: 1; }
+.ctl-off.btn { padding-left: 0; padding-right: 0; color: var(--p3d-err); }
+@media (max-width: 575.98px) {
+    .ctl-row { grid-template-columns: 56px minmax(0, 1fr) 34px; }
+    .ctl-row .readout { grid-column: 1 / -1; }
+    .ctl-track { grid-column: 2 / -1; }
+    .ctl-presets { grid-column: 1 / 3; }
+}
 
 /* Motion: position strip, then a jog cross, Z column and options. */
 .position { display: flex; align-items: center; gap: 16px; padding: 4px 0 8px; border-bottom: 1px solid var(--p3d-border); margin-bottom: 8px; }
@@ -616,7 +649,6 @@ code { color: var(--p3d-ink-2); font-size: 12px; }
 .jog .btn, .jog-z .btn { padding-left: 0; padding-right: 0; }
 .jog-z { display: grid; grid-template-rows: 1fr 1fr; gap: 4px; width: 44px; align-self: stretch; }
 .motion-opts { display: flex; flex-direction: column; gap: 8px; }
-.ctl-spacer { width: 64px; flex: none; }
 
 /* Firmware tab: capabilities as a dense grid of name + yes/no. */
 .caps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0 12px; }

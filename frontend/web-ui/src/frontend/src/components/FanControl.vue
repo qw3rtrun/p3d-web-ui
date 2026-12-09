@@ -38,6 +38,13 @@ watch(() => props.speed, (next) => {
 
 const running = computed(() => (props.speed ?? 0) > 0)
 
+// Three slots like the heaters' three materials, so the preset columns line up row to row.
+const PRESETS = [25, 50, 100]
+
+// No reading to draw, so the track fills to what was requested.
+const requestedWidth = computed(() => `${toPercent(props.speed)}%`)
+const requestedPercent = computed(() => toPercent(props.speed))
+
 function apply(value: number) {
     const clamped = Math.min(Math.max(Math.round(value), 0), 100)
     percent.value = clamped
@@ -50,22 +57,40 @@ function apply(value: number) {
 <template>
   <div class="ctl-row">
     <div class="readout">
-      <span class="lbl"><span class="marker t-fan"></span>Part fan</span>
-      <span class="value">{{ percent }}<span class="unit">%</span><span v-if="running" class="target">requested</span></span>
+      <span class="lbl">
+        <span class="marker t-fan"></span>Part fan
+        <span class="ctl-state">{{ running ? 'Requested' : 'Off' }}</span>
+      </span>
+      <span class="value">{{ requestedPercent }}<span class="unit">%</span></span>
     </div>
 
-    <div class="ctl-slider">
-      <label for="fan-speed" class="visually-hidden">Fan speed</label>
-      <!-- Holds the place of the heaters' target box, so all three sliders start in one column. -->
-      <span class="ctl-spacer" aria-hidden="true"></span>
+    <label for="fan-speed-box" class="visually-hidden">Fan speed, percent</label>
+    <input
+        id="fan-speed-box"
+        v-model.number="percent"
+        type="number"
+        class="form-control form-control-sm"
+        min="0"
+        max="100"
+        :disabled="!canControl"
+        @focus="editing = true"
+        @change="apply(percent)"
+    />
+
+    <div class="ctl-track t-fan" :class="{idle: !running}">
+      <div class="rail" aria-hidden="true">
+        <div class="fill" :style="{width: requestedWidth}"></div>
+        <span v-for="p in PRESETS" :key="p" class="tick" :style="{left: `${p}%`}"></span>
+      </div>
       <input
           id="fan-speed"
           v-model.number="percent"
           type="range"
-          class="form-range"
+          class="ctl-range"
           min="0"
           max="100"
           step="5"
+          aria-label="Fan speed"
           :disabled="!canControl"
           @mousedown="editing = true"
           @touchstart="editing = true"
@@ -73,16 +98,21 @@ function apply(value: number) {
       />
     </div>
 
-    <div class="btn-group btn-group-sm">
-      <button type="button" class="btn btn-outline-secondary"
-              :disabled="!canControl" @click="apply(50)"><span class="num">50%</span>
-      </button>
-      <button type="button" class="btn btn-outline-secondary"
-              :disabled="!canControl" @click="apply(100)">Full
-      </button>
-      <button type="button" class="btn btn-outline-secondary"
-              :disabled="!canControl" @click="apply(0)">Off
-      </button>
+    <div class="btn-group btn-group-sm ctl-presets">
+      <button
+          v-for="p in PRESETS"
+          :key="p"
+          type="button"
+          class="btn btn-outline-secondary"
+          :class="{active: running && requestedPercent === p}"
+          :aria-pressed="running && requestedPercent === p"
+          :disabled="!canControl"
+          @click="apply(p)"
+      ><span class="num">{{ p }}%</span></button>
     </div>
+    <button type="button" class="btn btn-sm btn-outline-secondary ctl-off"
+            :disabled="!canControl" @click="apply(0)">
+      Off
+    </button>
   </div>
 </template>

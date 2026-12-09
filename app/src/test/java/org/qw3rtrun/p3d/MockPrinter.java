@@ -1759,11 +1759,41 @@ public final class MockPrinter implements AutoCloseable {
      *
      * @see #answering
      */
+    /**
+     * The acknowledgement, and the one place this mock states the firmware's own buffer counts.
+     *
+     * <p><strong>{@code B0} while a card print is running, {@code B3} otherwise.</strong> {@code B}
+     * is Marlin's count of <em>free</em> slots in its command buffer - {@code ok_to_send()} prints
+     * {@code BUFSIZE - length} - and during a card print the card reader itself keeps that buffer
+     * full, so every acknowledgement a host earns carries {@code B0}. A mock that always answered
+     * {@code B3} is why issue #194 lived here undetected: the whole SD-print half of
+     * {@code PrintStatusIntegrationTest} passed against a host that, on real firmware, stopped
+     * writing blocks ten seconds into every card print and never started again.
+     *
+     * <p>Measured in the assembled application on 2026-12-09 - {@code :app:bootRun} against MarlinSim
+     * (Marlin bugfix-2.1.x) on {@code localhost:8099}, printing a 2135-byte file of {@code G4 P500}
+     * dwells from the card with {@code HostTerminal#traffic} at {@code DEBUG}:
+     *
+     * <pre>
+     * -&gt; N256 M24*20    &lt;- ok N256 P15 B3     the start itself; the queue is not full yet
+     * -&gt; N257 M27*22    &lt;- ok N257 P15 B0
+     * -&gt; N258 M27*25    &lt;- ok N258 P15 B0
+     * -&gt; N259 M27*24    &lt;- ok N259 P15 B0
+     * </pre>
+     *
+     * and {@code B0} on every acknowledgement after that, for the whole 120 s of the print.
+     *
+     * <p>One deviation, stated rather than smoothed over: this answers {@code B0} from {@code M24}'s
+     * own acknowledgement, where the firmware took about three seconds and two further blocks to fill
+     * its queue. The steady state is what the tests are about, and reaching it one block earlier only
+     * makes them stricter.
+     */
     private String ok() {
         if (!profile.advancedOk()) {
             return "ok";
         }
-        return answering == null ? "ok P15 B3" : "ok N" + answering + " P15 B3";
+        var free = sdPrinting ? "B0" : "B3";
+        return answering == null ? "ok P15 " + free : "ok N" + answering + " P15 " + free;
     }
 
     /**

@@ -77,6 +77,14 @@ class PrintStatusIntegrationTest extends FarmIntegrationTest {
      * stream: position advances across successive polls with no browser action in between, which
      * is the whole claim of the poll existing - a static {@code SdPrinting} once would prove only
      * that {@code M24} itself was answered, which the handshake already covered for a plain M27.
+     *
+     * <p><strong>Five readings and not two</strong>, since issue #194. A printer whose command buffer
+     * is full answers {@code B0}, and the host used to go on writing only for as long as demand
+     * granted <em>before</em> the buffer filled lasted - two readings here, three in the live capture,
+     * and then silence for the rest of the session. The ceiling on that leftover budget is
+     * {@code GSendWindow}'s capacity, four, since every block occupies a window slot and a standing
+     * {@code B0} grants no more; so five is the first threshold a dead session cannot reach, and two
+     * could not tell a healthy poll from a dying one.
      */
     @Test
     void aRunningPrintsPositionAdvancesAcrossSuccessivePolls() {
@@ -87,17 +95,62 @@ class PrintStatusIntegrationTest extends FarmIntegrationTest {
         command(id, "/sd/print", "{\"name\":\"BENCHY.GCO\"}").expectStatus().isOk();
         await("the print to start", () -> printer.sent("M24"));
 
-        await(() -> "at least two distinct SdPrinting readings. Saw "
+        await(() -> "at least five distinct SdPrinting readings. Saw "
                         + events.allOf("SdPrinting"),
-                () -> events.allOf("SdPrinting").size() >= 2);
+                () -> events.allOf("SdPrinting").size() >= 5);
 
         var readings = events.allOf("SdPrinting");
         var first = number(readings.get(0).get("position"));
-        var second = number(readings.get(1).get("position"));
-        assertTrue(second > first,
+        var last = number(readings.get(readings.size() - 1).get("position"));
+        assertTrue(last > first,
                 "a later poll must read further into the file than an earlier one: " + readings);
         assertEquals(1000, number(readings.get(0).get("size")),
                 "the denominator is the file's own size, the same number SdFileOpened named");
+    }
+
+    /**
+     * Issue #194: a machine printing from its card answers every {@code ok} with {@code B0}, and that
+     * must not take the session with it.
+     *
+     * <p>{@code B} is how many slots are free in the firmware's command buffer, and a card print
+     * keeps that buffer full - so the host's own flow control used to close and stay closed, because
+     * {@code B} is revised only by an {@code ok} and an {@code ok} is earned only by writing a block.
+     * The whole machine went unreachable for the rest of the session: no {@code M27}, so the Monitor
+     * tab's progress bar froze at the first reading (0% on a file of any real size), and no
+     * {@code M105}, {@code M25} or {@code M524} either. Only {@code M112} still went out, the
+     * emergency lane being exempt from the window, and the machine looked alive because Marlin's
+     * {@code M155} temperature auto-report is unsolicited firmware output that needs no host block.
+     *
+     * <p>So this asserts the general claim rather than the progress bar's special case: an ordinary
+     * command, posted to an ordinary endpoint, reaches a machine whose buffer is full. It is the
+     * sibling test above that proves the progress figures keep moving.
+     *
+     * <p><strong>Six commands and not one</strong>, for the reason that test states: the host can
+     * write up to {@code GSendWindow}'s four blocks on demand granted before the buffer filled, so a
+     * single {@code M105} would be answered out of a dying session's leftover budget. Each is awaited
+     * before the next is posted, so the fifth and sixth are blocks the host had to earn from a
+     * printer that is still answering {@code B0}.
+     */
+    @Test
+    void aFullPrinterBufferDoesNotWedgeTheSession() {
+        var printer = machine(MockPrinter.marlin()).withFile("BENCHY.GCO", 1000);
+        var id = register("printing with a full buffer", printer);
+        var events = connectAndSettle(id, printer);
+
+        command(id, "/sd/print", "{\"name\":\"BENCHY.GCO\"}").expectStatus().isOk();
+        await("the print to start", () -> printer.sent("M24"));
+        // Not just "M24 was written": the reading proves an ok came back, which is the acknowledgement
+        // that carries the B0 this test is about.
+        events.await("SdPrinting");
+
+        for (int i = 1; i <= 6; i++) {
+            printer.forget();
+            command(id, "/report-temp").expectStatus().isOk();
+            int attempt = i;
+            await(() -> "M105 number " + attempt + " of 6 to reach a machine whose buffer is full."
+                            + " Received " + printer.commands(),
+                    () -> printer.sent("M105"));
+        }
     }
 
     /** {@code M25}, the firmware's own pause - held by the card reader, not by this host. */

@@ -979,6 +979,111 @@ class HostTerminalTest {
                 .verify(TIMEOUT);
     }
 
+    /**
+     * A printer with a full command buffer still gets the next block, and the one after it. {@code B}
+     * is the free space in the firmware's buffer at the moment an {@code ok} was written, and it is
+     * revised by nothing but an {@code ok} - which is earned by nothing but a block. So
+     * {@code B0} with nothing outstanding used to be a closed door: no room to send, and sending is
+     * the only way to be told of room.
+     *
+     * <p>Measured, {@code :app:bootRun} against MarlinSim on 2026-12-09, printing 240 {@code G4 P500}
+     * dwells from the card - the card reader keeps the buffer full for minutes while the host is
+     * otherwise idle, which is the only ordinary state that reaches this:
+     *
+     * <pre>
+     * -&gt; N259 M27*24
+     * &lt;&lt; ok N259 P15 B0     (s=118, r=0 u=0 w=0 n=1/4)
+     *    ... nothing outgoing, ever again
+     * </pre>
+     *
+     * <p>{@code N258} and {@code N259} were both <em>written</em> while the printer's last word was
+     * {@code B0} and both were answered normally, with no {@code Error:} and no {@code Resend:} -
+     * which is what makes one block safe here. They went out only because {@code requestedFromGCode}
+     * still held pre-granted demand; at {@code r=0} the session died in the outbound direction and
+     * stayed dead through the end of the print and 2 min 46 s of idle log after it.
+     */
+    @Test
+    void aPrinterReportingNoFreeBufferStillGetsTheNextBlock() {
+        var out = sendWindow();
+
+        StepVerifier.create(out, 0)
+                .thenRequest(1)
+                .expectNext("N1 M110 N0*124\n")
+                .then(() -> receive("ok"))
+                .thenRequest(10)
+                .expectNext("N1 G1 X1*96\n")
+                .then(() -> receive("ok N1 P15 B0"))
+                .expectNext("N2 G1 X2*96\n")
+                .then(() -> receive("ok N2 P15 B0"))
+                .expectNext("N3 G1 X3*96\n")
+                .thenCancel()
+                .verify(TIMEOUT);
+    }
+
+    /** The floor is one block, not the window's four: at most one block waits in the firmware's
+     * serial receive ring while its command buffer is full, which is the state the capture above
+     * proves is safe. Anything wider is an unmeasured guess about how much ring there is, so the
+     * grants stay {@code [1, 1, 1]} - a {@code B0} is not quietly read as {@code B3}. */
+    @Test
+    void theFloorReleasesOneBlockAndNotTheWholeWindow() {
+        var out = sendWindow();
+
+        StepVerifier.create(out, 0)
+                .thenRequest(1)
+                .expectNext("N1 M110 N0*124\n")
+                .then(() -> receive("ok"))
+                .thenRequest(10)
+                .expectNext("N1 G1 X1*96\n")
+                .then(() -> assertEquals(List.of(1L), pulled))
+                .then(() -> receive("ok N1 P15 B0"))
+                .expectNext("N2 G1 X2*96\n")
+                .then(() -> assertEquals(List.of(1L, 1L), pulled,
+                        "one block released, not the four the window could hold"))
+                .then(() -> receive("ok N2 P15 B0"))
+                .expectNext("N3 G1 X3*96\n")
+                .then(() -> assertEquals(List.of(1L, 1L, 1L), pulled))
+                .thenCancel()
+                .verify(TIMEOUT);
+    }
+
+    /**
+     * The send window is still a hard bound, and the floor does not reach it: a block the host could
+     * not <em>replay</em> is not even pulled, or a later {@code Resend:} has nothing to answer with.
+     *
+     * <p>Staged out of the printer's own words, the way {@code HostTerminalEmergencyTest} stages a
+     * starved window: {@code B8} credits eight slots so the window's own capacity of four binds, four
+     * blocks go out and nothing comes back. Then {@code ok N99 P15 B0} - an acknowledgement for a
+     * block this window never held, which {@code anOkNamingABlockTheWindowNeverSentReleasesNothing}
+     * pins as releasing nothing - moves the printer's count to zero while leaving all four
+     * outstanding, and a {@code busy:} zeroes {@code sentWithoutAck} without touching the window. That
+     * is the floor's guard exactly satisfied and the window term at zero, and nothing may move.
+     *
+     * <p>Asserted as demand rather than as values, because a fix that floored the whole {@code min}
+     * would fail here on the pull and not on the write: the command would come off the source,
+     * {@code GSendWindow.send} would refuse it, and it would sit in {@code pending} with no term that
+     * can ever release it.
+     */
+    @Test
+    void theSendWindowTermIsNotFlooredBecauseAnUnreplayableBlockMayNotBeWritten() {
+        var out = sendWindow();
+
+        StepVerifier.create(out, 0)
+                .thenRequest(1)
+                .expectNext("N1 M110 N0*124\n")
+                .then(() -> receive("ok P15 B8"))
+                .thenRequest(20)
+                .expectNext("N1 G1 X1*96\n", "N2 G1 X2*96\n", "N3 G1 X3*96\n", "N4 G1 X4*96\n")
+                .then(() -> receive("ok N99 P15 B0"))
+                .then(() -> receive("busy: paused for user"))
+                .thenRequest(10)
+                .expectNoEvent(Duration.ofMillis(50))
+                .thenCancel()
+                .verify(TIMEOUT);
+
+        assertEquals(List.of(4L), pulled,
+                "the window is full, so nothing more may be pulled however much room the printer has");
+    }
+
     /** Block 1 was already acknowledged and is gone, so a {@code Resend: 1} is a drift a replay
      * cannot repair - the session is restarted instead: {@code M110} zeroes the firmware's counter,
      * numbering resumes at {@code N1}, and the blocks still held are abandoned. */

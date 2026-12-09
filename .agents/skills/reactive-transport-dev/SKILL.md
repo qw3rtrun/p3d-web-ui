@@ -44,8 +44,10 @@ buffer, and what the host can still replay:
 
 ```
 min(subscriptionRequested,
-    blockQueue        - sentWithoutAck   - requestedFromGCode - awaitingFrame,
+    max(blockQueue    - sentWithoutAck   - requestedFromGCode - awaitingFrame, floor),
     window.capacity   - window.inFlight  - requestedFromGCode - awaitingFrame)
+
+floor = 1 while sentWithoutAck, requestedFromGCode and awaitingFrame are all zero; 0 otherwise
 ```
 
 and every counter but the window's own is a `Requested`: atomic, saturating at `Long.MAX_VALUE` for
@@ -69,9 +71,48 @@ command it answers. A count that went negative would read as *extra* room and se
 the printer's buffer for the rest of the session. Marlin answers an overrun by dropping the
 overflow in silence.
 
+**The printer's term is floored at one block, and only that term.** `B` is revised by an `ok` and an
+`ok` is earned by a block, so a term reading zero with nothing in flight and nothing spoken for is a
+door the host shut on itself: nothing goes out, so no `ok` comes back, so no fresher `B` is ever
+reported, and neither of the other two terms reopens it - with nothing outstanding both are wide
+open. That is what the guard on the floor says: it applies only while `sentWithoutAck`,
+`requestedFromGCode` and `awaitingFrame` are all zero. A buffer full of *this host's* blocks has
+`sentWithoutAck` above zero, so the floor never fires there and the printer's count stands
+unchanged; it fires only into a buffer filled by something else - the card reader, which
+acknowledges nothing to this host, so no `ok` is coming unless the host writes one more block.
+
+**The other two terms are not floored, for two different reasons.** The window's is what the host
+could still *replay*, so a block it could not answer a `Resend:` with must not be written at all - a
+floored `min` there would pull a command that `GSendWindow.send` then refuses, which is the silent
+drop this module exists to stop. The subscriber's is rule 1.1, which has no exemption for a host
+that would rather send.
+
+**The floor is one block and not the window's capacity**, because one block is what was measured.
+Issue #194, `:app:bootRun` against MarlinSim printing 240 `G4 P500` dwells from the card: every `ok`
+came back `B0`, the host wrote `N258` and `N259` anyway on demand granted earlier, and both were
+acknowledged normally with no `Error:` and no `Resend:`. So at most one block waits in the firmware's
+serial receive ring while the command buffer is full, and the capture proves that much safe. How much
+ring there is past that is not measured here, and a wider floor would be an unmeasured guess - a
+`B0` quietly read as `B3` is the overrun the paragraphs above are about. The same capture is what
+makes the closed door worth a floor at all: the session that reached it wrote nothing again for the
+rest of the print and 2 min 46 s of idle observation after it, so this is a permanent stall rather
+than slow recovery.
+
 What a caller may rely on: between two acknowledgements, the number of commands written is never
-more than the last reported block queue, nor more than the window can replay. Nothing wider, and no
-credit invented from a reply.
+more than the last reported block queue or one block, whichever is greater, and never more than the
+window can replay. Nothing wider, and no credit invented from a reply.
+
+Pinned by `HostTerminalTest.aPrinterReportingNoFreeBufferStillGetsTheNextBlock` for the floor,
+`theFloorReleasesOneBlockAndNotTheWholeWindow` for its width - one grant per `B0` acknowledgement and
+not the four the window could hold - and
+`theSendWindowTermIsNotFlooredBecauseAnUnreplayableBlockMayNotBeWritten` for the bound the floor may
+not reach past, staged out of the printer's own words: `B8`, four blocks outstanding, then a stray
+`ok N99 P15 B0` to take the printer's count to zero without releasing any of them and a `busy:` to
+zero `sentWithoutAck` without touching the window. Measured live by `probeBlockQueueFloor`
+(issue #194): during a card print 20 of 20 `M27` polls reach the wire with the floor, 3 of 20 and then
+nothing without it. That probe's first phase is the control that explains why no earlier probe met
+this - a host pacing itself off `B` cannot drive `B` to zero, so twelve dwells from this host alone
+never see a `B` below 1, with or without the floor.
 
 ### An emergency stop is not in the window at all
 
@@ -82,7 +123,9 @@ its next block exactly where it would have.
 
 **Why it cannot be a priority.** Both terms `canProcess()` is bounded by - the printer's block queue
 and the window - count a G-code command stream that a wedged firmware is by definition not
-advancing, so they are zero precisely when a stop matters. With them at zero `processRequest` never
+advancing, so they are zero precisely when a stop matters - and the floor above does not reopen
+them, because it is guarded on nothing being outstanding and a wedged firmware is wedged on blocks it
+has not acknowledged. With them at zero `processRequest` never
 calls `subscription.request(n)` again, so `PublisherQueue` is never asked for a value and never
 resolves anything in `EMERGENCY`'s favour: the item sits un-pulled behind a printer that has stopped
 talking. Measured at the `:app` level with a `MockPrinter` holding acknowledgements from block 5, and

@@ -1170,15 +1170,40 @@ public class HostTerminal {
          * sequence yet for a block to take a place in - see {@link #opening}), or while a binary
          * packet is parked (the firmware is reading packets, so an ASCII block pulled now would be
          * swallowed as packet bytes - see {@link #writeRaw}).
+         *
+         * <p><strong>The printer's term alone is floored at one block</strong> when nothing is
+         * outstanding and nothing is spoken for, because {@code B} is revised by an {@code ok} and an
+         * {@code ok} is earned by a block: no permission with nothing in flight is a closed door the
+         * host has shut on itself, and no other term reopens it. That is the same principle
+         * {@link #backpressure}'s initialiser already applies to the start of a session, continuing to
+         * hold once a real {@code B0} has landed. The other two terms are <em>not</em> floored: the
+         * window's is what the host could still replay, so a block it could not answer a
+         * {@code Resend:} with may not be written at all (a floored {@code min} would pull a command
+         * {@link GSendWindow#send} then refuses), and rule 1.1 has no exemption for the subscriber's
+         * demand.
+         *
+         * <p>Measured, {@code :app:bootRun} against MarlinSim (Marlin bugfix-2.1.x) on 2026-12-09,
+         * printing 240 {@code G4 P500} dwells from the card - the one ordinary state in which the
+         * firmware's buffer stays full for minutes while the host is otherwise idle. Every {@code ok}
+         * came back {@code B0}; the host wrote {@code N258} and {@code N259} anyway on demand granted
+         * earlier, and <em>both were acknowledged normally</em>, with no {@code Error:} and no
+         * {@code Resend:} - which is what makes one block at {@code B0} safe, and one and no more,
+         * since a wider floor is an unmeasured guess about the serial receive ring. When that
+         * pre-granted demand ran out the session wrote nothing again: not slow recovery but permanent,
+         * outliving the print by 2 min 46 s of observation on an idle machine.
          */
         long canProcess() {
             if (!replaying.isEmpty() || opening != null || !rawPackets.isEmpty()) {
                 return 0;
             }
             long spokenFor = requestedFromGCode.get() + awaitingFrame.get();
+            long outstanding = sentWithoutAck.get();
+            long printerRoom = backpressure.getBlockQueue() - outstanding - spokenFor;
+            if (printerRoom <= 0 && outstanding == 0 && spokenFor == 0) {
+                printerRoom = 1;
+            }
             return min(subscriptionRequested.get(),
-                    min(backpressure.getBlockQueue() - sentWithoutAck.get() - spokenFor,
-                            window.getCapacity() - window.getInFlight() - spokenFor));
+                    min(printerRoom, window.getCapacity() - window.getInFlight() - spokenFor));
         }
 
         /**

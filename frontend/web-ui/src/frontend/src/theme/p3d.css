@@ -643,13 +643,23 @@ code { color: var(--p3d-ink-2); font-size: 12px; }
     .ctl-presets { grid-column: 1 / 3; }
 }
 
-/* Motion: position strip, then a jog cross, Z column and options. */
-.position { display: flex; align-items: center; gap: 16px; padding: 4px 0 8px; border-bottom: 1px solid var(--p3d-border); margin-bottom: 8px; }
-.motion-grid { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start; }
-.jog { display: grid; grid-template-columns: repeat(3, 44px); gap: 4px; }
-.jog .btn, .jog-z .btn { padding-left: 0; padding-right: 0; }
-.jog-z { display: grid; grid-template-rows: 1fr 1fr; gap: 4px; width: 44px; align-self: stretch; }
-.motion-opts { display: flex; flex-direction: column; gap: 8px; }
+/* Motion, one row: position | XY pad + Z column | step and home. Wraps on a narrow panel. */
+.motion { display: flex; align-items: flex-start; gap: 24px; flex-wrap: wrap; padding-top: 8px; border-top: 1px solid var(--p3d-border); }
+.motion-position { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; width: 220px; }
+.motion-hint { grid-column: 1 / -1; font-size: 12px; line-height: 16px; color: var(--p3d-ink-3); }
+.motion-jog { display: flex; align-items: flex-start; gap: 12px; }
+.jog-pad { display: grid; grid-template-columns: repeat(3, 44px); grid-auto-rows: 44px; gap: 4px; }
+.jog-z { display: grid; grid-template-rows: repeat(3, 44px); gap: 4px; width: 44px; }
+.jog-e { display: grid; grid-template-rows: repeat(2, 44px); gap: 4px; width: 44px; }
+/* A square key: the direction drawn, and what one press does printed under it. */
+.jog-btn.btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; padding: 0; width: 44px; height: 44px; }
+.jog-btn svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.jog-label { font-family: var(--p3d-mono); font-size: 10px; line-height: 12px; color: var(--p3d-ink-3); white-space: nowrap; }
+.jog-btn.btn-outline-primary .jog-label { color: inherit; }
+.jog-btn:hover .jog-label { color: inherit; }
+.motion-opts { display: flex; flex-direction: column; gap: 10px; }
+.motion-steps > .btn { min-width: 44px; }
+.motion-steps > .btn.active { background: var(--p3d-selected); border-color: var(--p3d-brand); color: var(--p3d-ink); z-index: 1; }
 
 /* Firmware tab: capabilities as a dense grid of name + yes/no. */
 .caps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0 12px; }

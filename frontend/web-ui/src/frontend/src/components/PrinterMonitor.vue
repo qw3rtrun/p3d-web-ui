@@ -220,7 +220,7 @@ const home = (axes: { x?: boolean; y?: boolean; z?: boolean }) =>
         await api.requestPosition()
     })
 
-const jog = (move: { x?: number; y?: number; z?: number; feedRate: number }) =>
+const jog = (move: { x?: number; y?: number; z?: number; e?: number; feedRate: number }) =>
     guarded(async () => {
         await api.move({...move, relative: true})
         await api.requestPosition()
@@ -384,13 +384,16 @@ onUnmounted(() => {
       <section class="panel">
         <div class="panel-head">
           <h4 class="card-title">Motion</h4>
+          <button type="button" class="btn btn-sm btn-ghost ms-auto"
+                  :disabled="!controlsEnabled" @click="readPosition()">
+            Read position
+          </button>
         </div>
         <MotionControl
             :position="position"
             :can-control="controlsEnabled"
             @home="home"
             @jog="jog"
-            @read-position="readPosition"
         />
       </section>
     </div>

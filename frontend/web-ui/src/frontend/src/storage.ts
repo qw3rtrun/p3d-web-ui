@@ -1,8 +1,8 @@
 import type {GcodeFile, SdFile} from './api/types'
 
 /**
- * Which of the server's files are also on a machine's card, and which of the card's files the server
- * has never heard of.
+ * Which of the server's files are also on a machine's card, which of the card's files the server
+ * has never heard of, and which stored file a running print is reading.
  *
  * A pure function in a module rather than a computed in `StorageTab.vue`, for the same reason
  * `format.ts` is one: a wrong match looks exactly as plausible as a right one, and the only way to
@@ -50,6 +50,28 @@ function named(cardName: string, candidate: string | null): boolean {
 /** Whether this card entry and this stored file are the same file - see the module doc. */
 export function sameFile(stored: GcodeFile, card: SdFile): boolean {
     return !!card.name && (named(card.name, stored.name) || named(card.name, stored.shortName))
+}
+
+/**
+ * The stored file a running print's card name refers to, or null when the server holds no such file.
+ *
+ * The same rule as {@link sameFile} against one name instead of a listing - `SdCurrentFile` carries
+ * the card's spelling and nothing else, so `shortName` has to be tried: measured against MarlinSim
+ * on 2026-12-10, a file written as `cur.gco` answers `Current file: CUR.GCO`, and that build reports
+ * `Cap:LFN_WRITE:0`, so the name a print reports is almost never the `name` this farm uploaded.
+ *
+ * Null for a null or empty `cardName` - a print whose name has not arrived yet (it lags the first
+ * `SdPrinting` by up to one poll) or has gone, which is not a file nothing matches. **No match is
+ * ordinary**, not an error: a print started from the printer's own screen names a file the server
+ * never held. The first match wins, as in {@link groupStorage} - two uploads of one name can only
+ * ever be one file on the card.
+ */
+export function printingFile(stored: readonly GcodeFile[],
+                             cardName: string | null): GcodeFile | null {
+    if (!cardName) {
+        return null
+    }
+    return stored.find(file => named(cardName, file.name) || named(cardName, file.shortName)) ?? null
 }
 
 /**

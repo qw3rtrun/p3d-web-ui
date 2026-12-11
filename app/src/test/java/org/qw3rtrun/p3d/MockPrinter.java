@@ -547,6 +547,50 @@ public final class MockPrinter implements AutoCloseable {
      */
     private final AtomicInteger printPosition = new AtomicInteger();
 
+    /**
+     * Whether {@code M25} has held the print. <strong>Separate from {@link #sdPrinting}, which is
+     * the correction issue #201 brought</strong>: this used to clear {@code sdPrinting}, so a paused
+     * print answered {@code Not SD printing} here and agreed with a belief the firmware does not
+     * hold.
+     *
+     * <p>MEASURED by {@code SdCurrentFileProbe} against MarlinSim bugfix-2.1.x on 2026-12-10,
+     * {@code pause} mode - a running print paused mid-file, then asked five times over seven
+     * seconds:
+     *
+     * <pre>
+     * &gt;&gt; N30 M25*39     &lt;&lt; //action:notification Print Paused
+     *                   &lt;&lt; //action:pause
+     * &gt;&gt; N31 M27*36     &lt;&lt; SD printing byte 164/269
+     * &gt;&gt; N33 M27*38     &lt;&lt; SD printing byte 164/269
+     * &gt;&gt; N35 M27*32     &lt;&lt; SD printing byte 164/269      (x5, position frozen)
+     * &gt;&gt; N32 M27 C*68   &lt;&lt; Current file: CUR.GCO         (named throughout)
+     * &gt;&gt; N41 M24*32     &lt;&lt; //action:resume
+     * &gt;&gt; N42 M27*32     &lt;&lt; SD printing byte 250/269      (moving again)
+     * </pre>
+     *
+     * So a pause is <em>indistinguishable from a running print</em> on {@code M27} except that the
+     * position stops moving, which is what {@code PrinterState.isSdPrinting()}'s javadoc already
+     * said and what the Monitor tab's hide-when-idle rule depends on: an operator who opens the page
+     * on a paused print still gets the island, and with it Resume. A mock that modelled a pause as
+     * idle would have let that rule ship broken.
+     *
+     * <p>Not reproduced here: the {@code //action:} pair above. {@code :gcode} has no typed reply for
+     * either, so they would reach the stream as untyped action lines and no test could key on them.
+     * Noted because they are the honest signal a future "this print is paused" badge should use.
+     */
+    private volatile boolean sdPaused;
+
+    /**
+     * A card's own spelling of a filename - upper case, which is DOS 8.3 convention and what this
+     * firmware reports back whatever case it was written in ({@code cur.gco} written, {@code
+     * CUR.GCO} named). Not a shortener: {@code M28} on a name too long for 8.3 is refused outright
+     * on this build ({@code open failed, File: currentfile.gcode.}, measured 2026-12-10), so no file
+     * the mock can hold ever needs truncating.
+     */
+    private static String dosName(String name) {
+        return name.toUpperCase(java.util.Locale.ROOT);
+    }
+
     // ------------------------------------------------- the binary protocol, measured 2026-11-16
 
     /**
@@ -1476,6 +1520,7 @@ public final class MockPrinter implements AutoCloseable {
                     selectedFile = name;
                     selectedSize = size;
                     sdPrinting = false;
+                    sdPaused = false;
                     printPosition.set(0);
                 } else {
                     lines.add("open failed, File: " + name + ".");
@@ -1625,12 +1670,33 @@ public final class MockPrinter implements AutoCloseable {
             // instant M24 has run (not "not printing", which a select-only read already measures
             // differently - see M23 above), advancing on each ask rather than on a clock, since a
             // test drives this by asking again, not by waiting.
+            //
+            // The `C` form is a DIFFERENT ANSWER, not an extra field, and that is the whole reason
+            // issue #201 needs two blocks. MEASURED by SdCurrentFileProbe against MarlinSim
+            // bugfix-2.1.x on 2026-12-10, `midprint` mode, a 269-byte file:
+            //
+            //   >> N27 M27 C*64   << Current file: CUR.GCO        (selected, M24 not yet sent)
+            //   >> N28 M27*44     << SD printing byte 0/269
+            //   >> N31 M27 C*71   << Current file: CUR.GCO        (printing)
+            //   >> N32 M27*39     << SD printing byte 141/269
+            //
+            // One line, never a position, and the name is the DOS 8.3 UPPER-CASE spelling of a file
+            // written as `cur.gco` - this build reports Cap:LFN_WRITE:0 and Cap:LONG_FILENAME:0, so
+            // dosName() upper-cases rather than inventing a long name the firmware cannot hold.
+            // `(no file)` once nothing is open: measured after the file hit EOF and after M524.
             case "M27" -> {
                 if (!profile.sdCard()) {
                     lines.add("echo:No SD card");
+                } else if (argument(command).indexOf('C') >= 0) {
+                    // Deliberately NOT gated on sdPrinting: a file merely selected is named too.
+                    lines.add("Current file: "
+                            + (selectedFile == null ? "(no file)" : dosName(selectedFile)));
                 } else if (sdPrinting && selectedFile != null) {
                     var step = Math.max(1, selectedSize / 5);
-                    var at = printPosition.updateAndGet(p -> Math.min(selectedSize, p + step));
+                    // A paused print holds its position and keeps reporting it - see sdPaused.
+                    var at = sdPaused
+                            ? printPosition.get()
+                            : printPosition.updateAndGet(p -> Math.min(selectedSize, p + step));
                     lines.add("SD printing byte " + at + "/" + selectedSize);
                 } else {
                     lines.add("Not SD printing");
@@ -1644,15 +1710,17 @@ public final class MockPrinter implements AutoCloseable {
             case "M24" -> {
                 if (selectedFile != null) {
                     sdPrinting = true;
+                    sdPaused = false;
                 }
                 lines.add(ok());
             }
             case "M25" -> {
-                sdPrinting = false;
+                sdPaused = true;
                 lines.add(ok());
             }
             case "M524" -> {
                 sdPrinting = false;
+                sdPaused = false;
                 selectedFile = null;
                 lines.add(ok());
             }

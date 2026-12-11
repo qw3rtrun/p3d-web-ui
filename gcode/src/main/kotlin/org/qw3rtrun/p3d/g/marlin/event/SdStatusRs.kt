@@ -29,6 +29,11 @@ interface SdStatusRs<D : SdStatusRs<D>> : SdCardRs<D>
  * unlikely but the type should not be the thing that decides. Spec 9: a digit run too wide even for
  * `Long` is malformed input off the wire, not a crash, so it does not match.
  *
+ * Marlin answers this for a **paused** print too, with the position frozen, so the absence of this
+ * reply does not mean "paused": after `M25`, five `M27`s over 7 s all read
+ * `SD printing byte 164/269`, and `M24` moved it on to `250/269` (`SdCurrentFileProbe` against
+ * MarlinSim `Marlin bugfix-2.1.x`, `localhost:8099`, 2026-12-10).
+ *
  * ```
  * SdPrinting.decode("SD printing byte 1234/56789")   // SdPrinting(1234, 56789)
  * ```
@@ -86,16 +91,35 @@ object SdNotPrinting : SdStatusRs<SdNotPrinting>, GRsDecoder<SdNotPrinting> {
 /**
  * `Current file: <name>` - `M27 C`'s answer, naming the file the card is positioned on.
  *
- * `M27` says how far through the machine is; `M27 C` says what it is reading. The firmware writes
- * `(no file)` when there is none selected, and [file] is null for that rather than the literal
- * text, so a caller branches on absence instead of comparing against a sentinel string.
+ * `M27` says how far through the machine is; `M27 C` says what it is reading, and **never both** -
+ * this reply carries no byte position, so a host wanting progress and a name sends two blocks:
  *
- * Captured live from MarlinSim (bugfix-2.1.x) with an empty card, which is the `(no file)` half;
- * the named half is the same line with a filename in place of that text.
+ * ```
+ * >> N27 M27 C*64   << Current file: CUR.GCO
+ * >> N28 M27*44     << SD printing byte 0/269
+ * ```
+ *
+ * The name is the **card's** spelling and not the host's: `M28 cur.gco` and `M23 cur.gco` echo the
+ * lower case back (`echo:Now fresh file: cur.gco`), while `M27 C` answers `CUR.GCO`. This build
+ * reports `Cap:LFN_WRITE:0` and refuses `M28 currentfile.gcode` outright, so a long name never
+ * reaches the card at all - a host matching its own record must try the DOS 8.3 name too.
+ *
+ * [file] is null for the firmware's `(no file)`, so a caller branches on absence rather than on a
+ * sentinel string. That one answer covers nothing selected, a select the card refused
+ * (`M23 nosuch.gco`), a finished print and an aborted one alike: this reply does not tell them
+ * apart. A file merely selected, and a paused one, are both named.
+ *
+ * **At the end of a print this can lead plain `M27` by one round trip**: `SD printing byte 250/269`
+ * and then, one block later, `Current file: (no file)` - the file handle closes at EOF while the
+ * last position reading is still the live one. A host holding both must not read that disagreement
+ * as a fault.
+ *
+ * `SdCurrentFileProbe` against MarlinSim (`Marlin bugfix-2.1.x`, `MACHINE_TYPE:MarlinSim`,
+ * `localhost:8099`), 2026-12-10; the `(no file)` half was also captured on an empty card.
  *
  * ```
  * SdCurrentFile.decode("Current file: (no file)")      // SdCurrentFile(null)
- * SdCurrentFile.decode("Current file: jingle.gco")     // SdCurrentFile("jingle.gco")
+ * SdCurrentFile.decode("Current file: CUR.GCO")        // SdCurrentFile("CUR.GCO")
  * SdCurrentFile(null).encode()                         // "Current file: (no file)"
  * ```
  */

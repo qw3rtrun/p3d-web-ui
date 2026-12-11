@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {flushPromises, mount} from '@vue/test-utils'
-import {groupStorage, sameFile} from './storage'
+import {groupStorage, printingFile, sameFile} from './storage'
 import StorageTab from './components/StorageTab.vue'
 import type {
     EventMessage, FarmRole, FileMetadata, GcodeFile, Preheat, SdFile, SdUploadProgressed,
@@ -147,6 +147,55 @@ describe('groupStorage', () => {
         const shown = [...rows.map(row => row.card).filter(card => card !== null), ...untracked]
         expect(shown).toHaveLength(listing.length)
         expect(new Set(shown.map(card => card.name)).size).toBe(listing.length)
+    })
+})
+
+/**
+ * The same rule against one name instead of a listing - what the Monitor island asks when `M27 C`
+ * says which file is printing. The `shortName` case is the one that matters: measured against
+ * MarlinSim, `cur.gco` is reported `Current file: CUR.GCO`, so a file the farm itself uploaded is
+ * named by the short name and never by the long one.
+ */
+describe('printingFile', () => {
+    it('matches the long name a card with long filenames reports', () => {
+        const file = stored('benchy.gcode')
+
+        expect(printingFile([stored('cube.gcode'), file], 'benchy.gcode')).toBe(file)
+    })
+
+    it('matches on the short name when the long one differs', () => {
+        const file = stored('averylongbenchyname.gcode', 'AVERY~1.GCO')
+
+        expect(printingFile([file], 'AVERY~1.GCO')).toBe(file)
+    })
+
+    it('ignores case, as the card is conventionally upper case', () => {
+        const file = stored('benchy.gcode', 'BENC~1.GCO')
+
+        expect(printingFile([file], 'BENCHY.GCODE')).toBe(file)
+        expect(printingFile([file], 'benc~1.gco')).toBe(file)
+    })
+
+    it('is null for a name nothing stored holds - an ordinary print from the printer\'s screen', () => {
+        expect(printingFile([stored('benchy.gcode')], 'MYSTERY.GCO')).toBeNull()
+    })
+
+    it('is null for no name at all, which is a print whose name has not arrived yet', () => {
+        expect(printingFile([stored('benchy.gcode')], null)).toBeNull()
+        expect(printingFile([stored('benchy.gcode')], '')).toBeNull()
+    })
+
+    it('never matches a file with no short name against no name', () => {
+        // Two absences are not an equality - the guard `named()` already carries, pinned here
+        // because this function is the one that is handed a null.
+        expect(printingFile([stored('benchy.gcode', null)], null)).toBeNull()
+    })
+
+    it('gives the first match, as groupStorage claims the first row', () => {
+        const newer = stored('benchy.gcode', null, 2_000)
+        const older = stored('benchy.gcode', null, 1_000)
+
+        expect(printingFile([newer, older], 'benchy.gcode')).toBe(newer)
     })
 })
 

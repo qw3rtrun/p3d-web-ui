@@ -24,6 +24,7 @@ import org.qw3rtrun.p3d.g.marlin.event.PidTuneResult;
 import org.qw3rtrun.p3d.g.marlin.event.PidTuneStarted;
 import org.qw3rtrun.p3d.g.marlin.event.PositionRs;
 import org.qw3rtrun.p3d.g.marlin.event.SdCardOk;
+import org.qw3rtrun.p3d.g.marlin.event.SdCurrentFile;
 import org.qw3rtrun.p3d.g.marlin.event.SdFile;
 import org.qw3rtrun.p3d.g.marlin.event.SdFileList;
 import org.qw3rtrun.p3d.g.marlin.event.SdFileOpened;
@@ -249,8 +250,9 @@ class EventStreamContractTest {
     }
 
     /**
-     * {@code M27}'s two answers, which are the whole of what the browser knows about a running print
-     * (#147) - the monitor page's progress bar and the dashboard's chip both switch on these strings.
+     * {@code M27}'s two answers about <em>progress</em> (#147) - the monitor page's progress bar and
+     * the dashboard's chip both switch on these strings. What is printing is a third answer, pinned
+     * below: {@code M27 C} names the file and carries no position at all.
      *
      * <p>{@code position} and {@code size} are {@code uint32_t} in the firmware and {@code Long}
      * here, so they reach the browser as JSON numbers a progress bar can divide. {@code
@@ -270,6 +272,43 @@ class EventStreamContractTest {
 
         assertEquals("SdNotPrinting", idle.get("type").asString());
         assertTrue(idle.get("event").isObject(), "an object, not a null or a string");
+    }
+
+    /**
+     * {@code M27 C}'s answer, which is how the monitor page's island says <em>what</em> is printing
+     * (#201). A third answer to {@code M27} and a separate event from the two above: this one
+     * carries a name and never a position, so the browser holds both and reads them together.
+     *
+     * <p>The name is the <strong>card's</strong> DOS 8.3 spelling - {@code cur.gco} is reported
+     * {@code CUR.GCO} on a build reporting {@code Cap:LFN_WRITE:0} - which is why the browser matches
+     * it against {@code GcodeFile.shortName} as well as {@code name} ({@code printingFile} in
+     * {@code src/storage.ts}).
+     */
+    @Test
+    void theCurrentCardFileCarriesItsNameAsTheCardSpellsIt() {
+        var payload = mapper.readTree(streamed(new SdCurrentFile("CUR.GCO")));
+
+        assertEquals("SdCurrentFile", payload.get("type").asString());
+        assertEquals("CUR.GCO", payload.get("event").get("file").asString());
+        assertFalse(payload.get("event").has("position"),
+                "M27 and M27 C are two different answers - this one has no progress in it");
+    }
+
+    /**
+     * The firmware's {@code (no file)}, which has to reach the browser as JSON {@code null} and not
+     * as an absent key: the island distinguishes "no file open" from "not asked yet", and an absent
+     * key would read as the second. One answer covers nothing selected, a refused select, a finished
+     * print and an aborted one alike - the reply does not tell them apart, so neither can the page.
+     */
+    @Test
+    void noFileOnTheCardIsAnExplicitNull() {
+        var payload = mapper.readTree(streamed(new SdCurrentFile(null)));
+
+        assertEquals("SdCurrentFile", payload.get("type").asString());
+        assertTrue(payload.get("event").has("file"),
+                "the key has to be there, or a browser cannot tell '(no file)' from 'not yet asked'");
+        assertTrue(payload.get("event").get("file").isNull(),
+                "null, not an empty string or the sentinel text: " + payload.get("event").get("file"));
     }
 
     // bytesSent/bytesTotal is the exact progress bar - the file's size is known before a line goes

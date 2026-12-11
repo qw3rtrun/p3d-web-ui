@@ -3,6 +3,7 @@ package org.qw3rtrun.p3d.core;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.qw3rtrun.p3d.g.marlin.command.ReportSDPrintStatus;
+import org.qw3rtrun.p3d.g.protocol.GRq;
 import org.springframework.scheduling.annotation.Scheduled;
 
 import java.util.List;
@@ -38,13 +39,51 @@ import java.util.List;
  * reaches {@code PrinterControl.updates(id)} and the farm-wide stream as it arrives. On the wire a
  * pass is indistinguishable from a browser asking once.
  *
+ * <h2>Which file, asked only of a machine that is printing (#201)</h2>
+ * {@code M27 C} is a <em>different answer</em> and not an extra field - one line,
+ * {@code Current file: CUR.GCO}, never a byte position
+ * ({@code :backend:terminal:probeSdCurrentFile}, 2026-12-10, against
+ * {@code FIRMWARE_NAME:Marlin bugfix-2.1.x MACHINE_TYPE:MarlinSim} on {@code localhost:8099}) - so
+ * the name costs a second block. Both go out in <em>one</em> {@code reactor.handle(List)} call,
+ * plain {@code M27} first, so the pair is enqueued together and in order on the machine's own
+ * thread.
+ *
+ * <p><strong>The second block is sent only while {@code reactor.printingFromCard()} is true, and
+ * that condition is the design.</strong> An idle machine answers {@code Current file: (no file)}
+ * for ever - measured with files on the card and nothing selected, and again after an
+ * {@code M524} - so sending both forms every pass would be forty extra blocks every three seconds
+ * and forty extra messages on every open SSE stream, on a mostly-idle farm of forty, to learn
+ * nothing. That is the same cost the three-second period above is chosen against.
+ *
+ * <p><strong>The accepted consequence, and it lands at both ends of a print: the gate follows a
+ * reply, never a command.</strong> {@code PrinterState.isSdPrinting()} is the last thing an
+ * {@code M27} <em>answer</em> said - which is the property that makes the gate work for a print
+ * started from the printer's own screen, since nothing else tells the host about that one - so each
+ * end of a print costs one pass. At the start, pass N learns "printing" and pass N+1 asks the name,
+ * so a browser renders the progress bar with no file beside it for up to one period. At the end,
+ * {@code M524} answers a bare {@code ok} and moves nothing the host knows, so the card still reads
+ * {@code SdPrinting} until the <em>next</em> plain {@code M27} comes back {@code Not SD printing} -
+ * and that pass therefore asks both forms, its {@code M27 C} answered
+ * {@code Current file: (no file)} per the measurement above. Measured in the assembled application
+ * after {@code POST /api-printer/{id}/sd/stop}: the wire reads {@code [M27, M27 C, M27]}, and every
+ * pass after it asks the progress alone. Both lags stay. The trailing block buys an answer the
+ * browser already has an arm for - it maps to a null name, with the island hidden by then - and
+ * suppressing it would mean this poll reading a command's intent instead of a reply's fact, which is
+ * the thing that makes the gate work for the screen-started print above.
+ *
+ * <p>A paused print is neither end and keeps both halves: {@code M27} goes on answering
+ * {@code SD printing byte <frozen>/<size>} and {@code M27 C} goes on naming the file, measured over
+ * five readings in seven seconds.
+ *
  * <h2>Threading, and a pass at forty machines</h2>
  * A {@code @Scheduled} method on a singleton, so a pass runs on a {@code scheduling-} thread and
  * nothing here blocks. Each call it makes is already reached from several threads elsewhere:
  * {@code runtimeOf} is {@code synchronized} around a map lookup, {@code linked()},
- * {@code profile()} and {@code autotuning()} are volatile reads answered from the caller's thread by
+ * {@code profile()}, {@code autotuning()} and {@code printingFromCard()} are volatile reads answered
+ * from the caller's thread by
  * contract, and {@code handle(List)} hops onto the machine's own executor itself. So forty printers
- * cost forty volatile reads and at most forty one-line commands every three seconds, each onto its
+ * cost four volatile reads apiece and at most forty one-line commands every three seconds - eighty
+ * while every one of them is printing - each onto its
  * own machine's queue, with nothing shared but the monitor.
  *
  * <p><strong>The {@code Mono} is subscribed</strong>, which is the whole of why this class has a
@@ -70,7 +109,8 @@ import java.util.List;
  *       real hardware proportionately more.</li>
  * </ul>
  *
- * <p>The status is asked again on the first pass after whichever of the two ends.
+ * <p>Both blocks are skipped together, and the status is asked again on the first pass after
+ * whichever of the two ends.
  *
  * <p>Known costs, named rather than fixed. A machine that <em>does</em> report
  * {@code Cap:AUTOREPORT_SD_STATUS:1} has {@code M27 S3} running and gets this poll as well, so it
@@ -138,7 +178,10 @@ public class SdStatusPoll {
                     || uploads.writing(entry.id()) || reactor.autotuning()) {
                 continue;
             }
-            reactor.handle(List.of(new ReportSDPrintStatus()))
+            var blocks = reactor.printingFromCard()
+                    ? List.<GRq<?>>of(new ReportSDPrintStatus(), new ReportSDPrintStatus(null, true))
+                    : List.<GRq<?>>of(new ReportSDPrintStatus());
+            reactor.handle(blocks)
                     .subscribe(ignored -> {
                     }, cause -> log.debug("the SD status poll of {} ended in {}",
                             entry.id(), cause.toString()));

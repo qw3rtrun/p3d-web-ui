@@ -777,9 +777,17 @@ abstract class FarmIntegrationTest {
      * test whose machine is {@link MockPrinter.Profile#sdCard()} and stays connected long enough for
      * a tick to land - {@code PrintJobIntegrationTest} and {@code TerminalIntegrationTest} are the
      * two measured to need it.
+     *
+     * <p><strong>Both of the poll's blocks</strong> since #201: a pass sends {@code M27} and, while
+     * the machine is printing from its card, {@code M27 C} behind it. Filtering only the first would
+     * leave an exact-list assertion describing a conversation it did not cause the moment a test's
+     * machine happens to be printing - which is {@code PrintJobIntegrationTest}'s case, since a fed
+     * job and a card print can be live on one machine at once.
      */
     protected static List<String> withoutSdStatusPoll(MockPrinter printer) {
-        return printer.commands().stream().filter(c -> !c.equals("M27")).toList();
+        return printer.commands().stream()
+                .filter(c -> !c.equals("M27") && !c.equals("M27 C"))
+                .toList();
     }
 
     /**

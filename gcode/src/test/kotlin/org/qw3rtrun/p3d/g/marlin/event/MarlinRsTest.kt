@@ -419,6 +419,23 @@ class MarlinRsTest {
         }
 
         @Test
+        fun `the name comes back in the card's own case and the decoder leaves it alone`() {
+            // SdCurrentFileProbe, MarlinSim bugfix-2.1.x, 2026-12-10: the file was written with
+            // `M28 cur.gco` and selected with `M23 cur.gco`, and `M27 C` answered `CUR.GCO`. The
+            // upper case is the card's 8.3 name, which is what a host matches against - a decoder
+            // that folded it would break that match.
+            assertEquals(SdCurrentFile("CUR.GCO"), SdStatusRsDecoder.decode("Current file: CUR.GCO"))
+            assertEquals("CUR.GCO", SdCurrentFile.decode("Current file: CUR.GCO")!!.file)
+        }
+
+        @Test
+        fun `the named half round-trips byte for byte`() {
+            val named = SdCurrentFile("CUR.GCO")
+            assertEquals("Current file: CUR.GCO", named.encode())
+            assertEquals(named, SdStatusRsDecoder.decode(named.encode()))
+        }
+
+        @Test
         fun `M27's two answers decode`() {
             assertEquals(SdPrinting(1234, 56789), SdStatusRsDecoder.decode("SD printing byte 1234/56789"))
             assertEquals(SdNotPrinting, SdStatusRsDecoder.decode("Not SD printing"))

@@ -132,6 +132,25 @@ export function wireTime(epochMillis: number): string {
         + `.${pad(at.getMilliseconds(), 3)}`
 }
 
+/**
+ * Epoch milliseconds as a local wall-clock time, to the minute: `17:42`.
+ *
+ * The measure for something that will happen - when a print is expected to finish - where
+ * {@link wireTime}'s milliseconds would claim a precision an estimate does not have. No date, since
+ * nothing this is used for is further off than a day and "about 17:42" tomorrow reads the same.
+ *
+ * Null and nonsense are null, as in {@link duration}, so an unfinishable estimate cannot render as
+ * a time in 1970.
+ */
+export function timeOfDay(epochMillis: number | null): string | null {
+    if (epochMillis === null || !Number.isFinite(epochMillis) || epochMillis < 0) {
+        return null
+    }
+    const at = new Date(epochMillis)
+    const pad = (value: number) => String(value).padStart(2, '0')
+    return `${pad(at.getHours())}:${pad(at.getMinutes())}`
+}
+
 /** How long the slicer thinks the print takes, or {@link NOT_STATED}. */
 export function estimate(slice: SliceInfo): string {
     return duration(slice.estimatedSeconds) ?? NOT_STATED
@@ -164,18 +183,17 @@ function readable(preheat: Preheat | null): preheat is Preheat {
 }
 
 /**
- * The rest of what the slicer said about one file, as one line for a tooltip - the program's name,
- * the layer height and what its first layer wants, detail that does not earn a column of its own.
- * `known` is read here and nowhere else: a file with nothing read gets a sentence explaining that,
- * rather than a blank or three repetitions of {@link NOT_STATED}.
+ * The rest of what the slicer said about one file - the program's name, the layer height and what its
+ * first layer wants, detail that does not earn a column of its own - or **null when it said none of
+ * them**.
  *
- * The parts are built first and the `known` sentence is only the fallback, which is deliberate and a
- * change from when `preheat` did not exist: a file carrying a settings fence but no summary line has
- * something to say - `first layer 240 °C hotend / 75 °C bed` - and used to be told "No slicer summary
- * could be read". The sentence is for a file that yielded nothing at all, not for one that yielded
- * nothing of the first two kinds.
+ * Null rather than a sentence, because what nothing looks like is the call site's to decide:
+ * {@link fileDetail} is a tooltip with room to explain itself, while an inline caption rendered
+ * beside {@link estimate} and {@link filamentUsed} has none and renders nothing at all. Three
+ * statements of one nothing - {@link NOT_STATED} twice and then an apology for it - is what putting
+ * the tooltip inline produced.
  */
-export function fileDetail(file: GcodeFile): string {
+export function sliceSummary(file: GcodeFile): string | null {
     const parts: string[] = []
     if (file.slice.slicer !== null) {
         parts.push(file.slice.slicer)
@@ -187,9 +205,24 @@ export function fileDetail(file: GcodeFile): string {
     if (preheat !== null) {
         parts.push(`first layer ${preheat}`)
     }
+    return parts.length > 0 ? parts.join(' · ') : null
+}
 
-    if (parts.length > 0) {
-        return parts.join(' · ')
+/**
+ * {@link sliceSummary} as one line for a tooltip, where a file with nothing read gets a sentence
+ * explaining that rather than a blank or three repetitions of {@link NOT_STATED}. `known` is read
+ * here and nowhere else.
+ *
+ * The parts come first and the `known` sentence is only the fallback, which is deliberate and a
+ * change from when `preheat` did not exist: a file carrying a settings fence but no summary line has
+ * something to say - `first layer 240 °C hotend / 75 °C bed` - and used to be told "No slicer summary
+ * could be read". The sentence is for a file that yielded nothing at all, not for one that yielded
+ * nothing of the first two kinds.
+ */
+export function fileDetail(file: GcodeFile): string {
+    const summary = sliceSummary(file)
+    if (summary !== null) {
+        return summary
     }
     return file.slice.known
         ? 'The slicer did not name itself.'

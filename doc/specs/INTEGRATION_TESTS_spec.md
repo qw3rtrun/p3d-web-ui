@@ -687,6 +687,65 @@ the third thing #60 asks to consider — **is already the behaviour**, and it is
 recovers at all. What it cannot prevent is the two ends disagreeing *after* the opening, which is
 why the fixture arms the drift mid-file rather than by reconnecting.
 
+### 4.2.3 What `M27 C` answers, and the pause this mock had wrong — #201
+
+`M27`'s `C` form was the first thing [#201](https://github.com/qw3rtrun/p3d-web-ui/issues/201) had
+to measure, because `:gcode` could decode it and nothing had ever sent one. Captured by
+`:backend:terminal:probeSdCurrentFile` against
+`FIRMWARE_NAME:Marlin bugfix-2.1.x MACHINE_TYPE:MarlinSim` on `localhost:8099`, 2026-12-10 — three
+modes, the second and third added because the first drew a wrong conclusion from a single sample.
+
+| line | type it decodes to |
+|---|---|
+| `Current file: CUR.GCO` | `SdCurrentFile("CUR.GCO")` — the card's DOS 8.3 **upper-case** spelling |
+| `Current file: (no file)` | `SdCurrentFile(null)` |
+
+**It is a different answer, not an extra field.** One line, never a byte position, so a host that
+wants the name and the progress sends two blocks:
+
+```
+>> N27 M27 C*64   << Current file: CUR.GCO      << ok N27 P15 B3
+>> N28 M27*44     << SD printing byte 0/269     << ok N28 P15 B3
+```
+
+**The spelling is the card's and not the host's.** The file was written `M28 cur.gco` and selected
+`M23 cur.gco`, and both of those echo the lower case back (`echo:Now fresh file: cur.gco`,
+`File opened: cur.gco Size: 269`) — only `M27 C` upper-cases it, because it reports the DOS name.
+This build answers `Cap:LFN_WRITE:0` and `Cap:LONG_FILENAME:0`, and `M28 currentfile.gcode` is
+refused outright (`open failed, File: currentfile.gcode.`), so a long name never reaches this card at
+all. `MockPrinter.dosName` reproduces exactly that, which is what makes
+`PrintingFileIntegrationTest.theNameOnTheWireIsTheShortNameTheServerRemembered` a real test: a
+browser matching a printing filename against `GcodeFile.name` alone would never match a file this
+farm itself uploaded.
+
+**`(no file)` can lead plain `M27` by one round trip.** At the end of a print one capture read
+`SD printing byte 250/269` and then `Current file: (no file)` one block later — the card's file
+handle closes at EOF while the last position reading is still live. Not reproduced in the mock, which
+models no EOF at all; named here because the *browser* has to tolerate a live `SdPrinting` with no
+name beside it, and that is where it is tested.
+
+**And a paused print is a printing print, which this mock had backwards.** `case "M25"` used to clear
+`sdPrinting`, so a paused print answered `Not SD printing` — agreeing with a belief
+`PrinterMonitor.vue` also held in a comment, and with nothing on the wire. The `pause` mode paused a
+genuinely running print and asked five times over seven seconds:
+
+```
+>> N30 M25*39     << //action:notification Print Paused
+                  << //action:pause
+>> N31 M27*36     << SD printing byte 164/269
+>> N33 M27*38     << SD printing byte 164/269      (x5, position frozen)
+>> N32 M27 C*68   << Current file: CUR.GCO         (named throughout)
+>> N41 M24*32     << //action:resume
+>> N42 M27*32     << SD printing byte 250/269      (moving again)
+```
+
+So `MockPrinter.sdPaused` is now a field of its own: the position stops moving and the reporting does
+not. This is the measurement the Monitor tab's hide-when-idle rule rests on — an operator opening the
+page on a paused print still gets the island, and Resume with it, within one poll period — and the
+mock as it was would have let that rule ship broken. The two `//action:` lines are **not** reproduced:
+`:gcode` has no typed reply for either, so they would arrive as untyped action lines and no test could
+key on them. They are the honest signal a future "this print is paused" badge should use.
+
 ### 4.3 It is deterministic
 
 Nothing in `MockPrinter` runs on a timer. A real Marlin with `M155 S1` writes a temperature every
@@ -980,6 +1039,7 @@ through its endpoints against a mocked printer.
 | 14 | Connect handshake and disconnect teardown | `/api-printer/{id}/connect` (both directions), and the application lifecycle | `HandshakeIntegrationTest`, `GracefulShutdownIntegrationTest` | **covered** — [#127](https://github.com/qw3rtrun/p3d-web-ui/issues/127); and the one whose observable is what the farm says *unprompted*, §5 |
 
 | 15 | Terminal console | `POST /api-printer/{id}/terminal`, `GET /terminal/stream` | `TerminalIntegrationTest` | **covered** — [#135](https://github.com/qw3rtrun/p3d-web-ui/issues/135); and the one that reverses a rule this document used to state, §6.3 |
+| 16 | Which file is printing from the card | *none new* — `/sd/print`, `/sd/pause`, `/sd/stop`, `/sd/upload`, `GET /api-printer/{id}/stream`, `GET /api-farm/stream`, `GET /api-files` | `PrintingFileIntegrationTest` | **covered** — [#201](https://github.com/qw3rtrun/p3d-web-ui/issues/201); and the one whose *negative* decides the design, §4.2.3. A sibling of `PrintStatusIntegrationTest` rather than part of it: the two rest on two different firmware answers that share a command letter. Its own class doc names what it cannot reach — the island's rendering and the card-name-to-`GcodeFile` match are client-side, so they are a Vitest pure-function test and a component test, not an endpoint test |
 
 ### 6.3 The raw-send rule, reversed and narrowed — #135
 

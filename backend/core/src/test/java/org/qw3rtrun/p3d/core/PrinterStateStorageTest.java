@@ -11,6 +11,7 @@ import org.qw3rtrun.p3d.g.marlin.command.ReleaseSDCard;
 import org.qw3rtrun.p3d.g.marlin.command.SelectSDFile;
 import org.qw3rtrun.p3d.g.marlin.command.StartOrResumeSDPrint;
 import org.qw3rtrun.p3d.g.marlin.event.SdCardOk;
+import org.qw3rtrun.p3d.g.marlin.event.SdCurrentFile;
 import org.qw3rtrun.p3d.g.marlin.event.SdDonePrinting;
 import org.qw3rtrun.p3d.g.marlin.event.SdDoneSaving;
 import org.qw3rtrun.p3d.g.marlin.event.SdFile;
@@ -184,6 +185,8 @@ class PrinterStateStorageTest {
 
     // one arm covers the whole SdCardRs family, so a new SD reply needs no change here - asserted as
     // a set, since the claim is about the family and not six replies that happen to work.
+    // SdCurrentFile is in it for #201: the family arm did already carry it, and "already covered by
+    // the family" is exactly how a reply ends up proved by nothing.
     @Test
     void everySdReplyInTheFamilyReachesTheBrowser() {
         var replies = new Object[]{
@@ -194,7 +197,9 @@ class PrinterStateStorageTest {
                 SdDoneSaving.INSTANCE,
                 SdDonePrinting.INSTANCE,
                 new SdPrinting(1024L, 2847561L),
-                SdNotPrinting.INSTANCE};
+                SdNotPrinting.INSTANCE,
+                new SdCurrentFile("BENCHY.GCO"),
+                new SdCurrentFile(null)};
 
         assertEquals(List.of(replies), published(replies));
     }

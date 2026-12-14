@@ -250,6 +250,27 @@ export interface SdPrinting {
 export type SdNotPrinting = Record<string, never>
 
 /**
+ * `type: "SdCurrentFile"` - `M27 C`'s answer: the name of the file the card has open.
+ *
+ * One line and **never a position**: `M27` and `M27 C` are two different firmware answers, so a page
+ * wanting progress *and* a name reads this beside {@link SdPrinting} rather than expecting one event
+ * to carry both.
+ *
+ * `file` is the **card's** DOS 8.3 spelling, upper case - a file written as `cur.gco` is reported
+ * `Current file: CUR.GCO` - so matching it against a stored file has to try `GcodeFile.shortName` as
+ * well as `name` (`printingFile` in `src/storage.ts` owns that rule).
+ *
+ * Null is the firmware's `(no file)`, and it covers "nothing selected", "selected but refused",
+ * "finished" and "aborted" alike: this reply does not tell them apart. It can also go null **one
+ * round trip before** {@link SdPrinting} stops arriving at the end of a print - measured,
+ * `SD printing byte 250/269` and then `Current file: (no file)` - so a reader must tolerate a live
+ * `SdPrinting` with no name rather than reading the disagreement as a fault.
+ */
+export interface SdCurrentFile {
+    file: string | null
+}
+
+/**
  * `type: "SdCardOk"` - `M21` mounted the card and it answered. Carries nothing.
  *
  * The only way to learn a card is present, since no command asks directly: this event means a card,

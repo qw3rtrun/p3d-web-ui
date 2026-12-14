@@ -91,6 +91,28 @@ tasks.register('probeSdPrint', JavaExec) {
     ]
 }
 
+/**
+ * What `M27 C` answers and when - issue #201. Whether it reports a byte position alongside the
+ * name, which spelling of the name comes back (long or DOS-8.3), and whether a name outlives the
+ * print it named.
+ *
+ * Hand-run only, like the probes around it: it writes two files to the card, prints them and
+ * deletes them again.
+ */
+tasks.register('probeSdCurrentFile', JavaExec) {
+    group = 'verification'
+    description = 'Measure what M27 C reports about the file a card is printing (default localhost:8099).'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'org.qw3rtrun.p3d.terminal.SdCurrentFileProbe'
+    args = [
+            (findProperty('probeHost') ?: 'localhost').toString(),
+            (findProperty('probePort') ?: '8099').toString(),
+            // sweep: every transition once. midprint: one long print with both forms of M27
+            // alternated inside it, which is the control the sweep alone cannot be.
+            (findProperty('probeMode') ?: 'sweep').toString(),
+    ]
+}
+
 tasks.register('probeSdUpload', JavaExec) {
     group = 'verification'
     description = 'Upload to the SD card through the real transport with a competing source, and measure what got in.'

@@ -105,7 +105,9 @@ import java.util.function.Consumer;
  * {@code busyWith()}), and the one immutable value apiece in the six controls that
  * {@link #snapshot()} reads, which a subscriber attaching does on its own thread -
  * {@link PidAutotuneControl} is read off this thread twice over, by {@code snapshot()} and by
- * {@code PrinterReactor.autotuning()}. {@link AutoReportControl} is the seventh control and is
+ * {@code PrinterReactor.autotuning()}, and {@link SdCardControl} three times, by {@code snapshot()},
+ * by {@link #busyWith()} and by {@code PrinterReactor.printingFromCard()} (#201) - the last two
+ * through {@link #isSdPrinting()}. {@link AutoReportControl} is the seventh control and is
  * <em>not</em> one of them: nothing reads it off this thread, so it is a plain field - see its own
  * javadoc.
  *

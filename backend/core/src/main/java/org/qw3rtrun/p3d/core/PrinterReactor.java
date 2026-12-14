@@ -53,7 +53,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * blocks the other.
  *
  * <p><strong>Everything that moves the aggregate goes through {@code executor}, in both
- * directions</strong> (#80), and so does every query of it bar the six named below (#138, #187).
+ * directions</strong> (#80), and so does every query of it bar the seven named below (#138, #187,
+ * #201).
  * Replies take {@code publishOn(executor)} in {@link #gEvent()};
  * commands take it in {@link #handle(List)}, {@link #handleConnectCmd(Mono)} and - as a scheduled
  * task, since their callers are listeners that must not wait - {@link #handleConnectCmd(ConnectCmd)},
@@ -71,18 +72,18 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>So {@code attempts} is a plain field and its "is an attempt already in flight" check-then-act
  * is serialised rather than merely visible - it was {@code volatile}, which bought the
  * happens-before and not the atomicity, and a concurrent connect and disconnect could both decide
- * to act. <strong>Six things are answered from the caller's thread, deliberately, and they are
- * the whole list</strong>: {@link #blocksInFlight()}, {@link #linked()}, {@link #busyWith()} and
- * {@link #autotuning()}, each a single volatile read a progress timer, an upload or the
- * three-second {@link SdStatusPoll} makes often enough that queueing them behind a reply backlog
- * would be the wrong trade; {@link #snapshot()}, built from volatile references so a subscriber
- * attaching does not wait for the machine to be quiet; and the retry chain's own
- * {@code filter(cause -> printer.wantsToBeConnected())}, which is a predicate and therefore has
- * nowhere to put an answer that has not arrived yet. What puts a read on that list is having to
- * answer <em>synchronously</em> - to something on a hot path, or to an operator with no callback to
- * hand it to; {@link #connection()} and {@link #state()}
- * hand back a {@code Mono} nobody can get a value out of without going through {@code executor}
- * regardless, and are asked once per page load and once per five-second scheduling sweep.
+ * to act. <strong>Seven things are answered from the caller's thread, deliberately, and they are the
+ * whole list</strong>: {@link #blocksInFlight()}, {@link #linked()}, {@link #busyWith()},
+ * {@link #autotuning()} and {@link #printingFromCard()} (#201), each a single volatile read a
+ * progress timer, an upload or the three-second {@link SdStatusPoll} makes often enough that queueing
+ * it behind a reply backlog would be the wrong trade; {@link #snapshot()}, built from volatile
+ * references so a subscriber attaching does not wait for the machine to be quiet; and the retry
+ * chain's own {@code filter(cause -> printer.wantsToBeConnected())}, which is a predicate and
+ * therefore has nowhere to put an answer that has not arrived yet. What puts a read on that list is
+ * having to answer <em>synchronously</em> - to something on a hot path, or to an operator with no
+ * callback to hand it to; {@link #connection()} and {@link #state()} hand back a {@code Mono} nobody
+ * can get a value out of without going through {@code executor} regardless, and are asked once per
+ * page load and once per five-second scheduling sweep.
  * <strong>And {@code terminal} and {@code commandQueue} have no edge
  * at all</strong>: their writes are confined to {@code executor}, but {@link #feed},
  * {@link #uploadToCard}, {@link #binaryTransfer} and {@link #interject} read them from whatever
@@ -846,6 +847,18 @@ public class PrinterReactor {
      */
     public boolean autotuning() {
         return printer.isAutotuning();
+    }
+
+    /**
+     * Whether the card's last word was that a print is running on it - a paused print included, which
+     * is what the firmware says and is the whole of what this is read for. One volatile read from the
+     * caller's thread, on the same terms as {@link #autotuning()} beside it: its caller is
+     * {@link SdStatusPoll}, once per machine per three-second pass, and {@code executor} would queue
+     * that question behind every reply a running print is producing - which is precisely the machine
+     * this is asked about.
+     */
+    public boolean printingFromCard() {
+        return printer.isSdPrinting();
     }
 
     public Flux<EventMessage> updates() {

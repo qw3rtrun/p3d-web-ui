@@ -6,6 +6,8 @@ import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.model.MachineSpec;
 import org.qw3rtrun.p3d.api.msg.MRegisteredEvent;
 import org.qw3rtrun.p3d.g.code.core.GEncoder;
+import org.qw3rtrun.p3d.g.marlin.event.SdNotPrinting;
+import org.qw3rtrun.p3d.g.marlin.event.SdPrinting;
 import org.qw3rtrun.p3d.g.protocol.GRq;
 import reactor.core.publisher.Mono;
 
@@ -19,14 +21,15 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Which machines a pass of {@link SdStatusPoll} asks, and what it asks them. The five gates and
- * the one byte sequence, with no socket anywhere: {@code SdStatusPoll} decides entirely from
- * {@link PrinterDirectory#all()}, {@link PrinterReactorManager#runtimeOf}, {@code linked()},
- * {@code profile().hasSdCard()}, {@code SdUploader.writing} and {@code autotuning()} (#178), all of
- * which a stand-in runtime can answer.
+ * Which machines a pass of {@link SdStatusPoll} asks, and what it asks them. The five skips, the one
+ * conditional second block and the bytes of both, with no socket anywhere: {@code SdStatusPoll}
+ * decides entirely from {@link PrinterDirectory#all()}, {@link PrinterReactorManager#runtimeOf},
+ * {@code linked()}, {@code profile().hasSdCard()}, {@code SdUploader.writing}, {@code autotuning()}
+ * (#178) and {@code printingFromCard()} (#201), all of which a stand-in runtime can answer.
  *
  * <p>What this cannot see is the thing most worth seeing - that an {@code M27} actually leaves the
  * host every three seconds - because a stand-in for {@code handle(List)} is a stand-in for the hop
@@ -74,11 +77,20 @@ class SdStatusPollTest {
         private final MachineProfile profile;
         private final List<GRq<?>> asked = new ArrayList<>();
 
+        /**
+         * The real aggregate behind this runtime, so a test can fold a real card reply through it -
+         * {@code printingFromCard()} is deliberately <em>not</em> overridden below, unlike the two
+         * gates above it: that read is part of what a pass decides and stubbing it would stub the
+         * decision under test.
+         */
+        private final PrinterState aggregate;
+
         /** Whether this machine is in the middle of an {@code M303} (#178). */
         private boolean autotuning;
 
-        Runtime(UUID id, boolean linked, MachineProfile profile) {
-            super(null, new PrinterState(id));
+        Runtime(PrinterState aggregate, boolean linked, MachineProfile profile) {
+            super(null, aggregate);
+            this.aggregate = aggregate;
             this.linked = linked;
             this.profile = profile;
         }
@@ -125,7 +137,14 @@ class SdStatusPollTest {
     }
 
     private Runtime linkedWithACard() {
-        return new Runtime(UUID.randomUUID(), true, withCard());
+        return new Runtime(new PrinterState(UUID.randomUUID()), true, withCard());
+    }
+
+    /** What a pass actually put on the wire, in order - the {@code S} word is why this is bytes and not classes. */
+    private static List<String> blocksSentTo(Runtime runtime) {
+        return runtime.asked.stream()
+                .map(command -> GEncoder.INSTANCE.encode(command.encode()))
+                .toList();
     }
 
     /**
@@ -142,9 +161,71 @@ class SdStatusPollTest {
 
         poll.askEveryCard();
 
-        assertEquals(List.of("M27"), runtime.asked.stream()
-                .map(command -> GEncoder.INSTANCE.encode(command.encode()))
-                .toList());
+        assertEquals(List.of("M27"), blocksSentTo(runtime));
+    }
+
+    /**
+     * Issue #201. A machine that is printing from its card is asked <strong>both</strong> forms, in
+     * one call so the pair is enqueued together and in order: plain {@code M27} for how far through,
+     * then {@code M27 C} for which file. Two blocks because the firmware gives two answers - measured
+     * by {@code :backend:terminal:probeSdCurrentFile} against {@code Marlin bugfix-2.1.x} on
+     * {@code localhost:8099}, 2026-12-10: {@code M27 C} answers one line, {@code Current file:
+     * CUR.GCO}, and never a byte position.
+     *
+     * <p>Driven by folding a real {@code SdPrinting} through the real aggregate rather than by
+     * stubbing the gate, because the gate is the design decision - see
+     * {@link #aMachineThatIsNotPrintingIsNotAskedWhichFileItIsPrinting()}.
+     */
+    @Test
+    void aCardPrintIsAskedHowFarThroughAndThenWhichFile() {
+        var runtime = linkedWithACard();
+        machine(runtime);
+        runtime.aggregate.on(new SdPrinting(141L, 269L));
+
+        poll.askEveryCard();
+
+        assertEquals(List.of("M27", "M27 C"), blocksSentTo(runtime),
+                "the pair, in that order - the progress answer is what re-establishes the gate");
+    }
+
+    /**
+     * <strong>The test that decides the cadence.</strong> An idle machine answers {@code M27 C} with
+     * {@code Current file: (no file)} forever - measured on a card with files on it and nothing
+     * selected, and again after an {@code M524} - so asking a machine that is not printing costs a
+     * block and an SSE message per machine every three seconds to learn nothing. On a farm of forty
+     * mostly-idle machines that is forty of each.
+     *
+     * <p>Asserted against a machine that <em>is</em> polled, so a poll that had stopped asking
+     * anything at all would fail here rather than pass.
+     */
+    @Test
+    void aMachineThatIsNotPrintingIsNotAskedWhichFileItIsPrinting() {
+        var runtime = linkedWithACard();
+        machine(runtime);
+
+        poll.askEveryCard();
+
+        assertEquals(List.of("M27"), blocksSentTo(runtime),
+                "nothing is printing, so there is no file to name");
+    }
+
+    /**
+     * The gate itself: {@code PrinterReactor.printingFromCard()} is the aggregate's own answer, so it
+     * follows the card replies in both directions and the poll stops asking the moment a print ends.
+     * Real replies rather than a field, because what the poll reads is one volatile read of
+     * {@link SdCardControl}'s value and {@code SdDonePrinting}/{@code M524} reach it the same way.
+     */
+    @Test
+    void whetherACardPrintIsRunningFollowsTheCardsOwnReplies() {
+        var runtime = linkedWithACard();
+
+        assertFalse(runtime.printingFromCard(), "a machine that has said nothing is not printing");
+
+        runtime.aggregate.on(new SdPrinting(141L, 269L));
+        assertTrue(runtime.printingFromCard());
+
+        runtime.aggregate.on(SdNotPrinting.INSTANCE);
+        assertFalse(runtime.printingFromCard(), "the print ended, so the name is no longer worth asking for");
     }
 
     /** And again next pass, because nothing about a one-shot read is a subscription. */
@@ -179,7 +260,7 @@ class SdStatusPollTest {
     /** A runtime whose link is down: the aggregate would refuse the command anyway, and a refusal per machine every three seconds is a log nobody can read. */
     @Test
     void aDisconnectedMachineIsSkipped() {
-        var runtime = new Runtime(UUID.randomUUID(), false, withCard());
+        var runtime = new Runtime(new PrinterState(UUID.randomUUID()), false, withCard());
         machine(runtime);
 
         poll.askEveryCard();
@@ -190,7 +271,7 @@ class SdStatusPollTest {
     /** {@code Cap:SDCARD:0} - the firmware will not answer {@code M27} however often it is asked, and this is the same gate the Storage tab's visibility uses. */
     @Test
     void aMachineWithNoCardReaderIsSkipped() {
-        var runtime = new Runtime(UUID.randomUUID(), true, withoutCard());
+        var runtime = new Runtime(new PrinterState(UUID.randomUUID()), true, withoutCard());
         machine(runtime);
 
         poll.askEveryCard();
@@ -255,8 +336,8 @@ class SdStatusPollTest {
      */
     @Test
     void onePassCoversEveryEligibleMachineInTheFarm() {
-        var offline = new Runtime(UUID.randomUUID(), false, withCard());
-        var cardless = new Runtime(UUID.randomUUID(), true, withoutCard());
+        var offline = new Runtime(new PrinterState(UUID.randomUUID()), false, withCard());
+        var cardless = new Runtime(new PrinterState(UUID.randomUUID()), true, withoutCard());
         var tuning = linkedWithACard();
         tuning.autotuning = true;
         var first = linkedWithACard();

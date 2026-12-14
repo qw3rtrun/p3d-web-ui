@@ -2,6 +2,7 @@ package org.qw3rtrun.p3d.g.code.core.strict
 
 import org.qw3rtrun.p3d.g.code.core.block.CheckSumCalculator
 import org.qw3rtrun.p3d.g.code.core.block.XorCheckSum
+import org.qw3rtrun.p3d.g.code.core.block.checkSumCalculatorFor
 import org.qw3rtrun.p3d.g.code.core.command.GBlockDraft
 import org.qw3rtrun.p3d.g.code.core.command.GCommand
 import org.qw3rtrun.p3d.g.code.core.command.GCommentPart
@@ -20,10 +21,17 @@ import org.qw3rtrun.p3d.g.code.core.token.GValue
  * The strict dialect's writer, GCODE_spec.md section 11: the same commands and drafts `GEncoder`
  * takes, written so [GStrictReader] reads them back as the same fields.
  *
- * [noWhitespace] is the one setting. Off, the bytes are `GEncoder`'s - a single space between words,
- * after the line number and before a trailing comment. On, there is no separator at all:
- * `N1G1X10Y-2.5F300*120;c`. Both read back identically, because in this dialect every token's kind is
- * decided by its first character; the checksum differs, because it covers the bytes as sent (spec 8.3).
+ * Two settings:
+ *
+ * - [noWhitespace]. Off, the bytes are `GEncoder`'s - a single space between words, after the line
+ *   number and before a trailing comment. On, there is no separator at all: `N1G1X10Y-2.5F300*120;c`.
+ *   Both read back identically, because in this dialect every token's kind is decided by its first
+ *   character; the checksum differs, because it covers the bytes as sent (spec 8.3).
+ * - [oneCommandPerLine], on by default because Marlin executes only the first command of a line.
+ *   Each command of a draft goes on its own line; [frame] numbers them consecutively from the number
+ *   it is given, each with its own checksum in the caller's algorithm, and puts a trailing comment
+ *   after the last one. The caller's line counter must then advance by the number of commands. Off,
+ *   the commands share one line and one frame, as in `GEncoder`.
  *
  * **It refuses, with `IllegalArgumentException`, what the dialect cannot carry** - programmer error,
  * since a draft is built rather than read:
@@ -32,7 +40,8 @@ import org.qw3rtrun.p3d.g.code.core.token.GValue
  * - a quoted string holding `"`, `\`, CR or LF - the dialect has no escape;
  * - a flag directly before an unnamed string: `M32 P "f"` reads back as `P` with the value `"f"`,
  *   separator or not, since spec 2.1 lets a space stand between a letter and its value;
- * - a `T` command that is not the block's first, which the reader takes as a parameter (spec 4.1);
+ * - with [oneCommandPerLine] off, a `T` command that is not the line's first, which the reader takes
+ *   as a parameter (spec 4.1);
  * - an inline comment, a tail comment that is not the last part, or one holding CR or LF or opening
  *   with anything but `;`.
  *
@@ -45,8 +54,9 @@ import org.qw3rtrun.p3d.g.code.core.token.GValue
  * ```
  *
  * @property noWhitespace whether to write no separator at all, rather than one space
+ * @property oneCommandPerLine whether each command of a draft goes on its own line
  */
-class GStrictWriter(val noWhitespace: Boolean = false) {
+class GStrictWriter(val noWhitespace: Boolean = false, val oneCommandPerLine: Boolean = true) {
 
     /**
      * One command as text, without a terminator.
@@ -89,22 +99,40 @@ class GStrictWriter(val noWhitespace: Boolean = false) {
         frame(number, encode(command), checksum)
 
     /**
-     * A framed block from a whole draft. A trailing comment goes after the checksum and outside it; a
-     * draft that is only a comment comes back unframed.
+     * A framed block from a whole draft - with [oneCommandPerLine], one framed line per command,
+     * numbered from [number] and joined by `\n`. A trailing comment goes after the last checksum and
+     * outside it; a draft that is only a comment comes back unframed.
      *
-     * @param number the line number
+     * ```
+     * GStrictWriter().frame(1, GBlockDraft(g28, m105))   // "N1 G28*18\nN2 M105*37"
+     * ```
+     *
+     * @param number the line number of the first line
      * @param draft the block's parts, in order
-     * @param checksum a fresh calculator; [XorCheckSum] by default
-     * @return the framed block, without a terminator
+     * @param checksum a fresh calculator for the first line; the others get a fresh one of the same algorithm
+     * @return the framed lines, without a final terminator
      * @throws IllegalArgumentException when the dialect cannot carry the draft
      */
     fun frame(number: Int, draft: GBlockDraft, checksum: CheckSumCalculator = XorCheckSum()): String {
         val payloadEnd = payloadEnd(draft)
         if (payloadEnd == 0) return encode(draft)
 
-        val payload = StringBuilder()
-        appendPayload(payload, draft, payloadEnd)
-        val out = StringBuilder(frame(number, payload.toString(), checksum))
+        val out = StringBuilder()
+        if (oneCommandPerLine) {
+            var calculator = checksum
+            for (i in 0 until payloadEnd) {
+                if (i > 0) out.append('\n')
+                val line = StringBuilder()
+                appendCommand(line, draft.parts[i] as GCommand, true)
+                val lexeme = frameLine(out, number + i, line.toString(), calculator)
+                // spec 8.1: the width the first line was written in names the algorithm for the rest
+                calculator = checkSumCalculatorFor(lexeme)!!
+            }
+        } else {
+            val payload = StringBuilder()
+            appendPayload(payload, draft, payloadEnd)
+            frameLine(out, number, payload.toString(), checksum)
+        }
         appendComment(out, draft, payloadEnd)
         return out.toString()
     }
@@ -120,12 +148,20 @@ class GStrictWriter(val noWhitespace: Boolean = false) {
      */
     fun frame(number: Int, payload: String, checksum: CheckSumCalculator = XorCheckSum()): String {
         val out = StringBuilder(payload.length + 18)
+        frameLine(out, number, payload, checksum)
+        return out.toString()
+    }
+
+    /** Appends one framed line to [out] and returns its checksum's lexeme. */
+    private fun frameLine(out: StringBuilder, number: Int, payload: String, checksum: CheckSumCalculator): String {
+        val start = out.length
         out.append('N').append(number)
         if (!noWhitespace) out.append(' ')
         out.append(payload)
-        checksum.add(out.toString())
-        out.append('*').append(checksum.get().lexeme)
-        return out.toString()
+        for (j in start until out.length) checksum.add(out[j]) // spec 8.3: N through the payload
+        val lexeme = checksum.get().lexeme
+        out.append('*').append(lexeme)
+        return lexeme
     }
 
     /** The index past the last command; every part from there on must be the one trailing comment. */
@@ -140,8 +176,8 @@ class GStrictWriter(val noWhitespace: Boolean = false) {
 
     private fun appendPayload(out: StringBuilder, draft: GBlockDraft, end: Int) {
         for (i in 0 until end) {
-            if (i > 0) separate(out)
-            appendCommand(out, draft.parts[i] as GCommand, i == 0)
+            if (i > 0 && oneCommandPerLine) out.append('\n') else if (i > 0) separate(out)
+            appendCommand(out, draft.parts[i] as GCommand, i == 0 || oneCommandPerLine)
         }
     }
 

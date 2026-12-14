@@ -666,6 +666,11 @@ Two consequences for a writer:
   between a letter and its value. The grammar has no spelling that separates them.
 * **A tail comment comes last**, after the `*` field, as [§5](#5-line-block-structure) already
   requires.
+* **One command per line, by default.** Marlin executes only the first command of a line
+  ([§10](#10-dialect-matrix)). So a writer puts each command on its own line, framed with the next line
+  number. Then every command is line-initial, and rule 4 never makes a `T` into a parameter. The
+  exception is Marlin's `G53`, a prefix that applies to the move on its own line: `G53 G0 X0` has to
+  stay on one line. Splitting it changes its meaning (not yet verified against Marlin).
 
 Grammar, replacing [§2.3](#23-grammar-ebnf)'s rules where they differ:
 
@@ -1181,8 +1186,8 @@ tokens are `GToken`s, the blocks come from `GBlockReader`, and a block is writte
 |---|---|
 | Tokens ([§11](#11-strict-dialect)) | `GStrictReader.tokens(text)` |
 | Blocks | `GStrictReader.blocks(text)` — the general `GBlockReader` over the strict tokens |
-| A command or block as bytes | `GStrictWriter(noWhitespace).encode(command)` / `encode(draft)` |
-| Framing | `GStrictWriter(noWhitespace).frame(number, command \| draft \| payload, checksum)` |
+| A command or block as bytes | `GStrictWriter(noWhitespace, oneCommandPerLine).encode(command)` / `encode(draft)` |
+| Framing | `GStrictWriter(noWhitespace, oneCommandPerLine).frame(number, command \| draft \| payload, checksum)` |
 
 The lexer differs from `GTokenizer` in exactly the places §11 lists, and is otherwise the same
 one-pass scan with one character of lookahead:
@@ -1193,19 +1198,33 @@ one-pass scan with one character of lookahead:
   token;
 * `(`, `)`, `{` and `}` are one-character `GUnknown`s.
 
-The writer has a single setting. With `noWhitespace = false` (the default), its bytes are
-`GEncoder`'s: `N1 G28*18 ; home`. With `noWhitespace = true` it writes no separator anywhere:
-`N1G28*50; home`. A draft the dialect cannot carry is a programmer error, not malformed input, so it
-throws `IllegalArgumentException` instead of returning a value. Such drafts are: a `GUnquotedString`
-or an expression anywhere, a quoted string holding `"`, `\`, CR or LF, a flag directly before a
-`GUnnamedStr`, a `T` command after the block's first command, an inline comment, and a tail comment
-that is not last, holds a line break or opens with anything but `;`.
+The writer has two settings:
+
+* **`noWhitespace`.** With `false` (the default), its bytes are `GEncoder`'s: `N1 G28*18 ; home`.
+  With `true` it writes no separator anywhere: `N1G28*50; home`.
+* **`oneCommandPerLine`.** With `true` (the default), each command of a draft goes on its own line.
+  `frame(n, draft)` numbers the lines `n`, `n+1`, … and gives each its own checksum: `N1 G28*18\nN2 M105*37`.
+  The first line uses the calculator passed in. The rest use a fresh calculator of the algorithm
+  that the first line's checksum width names (`checkSumCalculatorFor`, [§8.1](#8-checksum-and-crc)).
+  A trailing comment goes after the last checksum. The caller's line counter must then advance by the
+  number of commands. With `false`, the commands share one line and one frame, as with `GEncoder`.
+
+A draft the dialect cannot carry is a programmer error, not malformed input, so the writer throws
+`IllegalArgumentException` instead of returning a value. Such drafts are:
+
+* a `GUnquotedString` or an expression anywhere;
+* a quoted string holding `"`, `\`, CR or LF;
+* a flag directly before a `GUnnamedStr`;
+* with `oneCommandPerLine = false`, a `T` command after the first command on the line;
+* an inline comment;
+* a tail comment that is not last, holds a line break or opens with anything but `;`.
 
 Verified by running (`GStrictReaderTest`, `GStrictWriterTest`):
 
 * every token stream re-prints its input byte for byte, including all 128 ASCII characters;
-* every test draft frames as a verified `GFramedBlock` with either setting;
-* the two settings differ only in whitespace tokens.
+* every test draft frames as verified `GFramedBlock`s under all four combinations of settings. With
+  one command per line, the line numbers run in order and every line keeps the caller's algorithm;
+* the two whitespace settings differ only in whitespace tokens.
 
 Not yet done:
 

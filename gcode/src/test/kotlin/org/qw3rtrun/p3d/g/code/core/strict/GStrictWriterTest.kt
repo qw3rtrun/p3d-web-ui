@@ -32,6 +32,8 @@ class GStrictWriterTest {
 
     private val spaced = GStrictWriter()
     private val compact = GStrictWriter(noWhitespace = true)
+    private val spacedOneLine = GStrictWriter(oneCommandPerLine = false)
+    private val compactOneLine = GStrictWriter(noWhitespace = true, oneCommandPerLine = false)
 
     private fun cmd(letter: Char, number: Int, vararg params: GWord) =
         GCommand(GLetter(letter), GInt(number), params.toList())
@@ -126,8 +128,65 @@ class GStrictWriterTest {
         }
 
         @Test
-        fun `several commands share one frame`() {
-            assertEquals("N1G53G0X0*33", compact.frame(1, GBlockDraft(cmd('G', 53), cmd('G', 0, p('X', 0)))))
+        fun `several commands share one frame when they share a line`() {
+            assertEquals("N1G53G0X0*33", compactOneLine.frame(1, GBlockDraft(cmd('G', 53), cmd('G', 0, p('X', 0)))))
+        }
+    }
+
+    @Nested
+    inner class OneCommandPerLine {
+
+        private val twoCommands = GBlockDraft(cmd('G', 28), cmd('M', 105))
+
+        @Test
+        fun `is the default`() {
+            assertEquals(true, GStrictWriter().oneCommandPerLine)
+        }
+
+        @Test
+        fun `each command goes on its own line`() {
+            assertEquals("G28\nM105", spaced.encode(twoCommands))
+            assertEquals("G28\nM105", compact.encode(twoCommands))
+        }
+
+        @Test
+        fun `each line is framed with the next line number`() {
+            assertEquals("N1 G28*18\nN2 M105*37", spaced.frame(1, twoCommands))
+            assertEquals("N1G28*50\nN2M105*5", compact.frame(1, twoCommands))
+        }
+
+        @Test
+        fun `a trailing comment goes on the last line, after its checksum`() {
+            val draft = GBlockDraft(cmd('G', 28), cmd('M', 105), GCommentPart(GTailComment(" c")))
+
+            assertEquals("N1G28*50\nN2M105*5; c", compact.frame(1, draft))
+            assertEquals("G28\nM105 ; c", spaced.encode(draft))
+        }
+
+        @Test
+        fun `a T command on its own line is a command`() {
+            assertEquals("N1 G28*18\nN2 T0*56", spaced.frame(1, GBlockDraft(cmd('G', 28), cmd('T', 0))))
+        }
+
+        @Test
+        fun `every line reads back as a verified block, numbered in order`() {
+            val blocks = GStrictReader.blocks(compact.frame(1, GBlockDraft(cmd('G', 53), cmd('G', 0, p('X', 0))))).toList()
+
+            assertEquals(listOf(1, 2), blocks.map { (it as GFramedBlock).number.int })
+        }
+
+        @Test
+        fun `every line uses the caller's checksum algorithm`() {
+            val text = compact.frame(1, twoCommands, Crc16CheckSum())
+            val blocks = GStrictReader.blocks(text).toList()
+
+            assertEquals(listOf(5, 5), blocks.map { (it as GFramedBlock).checksum.lexeme.length }, text)
+        }
+
+        @Test
+        fun `off, the commands share one line`() {
+            assertEquals("G28 M105", spacedOneLine.encode(twoCommands))
+            assertEquals("G28M105", compactOneLine.encode(twoCommands))
         }
     }
 
@@ -190,8 +249,8 @@ class GStrictWriterTest {
         }
 
         @Test
-        fun `a T command after another command, which would read back as a parameter`() {
-            assertThrows<IllegalArgumentException> { compact.encode(GBlockDraft(cmd('G', 28), cmd('T', 0))) }
+        fun `a T command after another on the same line, which would read back as a parameter`() {
+            assertThrows<IllegalArgumentException> { compactOneLine.encode(GBlockDraft(cmd('G', 28), cmd('T', 0))) }
         }
     }
 
@@ -209,20 +268,22 @@ class GStrictWriterTest {
             GBlockDraft(cmd('G', 1, p('X', 1), p('E', 5)), GCommentPart(GTailComment(" extrude"))),
         )
 
+        private val writers = listOf(spaced, compact, spacedOneLine, compactOneLine)
+
         @Test
-        fun `both settings frame blocks that verify`() {
-            for (draft in drafts) for (writer in listOf(spaced, compact)) {
-                val line = writer.frame(42, draft)
-                assertInstanceOf(GFramedBlock::class.java, GStrictReader.blocks(line).single(), line)
+        fun `every setting frames blocks that verify`() {
+            for (draft in drafts) for (writer in writers) {
+                val text = writer.frame(42, draft)
+                for (block in GStrictReader.blocks(text)) assertInstanceOf(GFramedBlock::class.java, block, text)
             }
         }
 
         @Test
-        fun `whitespace is the only difference between the two settings`() {
-            for (draft in drafts) {
-                val a = GStrictReader.tokens(spaced.encode(draft)).filter { it !is GWhitespace }.toList()
-                val b = GStrictReader.tokens(compact.encode(draft)).filter { it !is GWhitespace }.toList()
-                assertEquals(a, b, compact.encode(draft))
+        fun `whitespace is the only difference between the two whitespace settings`() {
+            for (draft in drafts) for (pair in listOf(spaced to compact, spacedOneLine to compactOneLine)) {
+                val a = GStrictReader.tokens(pair.first.encode(draft)).filter { it !is GWhitespace }.toList()
+                val b = GStrictReader.tokens(pair.second.encode(draft)).filter { it !is GWhitespace }.toList()
+                assertEquals(a, b, pair.second.encode(draft))
             }
         }
     }

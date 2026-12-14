@@ -653,30 +653,33 @@ What it changes:
    character, so `N1G1X10Y-2.5F300*120;c` reads exactly as `N1 G1 X10 Y-2.5 F300*120 ;c`. The checksum
    covers the bytes as sent ([§8.3](#83-what-the-checksum-covers)), so the two spellings carry
    different checksums.
-4. **`T` heads a command only as the block's first field**, after the optional `N<n>`. Anywhere else it
-   is a parameter of the command before it: `T0` is a tool change, `M104 T0 S200` is not. This is
-   Marlin's reading, one command per line.
+4. **One command per line.** The line's first field, after the optional `N<n>`, is its command word:
+   `G`, `M` or `T` with a [§4.1](#41-command-letters) number. Every later field is a parameter of that
+   command, including a `G`, `M`, `T` or `N` word: `T0` is a tool change, `M104 T0 S200` is not.
+   `G53 G0 X0` is `G53` with the parameters `G0` and `X0`. A line whose first field is not a command
+   word has no command. This is Marlin's reading, since Marlin executes only the first command of a
+   line ([§10](#10-dialect-matrix)). It also means a reader can classify a word without knowing any
+   command number.
 5. **No `( )` comment and no `{ }` / `[ ]` expression.** Stock Marlin reads neither. Each delimiter is
    a lexical error.
 
-Two consequences for a writer:
+Three consequences for a writer:
 
 * **A flag cannot stand directly before an unnamed string.** `M32 P "f.gco"` reads back as `P` with
   the value `"f.gco"`, with or without the space, because [§2.1](#21-whitespace) lets a space stand
   between a letter and its value. The grammar has no spelling that separates them.
 * **A tail comment comes last**, after the `*` field, as [§5](#5-line-block-structure) already
   requires.
-* **One command per line, by default.** Marlin executes only the first command of a line
-  ([§10](#10-dialect-matrix)). So a writer puts each command on its own line, framed with the next line
-  number. Then every command is line-initial, and rule 4 never makes a `T` into a parameter. The
-  exception is Marlin's `G53`, a prefix that applies to the move on its own line: `G53 G0 X0` has to
-  stay on one line. Splitting it changes its meaning (not yet verified against Marlin).
+* **Two commands are two lines**, each framed with the next line number. Written on one line, the
+  second would read back as a parameter of the first. A modal prefix is written as the parameters it
+  is: `G53` with the parameters `G0 X0`.
 
 Grammar, replacing [§2.3](#23-grammar-ebnf)'s rules where they differ:
 
 ```ebnf
-line           = [ ws ] [ line-number ] content [ checksum ] [ ws ] [ tail-comment ] eol ;
-content        = { word | unnamed-string | ws } ;
+line           = [ ws ] [ line-number ] [ ws ] [ command ] [ checksum ] [ ws ] [ tail-comment ] eol ;
+command        = command-word { [ ws ] ( word | unnamed-string ) } [ ws ] ;
+command-word   = ( "G" | "M" | "T" ) unsigned-int [ "." unsigned-int ] ;
 word           = letter [ ws ] [ value ] ;
 value          = number | quoted-string ;
 unnamed-string = quoted-string ;          (* not directly after a value-less letter *)
@@ -1179,15 +1182,16 @@ Three places the two protocols do touch:
 
 [§11](#11-strict-dialect), kept apart from the general lexer and encoder so that neither grows a mode.
 `core/strict` sits above the three layers, like `GEncoder`, and reuses their model as it is. The
-tokens are `GToken`s, the blocks come from `GBlockReader`, and a block is written from the same
-`GCommand` and `GBlockDraft`.
+tokens are `GToken`s, the blocks come from `GBlockReader`, and a command is the same `GCommand` in
+both directions.
 
 | Spec concept | Entry point |
 |---|---|
 | Tokens ([§11](#11-strict-dialect)) | `GStrictReader.tokens(text)` |
 | Blocks | `GStrictReader.blocks(text)` — the general `GBlockReader` over the strict tokens |
-| A command or block as bytes | `GStrictWriter(noWhitespace, oneCommandPerLine).encode(command)` / `encode(draft)` |
-| Framing | `GStrictWriter(noWhitespace, oneCommandPerLine).frame(number, command \| draft \| payload, checksum)` |
+| A line's one command (rule 4) | `GStrictReader.command(block): GCommand?` |
+| A command or draft as bytes | `GStrictWriter(noWhitespace).encode(command)` / `encode(draft)` |
+| Framing | `GStrictWriter(noWhitespace).frame(number, command \| draft \| payload, checksum)` |
 
 The lexer differs from `GTokenizer` in exactly the places §11 lists, and is otherwise the same
 one-pass scan with one character of lookahead:
@@ -1198,39 +1202,42 @@ one-pass scan with one character of lookahead:
   token;
 * `(`, `)`, `{` and `}` are one-character `GUnknown`s.
 
-The writer has two settings:
+`command(block)` applies rule 4 to a block's `body`, so a framed block's `N` and `*` fields are not
+counted. The first field must be a command word. Every later letter is a flag or a parameter, and an
+unpaired quoted string is a `GUnnamedStr`. It returns null when there is no command word first, or
+when the body holds anything a command cannot: a `GUnknown`, a stray number or a `*`.
 
-* **`noWhitespace`.** With `false` (the default), its bytes are `GEncoder`'s: `N1 G28*18 ; home`.
-  With `true` it writes no separator anywhere: `N1G28*50; home`.
-* **`oneCommandPerLine`.** With `true` (the default), each command of a draft goes on its own line.
-  `frame(n, draft)` numbers the lines `n`, `n+1`, … and gives each its own checksum: `N1 G28*18\nN2 M105*37`.
-  The first line uses the calculator passed in. The rest use a fresh calculator of the algorithm
-  that the first line's checksum width names (`checkSumCalculatorFor`, [§8.1](#8-checksum-and-crc)).
-  A trailing comment goes after the last checksum. The caller's line counter must then advance by the
-  number of commands. With `false`, the commands share one line and one frame, as with `GEncoder`.
+The writer always writes one command per line, the other half of rule 4. `frame(n, draft)` numbers
+the lines `n`, `n+1`, … and gives each its own checksum: `N1 G28*18\nN2 M105*37`. The first line uses
+the calculator passed in. The rest use a fresh calculator of the algorithm that the first line's
+checksum width names (`checkSumCalculatorFor`, [§8.1](#8-checksum-and-crc)). A trailing comment goes
+after the last checksum. The caller's line counter then advances by the number of commands.
+`noWhitespace` is the writer's one setting: with `false` (the default) its bytes are `GEncoder`'s
+(`N1 G28*18 ; home`), and with `true` it writes no separator anywhere (`N1G28*50; home`).
 
 A draft the dialect cannot carry is a programmer error, not malformed input, so the writer throws
 `IllegalArgumentException` instead of returning a value. Such drafts are:
 
+* a command word that is not `G`, `M` or `T` with a [§4.1](#41-command-letters) number;
 * a `GUnquotedString` or an expression anywhere;
 * a quoted string holding `"`, `\`, CR or LF;
 * a flag directly before a `GUnnamedStr`;
-* with `oneCommandPerLine = false`, a `T` command after the first command on the line;
 * an inline comment;
 * a tail comment that is not last, holds a line break or opens with anything but `;`.
 
 Verified by running (`GStrictReaderTest`, `GStrictWriterTest`):
 
 * every token stream re-prints its input byte for byte, including all 128 ASCII characters;
-* every test draft frames as verified `GFramedBlock`s under all four combinations of settings. With
-  one command per line, the line numbers run in order and every line keeps the caller's algorithm;
+* with either setting, every test command is written on its own framed line, the line numbers run in
+  order, every line keeps the caller's algorithm, and `command` reads each line back as the command
+  it was written from. The test commands include `G53 G0 X0`, `M104 T0 S200` and `M110 N7`;
 * the two whitespace settings differ only in whitespace tokens.
 
 Not yet done:
 
-* no decoder reads an unnamed quoted string as a command's argument. `MarlinWords.stringArg`
+* no Marlin decoder reads an unnamed quoted string as a command's argument. `MarlinWords.stringArg`
   reassembles [§3.4](#34-string-values)a bare strings;
-* the transport does not use the dialect yet, and no block has been checked against a live Marlin.
+* the transport does not use the dialect yet, and no line has been checked against a live Marlin.
 
 ---
 

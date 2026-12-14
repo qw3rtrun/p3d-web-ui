@@ -8,6 +8,7 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import org.qw3rtrun.p3d.g.code.core.block.GFramedBlock
 import org.qw3rtrun.p3d.g.code.core.block.GPlainBlock
+import org.qw3rtrun.p3d.g.code.core.command.GUnnamedStr
 import org.qw3rtrun.p3d.g.code.core.command.GWordReader
 import org.qw3rtrun.p3d.g.code.core.token.GChecksum
 import org.qw3rtrun.p3d.g.code.core.token.GFloat
@@ -161,18 +162,52 @@ class GStrictReaderTest {
         }
 
         @Test
-        fun `T heads a command only at the start of a line`() {
-            val blocks = GStrictReader.blocks("T0\nM104T0S200\nN3T1*24").toList()
+        fun `a block with no frame is plain`() {
+            assertInstanceOf(GPlainBlock::class.java, GStrictReader.blocks("G1X10").single())
+        }
+    }
 
-            assertEquals(
-                listOf("[T0]", "[M104 T0 S200]", "[T1]"),
-                blocks.map { b -> GWordReader.parse(b).map { render(it) }.toString() },
-            )
+    @Nested
+    inner class OneCommandPerLine {
+
+        private fun commands(text: String) =
+            GStrictReader.blocks(text).map { b -> GStrictReader.command(b)?.let { render(it) } }.toList()
+
+        @Test
+        fun `T heads a command only as the first field`() {
+            assertEquals(listOf("T0", "M104 T0 S200", "T1"), commands("T0\nM104T0S200\nN3T1*24"))
         }
 
         @Test
-        fun `a block with no frame is plain`() {
-            assertInstanceOf(GPlainBlock::class.java, GStrictReader.blocks("G1X10").single())
+        fun `a later G or M word is a parameter of the first`() {
+            assertEquals(listOf("G53 G0 X0", "G28 M105"), commands("G53 G0 X0\nG28M105"))
+        }
+
+        @Test
+        fun `an N after the first field is a parameter`() {
+            assertEquals(listOf("M110 N7"), commands("N1M110N7*123"))
+        }
+
+        @Test
+        fun `a quoted string with no letter is an unnamed string`() {
+            val command = GStrictReader.command(GStrictReader.blocks("M117 \"Hi; there\" ; c").single())
+
+            assertEquals(GUnnamedStr(GQuotedString("Hi; there")), command!!.params.single())
+        }
+
+        @Test
+        fun `a line whose first field is not a command word has none`() {
+            assertEquals(listOf(null, null, null, null), commands("X10\nG\nG-1\n\"Hi\" G28"))
+        }
+
+        @Test
+        fun `a line with nothing in it has no command`() {
+            assertEquals(listOf(null, null), commands("; just a comment\n\n"))
+        }
+
+        @Test
+        fun `a line holding anything a command cannot has none`() {
+            assertEquals(listOf(null, null, null), commands("G1 X10 ?\nG1 5\nG28 *"))
         }
     }
 

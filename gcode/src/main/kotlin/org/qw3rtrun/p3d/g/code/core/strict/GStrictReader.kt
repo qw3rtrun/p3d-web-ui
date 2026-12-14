@@ -2,7 +2,19 @@ package org.qw3rtrun.p3d.g.code.core.strict
 
 import org.qw3rtrun.p3d.g.code.core.block.GBlock
 import org.qw3rtrun.p3d.g.code.core.block.GBlockReader
+import org.qw3rtrun.p3d.g.code.core.block.valueIndex
+import org.qw3rtrun.p3d.g.code.core.command.GCommand
+import org.qw3rtrun.p3d.g.code.core.command.GFlagWord
+import org.qw3rtrun.p3d.g.code.core.command.GParameterWord
+import org.qw3rtrun.p3d.g.code.core.command.GUnnamedStr
+import org.qw3rtrun.p3d.g.code.core.command.GWord
+import org.qw3rtrun.p3d.g.code.core.command.isCommandLetter
+import org.qw3rtrun.p3d.g.code.core.command.isCommandNumber
 import org.qw3rtrun.p3d.g.code.core.token.GChecksum
+import org.qw3rtrun.p3d.g.code.core.token.GComment
+import org.qw3rtrun.p3d.g.code.core.token.GNumber
+import org.qw3rtrun.p3d.g.code.core.token.GSeparator
+import org.qw3rtrun.p3d.g.code.core.token.GValue
 import org.qw3rtrun.p3d.g.code.core.token.GFloat
 import org.qw3rtrun.p3d.g.code.core.token.GInt
 import org.qw3rtrun.p3d.g.code.core.token.GLetter
@@ -34,8 +46,12 @@ import java.math.BigDecimal
  *   since a string argument is an unnamed quoted string (`M117 "Hello"`).
  *
  * Whitespace is optional everywhere outside a string or comment, because every token's kind is decided
- * by its first character: `N1G1X10*NN;c` reads as `N1 G1 X10*NN ;c`. `T` heading a command only at
- * the start of a line is `isCommandLetter`'s rule, applied above this layer as for the general dialect.
+ * by its first character: `N1G1X10*NN;c` reads as `N1 G1 X10*NN ;c`.
+ *
+ * **One command per line**: [command] reads a block's first field as its command and every later
+ * field as a parameter of it - `G53 G0 X0` is `G53` with `G0` and `X0`, `M104 T0` is `M104` with `T0`.
+ * That is Marlin's reading, which executes only a line's first command, and it is what lets a `T` or
+ * a `G` be told apart without knowing any command number.
  *
  * Portable-core style (`low-level-protocol-dev`): ASCII predicates spelled out - duplicated from
  * `GTokenizer` deliberately, so a port takes this file whole - and one lookahead slot, written by each
@@ -73,6 +89,63 @@ object GStrictReader {
      */
     fun blocks(gcode: CharSequence): Sequence<GBlock> =
         Sequence { GBlockReader(GStrictTokenizerIterator(gcode.iterator())) }
+
+    /**
+     * The one command of a block, by spec 11's rule: the block's first field is the command word - `G`,
+     * `M` or `T` with a spec 4.1 number - and every later field is a parameter of it, a later `G0`,
+     * `M105` or `T0` included. A quoted string with no letter in front of it is an unnamed string.
+     *
+     * Reads [GBlock.body], so a framed block's `N` and `*` fields are not fields here. Null when there
+     * is no command - no field at all, or a first field that is not a command word - and when the body
+     * holds anything a command cannot: a `GUnknown`, a stray number, a `*`.
+     *
+     * ```
+     * GStrictReader.command(GStrictReader.blocks("G53 G0 X0").first())   // G53 with parameters G0, X0
+     * GStrictReader.command(GStrictReader.blocks("X10").first())         // null
+     * ```
+     *
+     * @param block a block this reader read
+     * @return its command, or null
+     */
+    fun command(block: GBlock): GCommand? {
+        val tokens = block.body
+        var head: GParameterWord<GNumber>? = null
+        val params = ArrayList<GWord>()
+        var i = 0
+        while (i < tokens.size) {
+            val token = tokens[i]
+            if (token is GSeparator || token is GComment) {
+                i++
+                continue
+            }
+            if (token is GLetter) {
+                val j = tokens.valueIndex(i)
+                if (head == null) {
+                    val number = if (j < 0) null else tokens[j]
+                    if (number !is GNumber) return null
+                    // spec 11: the first field heads the line, and only a command word can
+                    if (!isCommandLetter(token.letter, true) || !isCommandNumber(number.lexeme)) return null
+                    head = GParameterWord(token, number, tokens.subList(i, j + 1))
+                    i = j + 1
+                } else if (j < 0) {
+                    params.add(GFlagWord(token))
+                    i++
+                } else {
+                    params.add(GParameterWord(token, tokens[j] as GValue, tokens.subList(i, j + 1)))
+                    i = j + 1
+                }
+                continue
+            }
+            if (head != null && token is GQuotedString) {
+                params.add(GUnnamedStr(token))
+                i++
+                continue
+            }
+            return null
+        }
+        if (head == null) return null
+        return GCommand(head, params)
+    }
 }
 
 private fun isDigit(c: Char) = c >= '0' && c <= '9'

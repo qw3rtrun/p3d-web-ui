@@ -32,8 +32,6 @@ class GStrictWriterTest {
 
     private val spaced = GStrictWriter()
     private val compact = GStrictWriter(noWhitespace = true)
-    private val spacedOneLine = GStrictWriter(oneCommandPerLine = false)
-    private val compactOneLine = GStrictWriter(noWhitespace = true, oneCommandPerLine = false)
 
     private fun cmd(letter: Char, number: Int, vararg params: GWord) =
         GCommand(GLetter(letter), GInt(number), params.toList())
@@ -128,8 +126,11 @@ class GStrictWriterTest {
         }
 
         @Test
-        fun `several commands share one frame when they share a line`() {
-            assertEquals("N1G53G0X0*33", compactOneLine.frame(1, GBlockDraft(cmd('G', 53), cmd('G', 0, p('X', 0)))))
+        fun `a later G word on the line is a parameter of the first`() {
+            val g53 = cmd('G', 53, p('G', 0), p('X', 0))
+
+            assertEquals("N1G53G0X0*33", compact.frame(1, g53))
+            assertEquals("G53 G0 X0", spaced.encode(g53))
         }
     }
 
@@ -137,11 +138,6 @@ class GStrictWriterTest {
     inner class OneCommandPerLine {
 
         private val twoCommands = GBlockDraft(cmd('G', 28), cmd('M', 105))
-
-        @Test
-        fun `is the default`() {
-            assertEquals(true, GStrictWriter().oneCommandPerLine)
-        }
 
         @Test
         fun `each command goes on its own line`() {
@@ -170,7 +166,7 @@ class GStrictWriterTest {
 
         @Test
         fun `every line reads back as a verified block, numbered in order`() {
-            val blocks = GStrictReader.blocks(compact.frame(1, GBlockDraft(cmd('G', 53), cmd('G', 0, p('X', 0))))).toList()
+            val blocks = GStrictReader.blocks(compact.frame(1, twoCommands)).toList()
 
             assertEquals(listOf(1, 2), blocks.map { (it as GFramedBlock).number.int })
         }
@@ -182,16 +178,16 @@ class GStrictWriterTest {
 
             assertEquals(listOf(5, 5), blocks.map { (it as GFramedBlock).checksum.lexeme.length }, text)
         }
-
-        @Test
-        fun `off, the commands share one line`() {
-            assertEquals("G28 M105", spacedOneLine.encode(twoCommands))
-            assertEquals("G28M105", compactOneLine.encode(twoCommands))
-        }
     }
 
     @Nested
     inner class Refusals {
+
+        @Test
+        fun `a command word that is not G, M or T with a command number`() {
+            assertThrows<IllegalArgumentException> { spaced.encode(cmd('X', 10)) }
+            assertThrows<IllegalArgumentException> { spaced.encode(GCommand(GLetter('G'), GInt(-1))) }
+        }
 
         @Test
         fun `a bare string`() {
@@ -247,43 +243,44 @@ class GStrictWriterTest {
                 spaced.encode(GBlockDraft(cmd('G', 28), GCommentPart(GTailComment("c", "//"))))
             }
         }
-
-        @Test
-        fun `a T command after another on the same line, which would read back as a parameter`() {
-            assertThrows<IllegalArgumentException> { compactOneLine.encode(GBlockDraft(cmd('G', 28), cmd('T', 0))) }
-        }
     }
 
     @Nested
     inner class RoundTrip {
 
-        private val drafts = listOf(
-            GBlockDraft(g1),
-            GBlockDraft(cmd('G', 28, flag('X'), flag('Y'))),
-            GBlockDraft(cmd('M', 117, str("Hello; *World*"))),
-            GBlockDraft(cmd('M', 118, p('P', 1), str("ello"))),
-            GBlockDraft(cmd('T', 0)),
-            GBlockDraft(cmd('M', 104, p('T', 0), p('S', 200))),
-            GBlockDraft(cmd('G', 53), cmd('G', 0, p('X', 0))),
-            GBlockDraft(cmd('G', 1, p('X', 1), p('E', 5)), GCommentPart(GTailComment(" extrude"))),
+        private val commands = listOf(
+            g1,
+            cmd('G', 28, flag('X'), flag('Y')),
+            cmd('M', 117, str("Hello; *World*")),
+            cmd('M', 118, p('P', 1), str("ello")),
+            cmd('M', 587, GParameterWord(GLetter('S'), GQuotedString("net")), flag('X')),
+            cmd('T', 0),
+            cmd('M', 104, p('T', 0), p('S', 200)),
+            cmd('G', 53, p('G', 0), p('X', 0)),
+            cmd('M', 110, p('N', 7)),
+            GCommand(GParameterWord(GLetter('G'), GFloat("29.1")), listOf(p('X', 1))),
         )
 
-        private val writers = listOf(spaced, compact, spacedOneLine, compactOneLine)
-
         @Test
-        fun `every setting frames blocks that verify`() {
-            for (draft in drafts) for (writer in writers) {
-                val text = writer.frame(42, draft)
-                for (block in GStrictReader.blocks(text)) assertInstanceOf(GFramedBlock::class.java, block, text)
+        fun `every line reads back as the command it was written from`() {
+            for (writer in listOf(spaced, compact)) {
+                val text = writer.frame(42, GBlockDraft(commands + GCommentPart(GTailComment(" end"))))
+                val blocks = GStrictReader.blocks(text).toList()
+
+                assertEquals(commands.size, blocks.size, text)
+                for (i in commands.indices) {
+                    assertInstanceOf(GFramedBlock::class.java, blocks[i], text)
+                    assertEquals(commands[i], GStrictReader.command(blocks[i]), text)
+                }
             }
         }
 
         @Test
-        fun `whitespace is the only difference between the two whitespace settings`() {
-            for (draft in drafts) for (pair in listOf(spaced to compact, spacedOneLine to compactOneLine)) {
-                val a = GStrictReader.tokens(pair.first.encode(draft)).filter { it !is GWhitespace }.toList()
-                val b = GStrictReader.tokens(pair.second.encode(draft)).filter { it !is GWhitespace }.toList()
-                assertEquals(a, b, pair.second.encode(draft))
+        fun `whitespace is the only difference between the two settings`() {
+            for (command in commands) {
+                val a = GStrictReader.tokens(spaced.encode(command)).filter { it !is GWhitespace }.toList()
+                val b = GStrictReader.tokens(compact.encode(command)).filter { it !is GWhitespace }.toList()
+                assertEquals(a, b, compact.encode(command))
             }
         }
     }

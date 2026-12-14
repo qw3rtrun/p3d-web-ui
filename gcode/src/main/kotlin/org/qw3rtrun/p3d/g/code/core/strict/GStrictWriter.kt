@@ -19,14 +19,16 @@ import org.qw3rtrun.p3d.g.code.core.token.GValue
 
 /**
  * The strict dialect's writer, GCODE_spec.md section 11: the same commands and drafts `GEncoder`
- * takes, written so that `GStrictReader.command` reads each line back as the command it was written
- * from.
+ * takes, plus a [GStrictLine], written so that `GStrictReader.line` reads each line back as what it was
+ * written from.
  *
  * **One command per line, always** - spec 11's rule that a line's first field is its command and
- * every later field, `G0` and `T0` included, a parameter of it. So `G53 G0 X0` is written from
- * `G53` with the parameters `G0` and `X0`, and a draft holding two commands is two lines: [frame]
- * numbers them consecutively from the number it is given, each with its own checksum, and puts a
- * trailing comment after the last. The caller's line counter then advances by the number of commands.
+ * every later field, `G0` and `T0` included, a parameter of it. A draft holding two commands is two
+ * lines: [frame] numbers them consecutively from the number it is given, each with its own checksum,
+ * and puts a trailing comment after the last. The caller's line counter then advances by the number
+ * of commands. The one line that carries two commands is a [GStrictLine] whose `G53` chains another:
+ * `G53 G0 X0` moves once in machine coordinates, while the draft `[G53, G0 X0]` - two lines - switches
+ * to them for good and then moves. Neither form is turned into the other.
  *
  * [noWhitespace] is the one setting. Off, the bytes are `GEncoder`'s - a single space between words,
  * after the line number and before a trailing comment. On, there is no separator at all:
@@ -41,6 +43,8 @@ import org.qw3rtrun.p3d.g.code.core.token.GValue
  * since a draft is built rather than read:
  *
  * - a command word that is not `G`, `M` or `T` with a spec 4.1 number - it would not read back as one;
+ * - a `G53` with parameters, which `chain()` would read as the next command; a chain after anything
+ *   but `G53`; a chained `G53`;
  * - a bare string (`GUnquotedString`) or an expression, anywhere;
  * - a quoted string holding `"`, `\`, CR or LF - the dialect has no escape;
  * - a flag directly before an unnamed string: `M32 P "f"` reads back as `P` with the value `"f"`,
@@ -72,6 +76,35 @@ class GStrictWriter(val noWhitespace: Boolean = false) {
         appendCommand(out, command)
         return out.toString()
     }
+
+    /**
+     * One line as text - its command, and the command `G53` chains, if any - without a terminator.
+     *
+     * ```
+     * GStrictWriter().encode(GStrictLine(g53, g0))   // "G53 G0 X0" - the move alone in machine space
+     * ```
+     *
+     * @param line the line to write
+     * @return its bytes
+     * @throws IllegalArgumentException when the dialect cannot carry it
+     */
+    fun encode(line: GStrictLine): String {
+        val out = StringBuilder()
+        appendLine(out, line)
+        return out.toString()
+    }
+
+    /**
+     * One line, framed: `N<number><line>*<checksum>`, a chained command inside the same frame.
+     *
+     * @param number the line number
+     * @param line the line to frame
+     * @param checksum a fresh calculator; [XorCheckSum] by default
+     * @return the framed line, without a terminator
+     * @throws IllegalArgumentException when the dialect cannot carry the line
+     */
+    fun frame(number: Int, line: GStrictLine, checksum: CheckSumCalculator = XorCheckSum()): String =
+        frame(number, encode(line), checksum)
 
     /**
      * A draft as unframed lines, one per command, joined by `\n`, with a trailing comment on the last.
@@ -182,11 +215,23 @@ class GStrictWriter(val noWhitespace: Boolean = false) {
         out.append(';').append(text)
     }
 
+    private fun appendLine(out: StringBuilder, line: GStrictLine) {
+        appendCommand(out, line.command)
+        val chained = line.chained ?: return
+        require(isChainPrefix(line.command.head)) { "spec 11: only G53 chains a command" }
+        require(!isChainPrefix(chained.head)) { "spec 11: a chain is one level deep" }
+        separate(out)
+        appendCommand(out, chained)
+    }
+
     private fun appendCommand(out: StringBuilder, command: GCommand) {
         val head = command.head
         val letter = head.id
         require(letter is GLetter && isCommandLetter(letter.letter, true) && isCommandNumber(head.value.lexeme)) {
             "spec 11: a line starts with a G, M or T command word, not ${letter.rawText()}${head.value.rawText()}"
+        }
+        require(!isChainPrefix(head) || command.params.isEmpty()) {
+            "spec 11: G53 takes no parameters - chain() reads what follows it as the next command"
         }
         out.append(letter.rawText()).append(head.value.lexeme)
 

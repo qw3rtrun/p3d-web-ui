@@ -656,10 +656,19 @@ What it changes:
 4. **One command per line.** The line's first field, after the optional `N<n>`, is its command word:
    `G`, `M` or `T` with a [§4.1](#41-command-letters) number. Every later field is a parameter of that
    command, including a `G`, `M`, `T` or `N` word: `T0` is a tool change, `M104 T0 S200` is not.
-   `G53 G0 X0` is `G53` with the parameters `G0` and `X0`. A line whose first field is not a command
+   `G28 G0 X0` is `G28` with the parameters `G0` and `X0`. A line whose first field is not a command
    word has no command. This is Marlin's reading, since Marlin executes only the first command of a
    line ([§10](#10-dialect-matrix)). It also means a reader can classify a word without knowing any
    command number.
+
+   **The one exception is `G53`**, the only command Marlin chains (`CNC_COORDINATE_SYSTEMS`,
+   `parser.chain()`). `G53` alone on a line selects the machine coordinate system until a
+   `G54`–`G59`. When a command follows it on the same line, Marlin re-parses the rest of the line
+   from the token after `G53`, runs that command without the workspace offset, and then restores the
+   previous system. So the command word right after `G53` starts a *chained* command, and the later
+   fields are that command's parameters: `G53 G0 X0` is `G53` chaining `G0 X0`. `G53` itself takes no
+   parameters, because whatever follows it is the next command. A chain is one level deep. `chain()`
+   does not filter what it chains, so any command word may follow `G53`.
 5. **No `( )` comment and no `{ }` / `[ ]` expression.** Stock Marlin reads neither. Each delimiter is
    a lexical error.
 
@@ -671,14 +680,16 @@ Three consequences for a writer:
 * **A tail comment comes last**, after the `*` field, as [§5](#5-line-block-structure) already
   requires.
 * **Two commands are two lines**, each framed with the next line number. Written on one line, the
-  second would read back as a parameter of the first. A modal prefix is written as the parameters it
-  is: `G53` with the parameters `G0 X0`.
+  second would read back as a parameter of the first, or after `G53` as a chained command.
+  `G53\nG0 X0` (switch the coordinate system, then move) and `G53 G0 X0` (one move in machine
+  coordinates) are different G-code. A writer never adds or drops the line break between them.
 
 Grammar, replacing [§2.3](#23-grammar-ebnf)'s rules where they differ:
 
 ```ebnf
-line           = [ ws ] [ line-number ] [ ws ] [ command ] [ checksum ] [ ws ] [ tail-comment ] eol ;
+line           = [ ws ] [ line-number ] [ ws ] [ command | chain ] [ checksum ] [ ws ] [ tail-comment ] eol ;
 command        = command-word { [ ws ] ( word | unnamed-string ) } [ ws ] ;
+chain          = "G53" [ ws ] command ;    (* the chained command is not itself a G53 *)
 command-word   = ( "G" | "M" | "T" ) unsigned-int [ "." unsigned-int ] ;
 word           = letter [ ws ] [ value ] ;
 value          = number | quoted-string ;
@@ -1189,9 +1200,9 @@ both directions.
 |---|---|
 | Tokens ([§11](#11-strict-dialect)) | `GStrictReader.tokens(text)` |
 | Blocks | `GStrictReader.blocks(text)` — the general `GBlockReader` over the strict tokens |
-| A line's one command (rule 4) | `GStrictReader.command(block): GCommand?` |
-| A command or draft as bytes | `GStrictWriter(noWhitespace).encode(command)` / `encode(draft)` |
-| Framing | `GStrictWriter(noWhitespace).frame(number, command \| draft \| payload, checksum)` |
+| A line: its command, and the command `G53` chains (rule 4) | `GStrictLine(command, chained)`, read by `GStrictReader.line(block): GStrictLine?` |
+| A command, line or draft as bytes | `GStrictWriter(noWhitespace).encode(command \| line \| draft)` |
+| Framing | `GStrictWriter(noWhitespace).frame(number, command \| line \| draft \| payload, checksum)` |
 
 The lexer differs from `GTokenizer` in exactly the places §11 lists, and is otherwise the same
 one-pass scan with one character of lookahead:
@@ -1202,12 +1213,15 @@ one-pass scan with one character of lookahead:
   token;
 * `(`, `)`, `{` and `}` are one-character `GUnknown`s.
 
-`command(block)` applies rule 4 to a block's `body`, so a framed block's `N` and `*` fields are not
+`line(block)` applies rule 4 to a block's `body`, so a framed block's `N` and `*` fields are not
 counted. The first field must be a command word. Every later letter is a flag or a parameter, and an
-unpaired quoted string is a `GUnnamedStr`. It returns null when there is no command word first, or
-when the body holds anything a command cannot: a `GUnknown`, a stray number or a `*`.
+unpaired quoted string is a `GUnnamedStr`. After `G53`, the next field must be a command word, and it
+starts `chained`. It returns null when there is no command word first, or when the body holds
+anything a line cannot: a `GUnknown`, a stray number, a `*`, a parameter on `G53`, or a chained `G53`.
 
-The writer always writes one command per line, the other half of rule 4. `frame(n, draft)` numbers
+The writer always writes one command per line, the other half of rule 4. A `GStrictLine` with a
+chained command is the one line that carries two: `encode(GStrictLine(g53, g0))` is `G53 G0 X0`, while
+the draft `[g53, g0]` is two lines. `frame(n, draft)` numbers
 the lines `n`, `n+1`, … and gives each its own checksum: `N1 G28*18\nN2 M105*37`. The first line uses
 the calculator passed in. The rest use a fresh calculator of the algorithm that the first line's
 checksum width names (`checkSumCalculatorFor`, [§8.1](#8-checksum-and-crc)). A trailing comment goes
@@ -1219,6 +1233,7 @@ A draft the dialect cannot carry is a programmer error, not malformed input, so 
 `IllegalArgumentException` instead of returning a value. Such drafts are:
 
 * a command word that is not `G`, `M` or `T` with a [§4.1](#41-command-letters) number;
+* a `G53` with parameters, a chain after anything but `G53`, or a chained `G53`;
 * a `GUnquotedString` or an expression anywhere;
 * a quoted string holding `"`, `\`, CR or LF;
 * a flag directly before a `GUnnamedStr`;
@@ -1230,7 +1245,9 @@ Verified by running (`GStrictReaderTest`, `GStrictWriterTest`):
 * every token stream re-prints its input byte for byte, including all 128 ASCII characters;
 * with either setting, every test command is written on its own framed line, the line numbers run in
   order, every line keeps the caller's algorithm, and `command` reads each line back as the command
-  it was written from. The test commands include `G53 G0 X0`, `M104 T0 S200` and `M110 N7`;
+  it was written from. The test commands include `G28 G0 X0`, `M104 T0 S200` and `M110 N7`;
+* a chain is framed as one line and reads back as the same `GStrictLine`, with a chained `G0`, `G1`
+  (with a `T` parameter) or `M117`;
 * the two whitespace settings differ only in whitespace tokens.
 
 Not yet done:
@@ -1238,6 +1255,8 @@ Not yet done:
 * no Marlin decoder reads an unnamed quoted string as a command's argument. `MarlinWords.stringArg`
   reassembles [§3.4](#34-string-values)a bare strings;
 * the transport does not use the dialect yet, and no line has been checked against a live Marlin.
+  The `G53` reading comes from Marlin's source (`G53-G59.cpp`, `parser.cpp`, bugfix-2.1.x), not from
+  a run.
 
 ---
 

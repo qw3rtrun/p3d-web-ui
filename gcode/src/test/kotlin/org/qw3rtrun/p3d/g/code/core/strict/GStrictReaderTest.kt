@@ -8,6 +8,8 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import org.qw3rtrun.p3d.g.code.core.block.GFramedBlock
 import org.qw3rtrun.p3d.g.code.core.block.GPlainBlock
+import org.qw3rtrun.p3d.g.code.core.command.GCommand
+import org.qw3rtrun.p3d.g.code.core.command.GParameterWord
 import org.qw3rtrun.p3d.g.code.core.command.GUnnamedStr
 import org.qw3rtrun.p3d.g.code.core.command.GWordReader
 import org.qw3rtrun.p3d.g.code.core.token.GChecksum
@@ -171,7 +173,7 @@ class GStrictReaderTest {
     inner class OneCommandPerLine {
 
         private fun commands(text: String) =
-            GStrictReader.blocks(text).map { b -> GStrictReader.command(b)?.let { render(it) } }.toList()
+            GStrictReader.blocks(text).map { b -> GStrictReader.line(b)?.let { GStrictWriter().encode(it) } }.toList()
 
         @Test
         fun `T heads a command only as the first field`() {
@@ -180,7 +182,10 @@ class GStrictReaderTest {
 
         @Test
         fun `a later G or M word is a parameter of the first`() {
-            assertEquals(listOf("G53 G0 X0", "G28 M105"), commands("G53 G0 X0\nG28M105"))
+            val line = GStrictReader.line(GStrictReader.blocks("G28 G0 M105").single())!!
+
+            assertEquals(null, line.chained)
+            assertEquals(listOf("G0", "M105"), line.command.params.map { (it as GParameterWord<*>).raw.joinToString("") { t -> t.rawText() } })
         }
 
         @Test
@@ -190,9 +195,9 @@ class GStrictReaderTest {
 
         @Test
         fun `a quoted string with no letter is an unnamed string`() {
-            val command = GStrictReader.command(GStrictReader.blocks("M117 \"Hi; there\" ; c").single())
+            val line = GStrictReader.line(GStrictReader.blocks("M117 \"Hi; there\" ; c").single())
 
-            assertEquals(GUnnamedStr(GQuotedString("Hi; there")), command!!.params.single())
+            assertEquals(GUnnamedStr(GQuotedString("Hi; there")), line!!.command.params.single())
         }
 
         @Test
@@ -208,6 +213,68 @@ class GStrictReaderTest {
         @Test
         fun `a line holding anything a command cannot has none`() {
             assertEquals(listOf(null, null, null), commands("G1 X10 ?\nG1 5\nG28 *"))
+        }
+    }
+
+    @Nested
+    inner class G53Chain {
+
+        private fun line(text: String) = GStrictReader.line(GStrictReader.blocks(text).single())
+
+        private val g53 = GCommand(GLetter('G'), GInt(53))
+
+        @Test
+        fun `G53 alone is a line with no chained command`() {
+            assertEquals(GStrictLine(g53), line("G53"))
+            assertEquals(GStrictLine(g53), line("N1G53*62"))
+        }
+
+        @Test
+        fun `a command word after G53 starts the chained command`() {
+            val g0 = GCommand(GLetter('G'), GInt(0), listOf(GParameterWord(GLetter('X'), GInt(0))))
+
+            assertEquals(GStrictLine(g53, g0), line("G53 G0 X0"))
+            assertEquals(GStrictLine(g53, g0), line("N1 G53 G0 X0*1"))
+        }
+
+        @Test
+        fun `the chained command keeps its own parameters`() {
+            val g1 = GCommand(
+                GLetter('G'), GInt(1),
+                listOf(GParameterWord(GLetter('X'), GInt(20)), GParameterWord(GLetter('F'), GInt(300))),
+            )
+
+            assertEquals(GStrictLine(g53, g1), line("N1G53G1X20F300*103"))
+        }
+
+        @Test
+        fun `any command word chains, as Marlin's chain() does not filter`() {
+            assertEquals(GStrictLine(g53, GCommand(GLetter('T'), GInt(0))), line("G53 T0"))
+            assertEquals(GStrictLine(g53, GCommand(GLetter('M'), GInt(105))), line("G53M105"))
+        }
+
+        @Test
+        fun `a later command word in the chained command is its parameter`() {
+            val g0 = GCommand(GLetter('G'), GInt(0), listOf(GParameterWord(GLetter('T'), GInt(1))))
+
+            assertEquals(GStrictLine(g53, g0), line("G53 G0 T1"))
+        }
+
+        @Test
+        fun `only G53 chains`() {
+            assertEquals(null, line("G28 G0 X0")!!.chained)
+            assertEquals(null, line("G54 G0 X0")!!.chained)
+        }
+
+        @Test
+        fun `a chain is one level deep`() {
+            assertEquals(null, line("G53 G53 G0 X0"))
+        }
+
+        @Test
+        fun `G53 has no parameters - chain() parses whatever follows it as the next command`() {
+            assertEquals(null, line("G53 X1 G0"))
+            assertEquals(null, line("G53 \"x\""))
         }
     }
 
@@ -250,6 +317,6 @@ class GStrictReaderTest {
         }
     }
 
-    private fun render(command: org.qw3rtrun.p3d.g.code.core.command.GCommand): String =
+    private fun render(command: GCommand): String =
         GStrictWriter().encode(command)
 }

@@ -48,10 +48,11 @@ import java.math.BigDecimal
  * Whitespace is optional everywhere outside a string or comment, because every token's kind is decided
  * by its first character: `N1G1X10*NN;c` reads as `N1 G1 X10*NN ;c`.
  *
- * **One command per line**: [command] reads a block's first field as its command and every later
- * field as a parameter of it - `G53 G0 X0` is `G53` with `G0` and `X0`, `M104 T0` is `M104` with `T0`.
- * That is Marlin's reading, which executes only a line's first command, and it is what lets a `T` or
- * a `G` be told apart without knowing any command number.
+ * **One command per line**: [line] reads a block's first field as its command and every later field
+ * as a parameter of it - `M104 T0` is `M104` with `T0`, `G28 G0` is `G28` with `G0`. That is Marlin's
+ * reading, which executes only a line's first command, and it is what lets a `T` or a `G` be told apart
+ * without knowing any command number. The one exception is `G53`, which Marlin chains: `G53 G0 X0` is
+ * a [GStrictLine] of `G53` and the chained `G0 X0`.
  *
  * Portable-core style (`low-level-protocol-dev`): ASCII predicates spelled out - duplicated from
  * `GTokenizer` deliberately, so a port takes this file whole - and one lookahead slot, written by each
@@ -91,26 +92,33 @@ object GStrictReader {
         Sequence { GBlockReader(GStrictTokenizerIterator(gcode.iterator())) }
 
     /**
-     * The one command of a block, by spec 11's rule: the block's first field is the command word - `G`,
-     * `M` or `T` with a spec 4.1 number - and every later field is a parameter of it, a later `G0`,
-     * `M105` or `T0` included. A quoted string with no letter in front of it is an unnamed string.
+     * The command of a block's line, by spec 11's rule: the first field is the command word - `G`, `M`
+     * or `T` with a spec 4.1 number - and every later field is a parameter of it, a later `G0`, `M105`
+     * or `T0` included. A quoted string with no letter in front of it is an unnamed string.
+     *
+     * The one exception is `G53`, which Marlin chains (see [GStrictLine]): the command word right after
+     * it starts the chained command, whose later fields are its own parameters. `G53` takes no
+     * parameters, since `chain()` reads whatever follows it as the next command.
      *
      * Reads [GBlock.body], so a framed block's `N` and `*` fields are not fields here. Null when there
      * is no command - no field at all, or a first field that is not a command word - and when the body
-     * holds anything a command cannot: a `GUnknown`, a stray number, a `*`.
+     * holds anything a line cannot: a `GUnknown`, a stray number, a `*`, a parameter on `G53`, or a
+     * chained `G53`.
      *
      * ```
-     * GStrictReader.command(GStrictReader.blocks("G53 G0 X0").first())   // G53 with parameters G0, X0
-     * GStrictReader.command(GStrictReader.blocks("X10").first())         // null
+     * GStrictReader.line(GStrictReader.blocks("G28 G0 X0").first())   // G28 with parameters G0, X0
+     * GStrictReader.line(GStrictReader.blocks("G53 G0 X0").first())   // G53, chaining G0 X0
+     * GStrictReader.line(GStrictReader.blocks("X10").first())         // null
      * ```
      *
      * @param block a block this reader read
-     * @return its command, or null
+     * @return its line, or null
      */
-    fun command(block: GBlock): GCommand? {
+    fun line(block: GBlock): GStrictLine? {
         val tokens = block.body
+        var prefix: GCommand? = null
         var head: GParameterWord<GNumber>? = null
-        val params = ArrayList<GWord>()
+        var params = ArrayList<GWord>()
         var i = 0
         while (i < tokens.size) {
             val token = tokens[i]
@@ -118,14 +126,18 @@ object GStrictReader {
                 i++
                 continue
             }
+            // spec 11: right after G53, chain() reads the next command - G53 has no parameters
+            val chaining = head != null && prefix == null && params.isEmpty() && isChainPrefix(head)
             if (token is GLetter) {
                 val j = tokens.valueIndex(i)
-                if (head == null) {
-                    val number = if (j < 0) null else tokens[j]
-                    if (number !is GNumber) return null
-                    // spec 11: the first field heads the line, and only a command word can
-                    if (!isCommandLetter(token.letter, true) || !isCommandNumber(number.lexeme)) return null
-                    head = GParameterWord(token, number, tokens.subList(i, j + 1))
+                val number = if (j < 0) null else tokens[j]
+                val commandWord = number is GNumber && isCommandLetter(token.letter, true) &&
+                    isCommandNumber(number.lexeme)
+                if (head == null || chaining) {
+                    if (!commandWord) return null
+                    if (head != null) prefix = GCommand(head, params)
+                    head = GParameterWord(token, number as GNumber, tokens.subList(i, j + 1))
+                    params = ArrayList()
                     i = j + 1
                 } else if (j < 0) {
                     params.add(GFlagWord(token))
@@ -136,7 +148,7 @@ object GStrictReader {
                 }
                 continue
             }
-            if (head != null && token is GQuotedString) {
+            if (head != null && !chaining && token is GQuotedString) {
                 params.add(GUnnamedStr(token))
                 i++
                 continue
@@ -144,7 +156,10 @@ object GStrictReader {
             return null
         }
         if (head == null) return null
-        return GCommand(head, params)
+        val command = GCommand(head, params)
+        if (prefix == null) return GStrictLine(command)
+        if (isChainPrefix(head)) return null // spec 11: a chain is one level deep
+        return GStrictLine(prefix, command)
     }
 }
 

@@ -127,10 +127,36 @@ class GStrictWriterTest {
 
         @Test
         fun `a later G word on the line is a parameter of the first`() {
-            val g53 = cmd('G', 53, p('G', 0), p('X', 0))
+            assertEquals("G28 G0 X0", spaced.encode(cmd('G', 28, p('G', 0), p('X', 0))))
+        }
+    }
 
-            assertEquals("N1G53G0X0*33", compact.frame(1, g53))
-            assertEquals("G53 G0 X0", spaced.encode(g53))
+    @Nested
+    inner class G53Chain {
+
+        private val g53 = cmd('G', 53)
+        private val g0 = cmd('G', 0, p('X', 0))
+
+        @Test
+        fun `a chained command shares the G53 line`() {
+            assertEquals("G53 G0 X0", spaced.encode(GStrictLine(g53, g0)))
+            assertEquals("G53G0X0", compact.encode(GStrictLine(g53, g0)))
+        }
+
+        @Test
+        fun `a chain is framed as one line`() {
+            assertEquals("N1 G53 G0 X0*1", spaced.frame(1, GStrictLine(g53, g0)))
+            assertEquals("N1G53G0X0*33", compact.frame(1, GStrictLine(g53, g0)))
+        }
+
+        @Test
+        fun `G53 alone stays alone on its line`() {
+            assertEquals("N1 G53*30", spaced.frame(1, GStrictLine(g53)))
+        }
+
+        @Test
+        fun `G53 then a move as two commands is two lines - the permanent switch, then the move`() {
+            assertEquals("N1 G53*30\nN2 G0 X0*99", spaced.frame(1, GBlockDraft(g53, g0)))
         }
     }
 
@@ -187,6 +213,22 @@ class GStrictWriterTest {
         fun `a command word that is not G, M or T with a command number`() {
             assertThrows<IllegalArgumentException> { spaced.encode(cmd('X', 10)) }
             assertThrows<IllegalArgumentException> { spaced.encode(GCommand(GLetter('G'), GInt(-1))) }
+        }
+
+        @Test
+        fun `a parameter on G53, which chain() would read as the next command`() {
+            assertThrows<IllegalArgumentException> { spaced.encode(cmd('G', 53, p('G', 0), p('X', 0))) }
+            assertThrows<IllegalArgumentException> { spaced.encode(GStrictLine(cmd('G', 53, p('X', 1)), cmd('G', 0))) }
+        }
+
+        @Test
+        fun `a chain after anything but G53`() {
+            assertThrows<IllegalArgumentException> { spaced.encode(GStrictLine(cmd('G', 28), cmd('G', 0))) }
+        }
+
+        @Test
+        fun `a chain more than one level deep`() {
+            assertThrows<IllegalArgumentException> { spaced.encode(GStrictLine(cmd('G', 53), cmd('G', 53))) }
         }
 
         @Test
@@ -256,7 +298,8 @@ class GStrictWriterTest {
             cmd('M', 587, GParameterWord(GLetter('S'), GQuotedString("net")), flag('X')),
             cmd('T', 0),
             cmd('M', 104, p('T', 0), p('S', 200)),
-            cmd('G', 53, p('G', 0), p('X', 0)),
+            cmd('G', 28, p('G', 0), p('X', 0)),
+            cmd('G', 53),
             cmd('M', 110, p('N', 7)),
             GCommand(GParameterWord(GLetter('G'), GFloat("29.1")), listOf(p('X', 1))),
         )
@@ -270,8 +313,21 @@ class GStrictWriterTest {
                 assertEquals(commands.size, blocks.size, text)
                 for (i in commands.indices) {
                     assertInstanceOf(GFramedBlock::class.java, blocks[i], text)
-                    assertEquals(commands[i], GStrictReader.command(blocks[i]), text)
+                    assertEquals(GStrictLine(commands[i]), GStrictReader.line(blocks[i]), text)
                 }
+            }
+        }
+
+        @Test
+        fun `a chain reads back as the chain it was written from`() {
+            val chains = listOf(
+                GStrictLine(cmd('G', 53), cmd('G', 0, p('X', 0), p('Y', 0))),
+                GStrictLine(cmd('G', 53), cmd('G', 1, p('X', 20), p('T', 1))),
+                GStrictLine(cmd('G', 53), cmd('M', 117, str("native"))),
+            )
+            for (writer in listOf(spaced, compact)) for (chain in chains) {
+                val text = writer.frame(9, chain)
+                assertEquals(chain, GStrictReader.line(GStrictReader.blocks(text).single()), text)
             }
         }
 

@@ -31,7 +31,8 @@ import org.qw3rtrun.p3d.g.code.core.token.GWhitespace
 class GStrictWriterTest {
 
     private val spaced = GStrictWriter()
-    private val compact = GStrictWriter(noWhitespace = true)
+    private val compact = GStrictWriter(noWhitespace = true, spaceAfterLineNumber = false)
+    private val compactSafe = GStrictWriter(noWhitespace = true)
 
     private fun cmd(letter: Char, number: Int, vararg params: GWord) =
         GCommand(GLetter(letter), GInt(number), params.toList())
@@ -49,23 +50,23 @@ class GStrictWriterTest {
 
         @Test
         fun `words are separated by one space by default`() {
-            assertEquals("G1 X10 Y-2.5 F300", spaced.encode(g1))
+            assertEquals("G1 X10 Y-2.5 F300\n", spaced.encode(g1))
         }
 
         @Test
         fun `without whitespace the words are adjacent`() {
-            assertEquals("G1X10Y-2.5F300", compact.encode(g1))
+            assertEquals("G1X10Y-2.5F300\n", compact.encode(g1))
         }
 
         @Test
         fun `flags are adjacent letters`() {
-            assertEquals("G28XY", compact.encode(cmd('G', 28, flag('X'), flag('Y'))))
+            assertEquals("G28XY\n", compact.encode(cmd('G', 28, flag('X'), flag('Y'))))
         }
 
         @Test
         fun `an unnamed string follows the command word`() {
-            assertEquals("M117 \"Hello World\"", spaced.encode(cmd('M', 117, str("Hello World"))))
-            assertEquals("M117\"Hello World\"", compact.encode(cmd('M', 117, str("Hello World"))))
+            assertEquals("M117 \"Hello World\"\n", spaced.encode(cmd('M', 117, str("Hello World"))))
+            assertEquals("M117\"Hello World\"\n", compact.encode(cmd('M', 117, str("Hello World"))))
         }
 
         @Test
@@ -76,12 +77,12 @@ class GStrictWriterTest {
                 GParameterWord(GLetter('P'), GQuotedString("pa ss;word")),
             )
 
-            assertEquals("M587S\"net\"P\"pa ss;word\"", compact.encode(m587))
+            assertEquals("M587S\"net\"P\"pa ss;word\"\n", compact.encode(m587))
         }
 
         @Test
         fun `a subcode stays on the command number`() {
-            assertEquals("G29.1X1", compact.encode(GCommand(GParameterWord(GLetter('G'), GFloat("29.1")), listOf(p('X', 1)))))
+            assertEquals("G29.1X1\n", compact.encode(GCommand(GParameterWord(GLetter('G'), GFloat("29.1")), listOf(p('X', 1)))))
         }
     }
 
@@ -90,13 +91,44 @@ class GStrictWriterTest {
 
         @Test
         fun `a spaced frame is the general dialect's`() {
-            assertEquals("N1 G28*18", spaced.frame(1, cmd('G', 28)))
+            assertEquals("N1 G28*18\n", spaced.frame(1, cmd('G', 28)))
         }
 
         @Test
         fun `a compact frame has no space after the line number`() {
-            assertEquals("N1G28*50", compact.frame(1, cmd('G', 28)))
-            assertEquals("N1G1X10Y-2.5F300*120", compact.frame(1, g1))
+            assertEquals("N1G28*50\n", compact.frame(1, cmd('G', 28)))
+            assertEquals("N1G1X10Y-2.5F300*120\n", compact.frame(1, g1))
+        }
+
+        @Test
+        fun `a compact frame keeps the space after the line number by default`() {
+            // qw3rtrun/Marlin#2: M28 crashes on N1G28 and saves only "X0" of N1G1 X0
+            assertEquals("N1 G28*18\n", compactSafe.frame(1, cmd('G', 28)))
+            assertEquals("N1 G1X10Y-2.5F300*88\n", compactSafe.frame(1, g1))
+            assertEquals("N7 M117\"Hi\"*2\n", compactSafe.frame(7, "M117\"Hi\""))
+        }
+
+        @Test
+        fun `the space after the line number is kept in every line of a draft`() {
+            assertEquals("N1 G28*18\nN2 M105*37\n", compactSafe.frame(1, GBlockDraft(cmd('G', 28), cmd('M', 105))))
+        }
+
+        @Test
+        fun `the setting does not touch unframed bytes`() {
+            assertEquals(compact.encode(g1), compactSafe.encode(g1))
+        }
+
+        @Test
+        fun `a spaced frame always has the space`() {
+            assertEquals("N1 G28*18\n", GStrictWriter(spaceAfterLineNumber = false).frame(1, cmd('G', 28)))
+        }
+
+        @Test
+        fun `a frame with the space reads back as the same block`() {
+            val block = GStrictReader.blocks(compactSafe.frame(1, g1)).single()
+
+            assertInstanceOf(GFramedBlock::class.java, block)
+            assertEquals(g1, GStrictReader.command(block))
         }
 
         @Test
@@ -109,54 +141,43 @@ class GStrictWriterTest {
 
         @Test
         fun `a payload is framed verbatim`() {
-            assertEquals("N7M117\"Hi\"*34", compact.frame(7, "M117\"Hi\""))
+            assertEquals("N7M117\"Hi\"*34\n", compact.frame(7, "M117\"Hi\""))
         }
 
         @Test
         fun `a trailing comment goes after the checksum`() {
             val draft = GBlockDraft(cmd('G', 28), GCommentPart(GTailComment(" home")))
 
-            assertEquals("N1 G28*18 ; home", spaced.frame(1, draft))
-            assertEquals("N1G28*50; home", compact.frame(1, draft))
+            assertEquals("N1 G28*18 ; home\n", spaced.frame(1, draft))
+            assertEquals("N1G28*50; home\n", compact.frame(1, draft))
         }
 
         @Test
         fun `a block of only a comment is not framed`() {
-            assertEquals("; only", compact.frame(1, GBlockDraft(GCommentPart(GTailComment(" only")))))
+            assertEquals("; only\n", compact.frame(1, GBlockDraft(GCommentPart(GTailComment(" only")))))
         }
 
         @Test
         fun `a later G word on the line is a parameter of the first`() {
-            assertEquals("G28 G0 X0", spaced.encode(cmd('G', 28, p('G', 0), p('X', 0))))
+            assertEquals("G28 G0 X0\n", spaced.encode(cmd('G', 28, p('G', 0), p('X', 0))))
         }
     }
 
     @Nested
-    inner class G53Chain {
+    inner class G53 {
 
         private val g53 = cmd('G', 53)
         private val g0 = cmd('G', 0, p('X', 0))
 
         @Test
-        fun `a chained command shares the G53 line`() {
-            assertEquals("G53 G0 X0", spaced.encode(GStrictLine(g53, g0)))
-            assertEquals("G53G0X0", compact.encode(GStrictLine(g53, g0)))
+        fun `G53 is a command alone on its line`() {
+            assertEquals("N1 G53*30\n", spaced.frame(1, g53))
         }
 
         @Test
-        fun `a chain is framed as one line`() {
-            assertEquals("N1 G53 G0 X0*1", spaced.frame(1, GStrictLine(g53, g0)))
-            assertEquals("N1G53G0X0*33", compact.frame(1, GStrictLine(g53, g0)))
-        }
-
-        @Test
-        fun `G53 alone stays alone on its line`() {
-            assertEquals("N1 G53*30", spaced.frame(1, GStrictLine(g53)))
-        }
-
-        @Test
-        fun `G53 then a move as two commands is two lines - the permanent switch, then the move`() {
-            assertEquals("N1 G53*30\nN2 G0 X0*99", spaced.frame(1, GBlockDraft(g53, g0)))
+        fun `G53 then a move is two lines - the switch, then the move`() {
+            assertEquals("N1 G53*30\nN2 G0 X0*99\n", spaced.frame(1, GBlockDraft(g53, g0)))
+            assertEquals("G53\nG0X0\n", compact.encode(GBlockDraft(g53, g0)))
         }
     }
 
@@ -167,27 +188,27 @@ class GStrictWriterTest {
 
         @Test
         fun `each command goes on its own line`() {
-            assertEquals("G28\nM105", spaced.encode(twoCommands))
-            assertEquals("G28\nM105", compact.encode(twoCommands))
+            assertEquals("G28\nM105\n", spaced.encode(twoCommands))
+            assertEquals("G28\nM105\n", compact.encode(twoCommands))
         }
 
         @Test
         fun `each line is framed with the next line number`() {
-            assertEquals("N1 G28*18\nN2 M105*37", spaced.frame(1, twoCommands))
-            assertEquals("N1G28*50\nN2M105*5", compact.frame(1, twoCommands))
+            assertEquals("N1 G28*18\nN2 M105*37\n", spaced.frame(1, twoCommands))
+            assertEquals("N1G28*50\nN2M105*5\n", compact.frame(1, twoCommands))
         }
 
         @Test
         fun `a trailing comment goes on the last line, after its checksum`() {
             val draft = GBlockDraft(cmd('G', 28), cmd('M', 105), GCommentPart(GTailComment(" c")))
 
-            assertEquals("N1G28*50\nN2M105*5; c", compact.frame(1, draft))
-            assertEquals("G28\nM105 ; c", spaced.encode(draft))
+            assertEquals("N1G28*50\nN2M105*5; c\n", compact.frame(1, draft))
+            assertEquals("G28\nM105 ; c\n", spaced.encode(draft))
         }
 
         @Test
         fun `a T command on its own line is a command`() {
-            assertEquals("N1 G28*18\nN2 T0*56", spaced.frame(1, GBlockDraft(cmd('G', 28), cmd('T', 0))))
+            assertEquals("N1 G28*18\nN2 T0*56\n", spaced.frame(1, GBlockDraft(cmd('G', 28), cmd('T', 0))))
         }
 
         @Test
@@ -216,19 +237,9 @@ class GStrictWriterTest {
         }
 
         @Test
-        fun `a parameter on G53, which chain() would read as the next command`() {
+        fun `a parameter on G53, which Marlin's chain() would run as the next command`() {
             assertThrows<IllegalArgumentException> { spaced.encode(cmd('G', 53, p('G', 0), p('X', 0))) }
-            assertThrows<IllegalArgumentException> { spaced.encode(GStrictLine(cmd('G', 53, p('X', 1)), cmd('G', 0))) }
-        }
-
-        @Test
-        fun `a chain after anything but G53`() {
-            assertThrows<IllegalArgumentException> { spaced.encode(GStrictLine(cmd('G', 28), cmd('G', 0))) }
-        }
-
-        @Test
-        fun `a chain more than one level deep`() {
-            assertThrows<IllegalArgumentException> { spaced.encode(GStrictLine(cmd('G', 53), cmd('G', 53))) }
+            assertThrows<IllegalArgumentException> { spaced.frame(1, cmd('G', 53, p('X', 1))) }
         }
 
         @Test
@@ -252,7 +263,7 @@ class GStrictWriterTest {
 
         @Test
         fun `a string that holds a character the dialect cannot quote`() {
-            for (bad in listOf("a\"b", "a\\b", "a\nb", "a\rb")) {
+            for (bad in listOf("a\"b", "a\\b", "a*b", "a\nb", "a\rb")) {
                 assertThrows<IllegalArgumentException>(bad) { compact.encode(cmd('M', 117, str(bad))) }
             }
         }
@@ -288,12 +299,45 @@ class GStrictWriterTest {
     }
 
     @Nested
+    inner class FramingAPayload {
+
+        @Test
+        fun `a payload keeps its own spelling`() {
+            assertEquals("N1 G28  X*74\n", spaced.frame(1, "G28  X"))
+            assertEquals("N1 m117 \"Hi; there\"*113\n", spaced.frame(1, "m117 \"Hi; there\""))
+        }
+
+        @Test
+        fun `a payload that is not one command is refused`() {
+            for (bad in listOf("", "  ", "X10", "G28*12", "N5 G28", "G28 ; c", "G28;", "G28\nG90", "G28\r\n", "G1 X10 (c)")) {
+                assertThrows<IllegalArgumentException>(bad) { spaced.frame(1, bad) }
+            }
+        }
+
+        @Test
+        fun `a payload passes the refusals a command does`() {
+            // "M32 P \"f.gco\"" is not here: as bytes it is P with a string value, which is valid
+            for (bad in listOf("G53 G0 X0", "M117 \"a*b\"", "M117 \"a\\b\"", "M117 Hi\\")) {
+                assertThrows<IllegalArgumentException>(bad) { spaced.frame(1, bad) }
+            }
+        }
+
+        @Test
+        fun `a framed payload reads back as its command`() {
+            val block = GStrictReader.blocks(compact.frame(3, "M104T0S200")).single()
+
+            assertInstanceOf(GFramedBlock::class.java, block)
+            assertEquals("M104 T0 S200\n", spaced.encode(GStrictReader.command(block)!!))
+        }
+    }
+
+    @Nested
     inner class RoundTrip {
 
         private val commands = listOf(
             g1,
             cmd('G', 28, flag('X'), flag('Y')),
-            cmd('M', 117, str("Hello; *World*")),
+            cmd('M', 117, str("Hello; World")),
             cmd('M', 118, p('P', 1), str("ello")),
             cmd('M', 587, GParameterWord(GLetter('S'), GQuotedString("net")), flag('X')),
             cmd('T', 0),
@@ -313,21 +357,17 @@ class GStrictWriterTest {
                 assertEquals(commands.size, blocks.size, text)
                 for (i in commands.indices) {
                     assertInstanceOf(GFramedBlock::class.java, blocks[i], text)
-                    assertEquals(GStrictLine(commands[i]), GStrictReader.line(blocks[i]), text)
+                    assertEquals(commands[i], GStrictReader.command(blocks[i]), text)
                 }
             }
         }
 
         @Test
-        fun `a chain reads back as the chain it was written from`() {
-            val chains = listOf(
-                GStrictLine(cmd('G', 53), cmd('G', 0, p('X', 0), p('Y', 0))),
-                GStrictLine(cmd('G', 53), cmd('G', 1, p('X', 20), p('T', 1))),
-                GStrictLine(cmd('G', 53), cmd('M', 117, str("native"))),
-            )
-            for (writer in listOf(spaced, compact)) for (chain in chains) {
-                val text = writer.frame(9, chain)
-                assertEquals(chain, GStrictReader.line(GStrictReader.blocks(text).single()), text)
+        fun `outputs concatenate into a text of complete commands`() {
+            for (writer in listOf(spaced, compact)) {
+                val text = commands.joinToString("") { writer.encode(it) }
+
+                assertEquals(commands, GStrictReader.blocks(text).map { GStrictReader.command(it) }.toList(), text)
             }
         }
 

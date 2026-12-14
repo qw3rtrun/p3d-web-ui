@@ -6,7 +6,10 @@ import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import org.qw3rtrun.p3d.g.code.core.block.GBlockReader
 import org.qw3rtrun.p3d.g.code.core.block.GFramedBlock
+import org.qw3rtrun.p3d.g.code.core.block.GMalformedChecksum
+import org.qw3rtrun.p3d.g.code.core.block.GMalformedLineNumber
 import org.qw3rtrun.p3d.g.code.core.block.GPlainBlock
 import org.qw3rtrun.p3d.g.code.core.command.GCommand
 import org.qw3rtrun.p3d.g.code.core.command.GParameterWord
@@ -74,8 +77,20 @@ class GStrictReaderTest {
         }
 
         @Test
-        fun `a semicolon and a star inside a string are content`() {
-            assertEquals(listOf(GQuotedString("a;b*c")), tokens("\"a;b*c\""))
+        fun `a semicolon inside a string is content`() {
+            assertEquals(listOf(GQuotedString("a;b")), tokens("\"a;b\""))
+        }
+
+        @Test
+        fun `a star makes the string a lexical error up to its closing quote`() {
+            // Marlin cuts the line at the first '*', inside quotes or not: "a*b" prints "a"
+            assertEquals(listOf(GUnknown("\"a*b\""), GLetter('X')), tokens("\"a*b\"X"))
+        }
+
+        @Test
+        fun `a line holding a starred string has no command, framed or not`() {
+            assertEquals(null, GStrictReader.command(GStrictReader.blocks("M118 \"a*b\"\n").single()))
+            assertEquals(null, GStrictReader.command(GStrictReader.blocks("N1 M118 \"c*d\"*39\n").single()))
         }
 
         @Test
@@ -170,39 +185,88 @@ class GStrictReaderTest {
     }
 
     @Nested
+    inner class Framing {
+
+        private fun block(text: String) = GStrictReader.blocks(text).single()
+
+        @Test
+        fun `a signed line number is malformed, though its checksum verifies`() {
+            assertInstanceOf(GMalformedLineNumber::class.java, block("N-1 G28*63\n"))
+            assertInstanceOf(GMalformedLineNumber::class.java, block("N+1 G28*57\n"))
+        }
+
+        @Test
+        fun `a signed line number is malformed with no checksum either`() {
+            assertInstanceOf(GMalformedLineNumber::class.java, block("N-1 G28\n"))
+        }
+
+        @Test
+        fun `the general reader keeps Marlin's tolerance for the sign`() {
+            assertInstanceOf(GFramedBlock::class.java, GBlockReader.blocks("N-1 G28*63\n").single())
+        }
+
+        @Test
+        fun `a field after a verified checksum makes it malformed`() {
+            val block = block("N1 G28*18 X5\n")
+
+            assertInstanceOf(GMalformedChecksum::class.java, block)
+            assertEquals(1, (block as GMalformedChecksum).number.int)
+            assertEquals(null, GStrictReader.command(block))
+        }
+
+        @Test
+        fun `a field after a failed checksum makes it malformed too`() {
+            assertInstanceOf(GMalformedChecksum::class.java, block("N1 G28*17 X5\n"))
+            assertInstanceOf(GMalformedChecksum::class.java, block("N1G28*50\"s\"\n"))
+            assertInstanceOf(GMalformedChecksum::class.java, block("N1 G28*18 ?\n"))
+        }
+
+        @Test
+        fun `whitespace, a comment and the line break may follow the checksum`() {
+            for (text in listOf("N1 G28*18\n", "N1 G28*18 \t\r\n", "N1 G28*18 ; home\n", "N1 G28*18;\n", "N1 G28*18")) {
+                assertInstanceOf(GFramedBlock::class.java, block(text), text)
+            }
+        }
+
+        @Test
+        fun `an unframed line is untouched`() {
+            assertInstanceOf(GPlainBlock::class.java, block("G1 X-1\n"))
+        }
+    }
+
+    @Nested
     inner class OneCommandPerLine {
 
         private fun commands(text: String) =
-            GStrictReader.blocks(text).map { b -> GStrictReader.line(b)?.let { GStrictWriter().encode(it) } }.toList()
+            GStrictReader.blocks(text).map { b -> GStrictReader.command(b)?.let { render(it) } }.toList()
 
         @Test
         fun `T heads a command only as the first field`() {
-            assertEquals(listOf("T0", "M104 T0 S200", "T1"), commands("T0\nM104T0S200\nN3T1*24"))
+            assertEquals(listOf("T0", "M104 T0 S200", "T1"), commands("T0\nM104T0S200\nN3T1*24\n"))
         }
 
         @Test
         fun `a later G or M word is a parameter of the first`() {
-            val line = GStrictReader.line(GStrictReader.blocks("G28 G0 M105").single())!!
+            val command = GStrictReader.command(GStrictReader.blocks("G28 G0 M105\n").single())!!
 
-            assertEquals(null, line.chained)
-            assertEquals(listOf("G0", "M105"), line.command.params.map { (it as GParameterWord<*>).raw.joinToString("") { t -> t.rawText() } })
+            assertEquals(listOf("G0", "M105"), command.params.map { (it as GParameterWord<*>).raw.joinToString("") { t -> t.rawText() } })
         }
 
         @Test
         fun `an N after the first field is a parameter`() {
-            assertEquals(listOf("M110 N7"), commands("N1M110N7*123"))
+            assertEquals(listOf("M110 N7"), commands("N1M110N7*123\n"))
         }
 
         @Test
         fun `a quoted string with no letter is an unnamed string`() {
-            val line = GStrictReader.line(GStrictReader.blocks("M117 \"Hi; there\" ; c").single())
+            val command = GStrictReader.command(GStrictReader.blocks("M117 \"Hi; there\" ; c\n").single())
 
-            assertEquals(GUnnamedStr(GQuotedString("Hi; there")), line!!.command.params.single())
+            assertEquals(GUnnamedStr(GQuotedString("Hi; there")), command!!.params.single())
         }
 
         @Test
         fun `a line whose first field is not a command word has none`() {
-            assertEquals(listOf(null, null, null, null), commands("X10\nG\nG-1\n\"Hi\" G28"))
+            assertEquals(listOf(null, null, null, null), commands("X10\nG\nG-1\n\"Hi\" G28\n"))
         }
 
         @Test
@@ -212,69 +276,68 @@ class GStrictReaderTest {
 
         @Test
         fun `a line holding anything a command cannot has none`() {
-            assertEquals(listOf(null, null, null), commands("G1 X10 ?\nG1 5\nG28 *"))
+            assertEquals(listOf(null, null, null), commands("G1 X10 ?\nG1 5\nG28 *\n"))
         }
     }
 
     @Nested
-    inner class G53Chain {
+    inner class LineBreakEndsACommand {
 
-        private fun line(text: String) = GStrictReader.line(GStrictReader.blocks(text).single())
+        private fun commands(text: String) =
+            GStrictReader.blocks(text).map { b -> GStrictReader.command(b)?.let { render(it) } }.toList()
+
+        @Test
+        fun `a command the input ends before its line break is none`() {
+            assertEquals(listOf(null), commands("G28"))
+            assertEquals(listOf("G28", null), commands("G28\nG1 X10"))
+        }
+
+        @Test
+        fun `a framed command is no exception, though its checksum verifies`() {
+            val block = GStrictReader.blocks("N1 G28*18").single()
+
+            assertInstanceOf(GFramedBlock::class.java, block)
+            assertEquals(null, GStrictReader.command(block))
+        }
+
+        @Test
+        fun `a CR LF ends a command as LF does`() {
+            assertEquals(listOf("G28", "M105"), commands("G28\r\nM105\r\n"))
+        }
+
+        @Test
+        fun `a trailing comment is part of the line before its break`() {
+            assertEquals(listOf("G28"), commands("G28 ; home\n"))
+            assertEquals(listOf(null), commands("G28 ; home"))
+        }
+    }
+
+    @Nested
+    inner class G53 {
+
+        private fun command(text: String) = GStrictReader.command(GStrictReader.blocks(text).single())
 
         private val g53 = GCommand(GLetter('G'), GInt(53))
 
         @Test
-        fun `G53 alone is a line with no chained command`() {
-            assertEquals(GStrictLine(g53), line("G53"))
-            assertEquals(GStrictLine(g53), line("N1G53*62"))
+        fun `G53 alone is a command`() {
+            assertEquals(g53, command("G53\n"))
+            assertEquals(g53, command("N1 G53*30\n"))
         }
 
         @Test
-        fun `a command word after G53 starts the chained command`() {
-            val g0 = GCommand(GLetter('G'), GInt(0), listOf(GParameterWord(GLetter('X'), GInt(0))))
+        fun `fields after G53 are its parameters, as after any command`() {
+            val read = command("G53 G0 X0\n")!!
 
-            assertEquals(GStrictLine(g53, g0), line("G53 G0 X0"))
-            assertEquals(GStrictLine(g53, g0), line("N1 G53 G0 X0*1"))
+            assertEquals(g53.head, read.head)
+            assertEquals(listOf("G0", "X0"), read.params.map { (it as GParameterWord<*>).raw.joinToString("") { t -> t.rawText() } })
         }
 
         @Test
-        fun `the chained command keeps its own parameters`() {
-            val g1 = GCommand(
-                GLetter('G'), GInt(1),
-                listOf(GParameterWord(GLetter('X'), GInt(20)), GParameterWord(GLetter('F'), GInt(300))),
-            )
+        fun `G53 then a move is two commands`() {
+            val blocks = GStrictReader.blocks("G53\nG0 X0\n").map { GStrictReader.command(it)?.let { c -> render(c) } }.toList()
 
-            assertEquals(GStrictLine(g53, g1), line("N1G53G1X20F300*103"))
-        }
-
-        @Test
-        fun `any command word chains, as Marlin's chain() does not filter`() {
-            assertEquals(GStrictLine(g53, GCommand(GLetter('T'), GInt(0))), line("G53 T0"))
-            assertEquals(GStrictLine(g53, GCommand(GLetter('M'), GInt(105))), line("G53M105"))
-        }
-
-        @Test
-        fun `a later command word in the chained command is its parameter`() {
-            val g0 = GCommand(GLetter('G'), GInt(0), listOf(GParameterWord(GLetter('T'), GInt(1))))
-
-            assertEquals(GStrictLine(g53, g0), line("G53 G0 T1"))
-        }
-
-        @Test
-        fun `only G53 chains`() {
-            assertEquals(null, line("G28 G0 X0")!!.chained)
-            assertEquals(null, line("G54 G0 X0")!!.chained)
-        }
-
-        @Test
-        fun `a chain is one level deep`() {
-            assertEquals(null, line("G53 G53 G0 X0"))
-        }
-
-        @Test
-        fun `G53 has no parameters - chain() parses whatever follows it as the next command`() {
-            assertEquals(null, line("G53 X1 G0"))
-            assertEquals(null, line("G53 \"x\""))
+            assertEquals(listOf("G53", "G0 X0"), blocks)
         }
     }
 
@@ -318,5 +381,5 @@ class GStrictReaderTest {
     }
 
     private fun render(command: GCommand): String =
-        GStrictWriter().encode(command)
+        GStrictWriter().encode(command).removeSuffix("\n")
 }

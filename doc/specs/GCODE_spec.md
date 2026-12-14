@@ -628,6 +628,58 @@ Recommended behaviour:
 
 ---
 
+## 11. Strict dialect
+
+A subset of the syntax above, defined by this spec rather than by a firmware, in which a reader sees
+each character once and knows from it what it is reading. Every block it allows is also a block stock
+Marlin reads with `GCODE_QUOTED_STRINGS` enabled. It is meant for what a host *writes*: slicer output
+and firmware replies still need the general rules.
+
+What it keeps, unchanged: [§2](#2-lexical-structure-tokens)'s letters, numbers, `*`, `;` tail comment,
+whitespace and line ends; [§4](#4-identifiers-field-letters)'s fields and command words;
+[§7](#7-line-numbering)–[§8](#8-checksum-and-crc)'s framing.
+
+What it changes:
+
+1. **A string is quoted, always.** `quoted-string = '"' { char - ( '"' | '\' | CR | LF ) } '"'`.
+   There is no escape, so the next `"` ends the string without looking further: `"a""b"` is two
+   strings. Leaving out both escape characters is what makes the string mean the same thing to Marlin
+   (`\"`) and RepRapFirmware (`""`). A string that holds a `\` is a lexical error. So is one that
+   reaches a line end or the end of input before its closing quote. In that case the line end still
+   ends the block: a string can never carry a block onto the next line.
+2. **There is no bare rest-of-line string** ([§3.4](#34-string-values)a). A string argument is an
+   *unnamed* quoted string, a value with no letter in front of it: `M117 "Hello"`, `M23 "file.gco"`.
+3. **Whitespace is optional** outside strings and comments. Every token's kind is decided by its first
+   character, so `N1G1X10Y-2.5F300*120;c` reads exactly as `N1 G1 X10 Y-2.5 F300*120 ;c`. The checksum
+   covers the bytes as sent ([§8.3](#83-what-the-checksum-covers)), so the two spellings carry
+   different checksums.
+4. **`T` heads a command only as the block's first field**, after the optional `N<n>`. Anywhere else it
+   is a parameter of the command before it: `T0` is a tool change, `M104 T0 S200` is not. This is
+   Marlin's reading, one command per line.
+5. **No `( )` comment and no `{ }` / `[ ]` expression.** Stock Marlin reads neither. Each delimiter is
+   a lexical error.
+
+Two consequences for a writer:
+
+* **A flag cannot stand directly before an unnamed string.** `M32 P "f.gco"` reads back as `P` with
+  the value `"f.gco"`, with or without the space, because [§2.1](#21-whitespace) lets a space stand
+  between a letter and its value. The grammar has no spelling that separates them.
+* **A tail comment comes last**, after the `*` field, as [§5](#5-line-block-structure) already
+  requires.
+
+Grammar, replacing [§2.3](#23-grammar-ebnf)'s rules where they differ:
+
+```ebnf
+line           = [ ws ] [ line-number ] content [ checksum ] [ ws ] [ tail-comment ] eol ;
+content        = { word | unnamed-string | ws } ;
+word           = letter [ ws ] [ value ] ;
+value          = number | quoted-string ;
+unnamed-string = quoted-string ;          (* not directly after a value-less letter *)
+quoted-string  = '"' { char - ( '"' | "\" | CR | LF ) } '"' ;
+```
+
+---
+
 ## Appendix A — Reference checksum implementations
 
 **C (canonical RepRap form)**
@@ -710,7 +762,8 @@ block being **built** is a `GBlockDraft` and carries its parts.
 
 One thing in the module is **outside this spec entirely** — Marlin's binary file-transfer protocol,
 which is packets rather than lines. [B.6](#b6-what-this-spec-does-not-govern--marlinbinary) says where
-the boundary is and the three places the two protocols touch.
+the boundary is and the three places the two protocols touch. The [§11](#11-strict-dialect) strict
+dialect has its own reader and writer, in `core/strict` ([B.7](#b7-the-strict-dialect--strictgstrictreaderkt-strictgstrictwriterkt)).
 
 ### B.1 Tokens — `token/GTokens.kt`
 
@@ -1116,6 +1169,49 @@ Three places the two protocols do touch:
   text separates them — only knowing which mode the printer is in does. So the binary replies are a
   separate registry (`MbpRsDecoder`) and are deliberately **not** in `MarlinRsDecoder`, whose
   decoders partition the ASCII reply space.
+
+### B.7 The strict dialect — `strict/GStrictReader.kt`, `strict/GStrictWriter.kt`
+
+[§11](#11-strict-dialect), kept apart from the general lexer and encoder so that neither grows a mode.
+`core/strict` sits above the three layers, like `GEncoder`, and reuses their model as it is. The
+tokens are `GToken`s, the blocks come from `GBlockReader`, and a block is written from the same
+`GCommand` and `GBlockDraft`.
+
+| Spec concept | Entry point |
+|---|---|
+| Tokens ([§11](#11-strict-dialect)) | `GStrictReader.tokens(text)` |
+| Blocks | `GStrictReader.blocks(text)` — the general `GBlockReader` over the strict tokens |
+| A command or block as bytes | `GStrictWriter(noWhitespace).encode(command)` / `encode(draft)` |
+| Framing | `GStrictWriter(noWhitespace).frame(number, command \| draft \| payload, checksum)` |
+
+The lexer differs from `GTokenizer` in exactly the places §11 lists, and is otherwise the same
+one-pass scan with one character of lookahead:
+
+* a quoted string ends at the next `"`. `"a""b"` gives two `GQuotedString`s;
+* a string with a `\` is a `GUnknown` that runs to its closing quote;
+* an unterminated string is a `GUnknown` that stops before the line break and leaves it as the next
+  token;
+* `(`, `)`, `{` and `}` are one-character `GUnknown`s.
+
+The writer has a single setting. With `noWhitespace = false` (the default), its bytes are
+`GEncoder`'s: `N1 G28*18 ; home`. With `noWhitespace = true` it writes no separator anywhere:
+`N1G28*50; home`. A draft the dialect cannot carry is a programmer error, not malformed input, so it
+throws `IllegalArgumentException` instead of returning a value. Such drafts are: a `GUnquotedString`
+or an expression anywhere, a quoted string holding `"`, `\`, CR or LF, a flag directly before a
+`GUnnamedStr`, a `T` command after the block's first command, an inline comment, and a tail comment
+that is not last, holds a line break or opens with anything but `;`.
+
+Verified by running (`GStrictReaderTest`, `GStrictWriterTest`):
+
+* every token stream re-prints its input byte for byte, including all 128 ASCII characters;
+* every test draft frames as a verified `GFramedBlock` with either setting;
+* the two settings differ only in whitespace tokens.
+
+Not yet done:
+
+* no decoder reads an unnamed quoted string as a command's argument. `MarlinWords.stringArg`
+  reassembles [§3.4](#34-string-values)a bare strings;
+* the transport does not use the dialect yet, and no block has been checked against a live Marlin.
 
 ---
 

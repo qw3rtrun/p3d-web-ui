@@ -128,6 +128,97 @@ class GStrictReaderTest {
         }
     }
 
+    /** Strict spec 4.4: the three [GStringEscape] modes, read. */
+    @Nested
+    inner class Escapes {
+
+        private fun marlin(text: String) = GStrictReader.tokens(text, GStringEscape.MARLIN_ESCAPE).toList()
+
+        private fun reprap(text: String) = GStrictReader.tokens(text, GStringEscape.REPRAP_ESCAPE).toList()
+
+        @Test
+        fun `with no escape an apostrophe makes the string a lexical error`() {
+            // RepRapFirmware reads 's as s lower-cased, so "it's" is not the same text on both firmwares
+            assertEquals(listOf(GUnknown("\"it's\""), GLetter('X')), tokens("\"it's\"X"))
+        }
+
+        @Test
+        fun `Marlin reads a backslash as taking the next character literally`() {
+            assertEquals(listOf(GQuotedString("a\"b", "\"a\\\"b\"")), marlin("\"a\\\"b\""))
+            assertEquals(listOf(GQuotedString("a\\b", "\"a\\\\b\"")), marlin("\"a\\\\b\""))
+            assertEquals(listOf(GQuotedString("anb", "\"a\\nb\"")), marlin("\"a\\nb\""))
+        }
+
+        @Test
+        fun `Marlin reads a doubled quote as two strings, and an apostrophe as content`() {
+            assertEquals(listOf(GQuotedString("a"), GQuotedString("b")), marlin("\"a\"\"b\""))
+            assertEquals(listOf(GQuotedString("it's")), marlin("\"it's\""))
+        }
+
+        @Test
+        fun `Marlin refuses a star, escaped or not`() {
+            assertEquals(listOf(GUnknown("\"a*b\""), GLetter('X')), marlin("\"a*b\"X"))
+            assertEquals(listOf(GUnknown("\"a\\*b\""), GLetter('X')), marlin("\"a\\*b\"X"))
+        }
+
+        @Test
+        fun `Marlin's backslash cannot escape the line break`() {
+            assertEquals(listOf(GUnknown("\"a\\"), GLineBreak(), GLetter('G')), marlin("\"a\\\nG"))
+            assertEquals(listOf(GUnknown("\"a\\")), marlin("\"a\\"))
+        }
+
+        @Test
+        fun `RepRapFirmware reads a doubled quote as one quote`() {
+            assertEquals(listOf(GQuotedString("a\"b")), reprap("\"a\"\"b\""))
+            assertEquals(listOf(GQuotedString("\"")), reprap("\"\"\"\""))
+            assertEquals(listOf(GQuotedString(""), GLetter('X')), reprap("\"\"X"))
+        }
+
+        @Test
+        fun `RepRapFirmware reads two apostrophes as one, and one before a letter as the letter lower-cased`() {
+            assertEquals(listOf(GQuotedString("it's", "\"it''s\"")), reprap("\"it''s\""))
+            assertEquals(listOf(GQuotedString("abc", "\"'a'Bc\"")), reprap("\"'a'Bc\""))
+        }
+
+        @Test
+        fun `RepRapFirmware keeps an apostrophe before anything else, a closing quote included`() {
+            assertEquals(listOf(GQuotedString("'1", "\"'1\"")), reprap("\"'1\""))
+            assertEquals(listOf(GQuotedString("a'", "\"a'\""), GLetter('X')), reprap("\"a'\"X"))
+        }
+
+        @Test
+        fun `RepRapFirmware takes a backslash and a star as content, and refuses a control character`() {
+            assertEquals(listOf(GQuotedString("a\\b*c")), reprap("\"a\\b*c\""))
+            assertEquals(listOf(GUnknown("\"a\tb\"")), reprap("\"a\tb\""))
+        }
+
+        @Test
+        fun `RepRapFirmware ends an unterminated string at the line break, after a quote or an apostrophe too`() {
+            assertEquals(listOf(GUnknown("\"a\"\""), GLineBreak()), reprap("\"a\"\"\n"))
+            assertEquals(listOf(GUnknown("\"a'"), GLineBreak()), reprap("\"a'\n"))
+        }
+
+        @ParameterizedTest
+        @ValueSource(
+            strings = [
+                "M118 \"a\\\"b\" \"c\\\\d\"\n", "M118 \"a\"\"b\" \"'C''d\"\n", "\"a\\", "\"a''", "\"a\"\"",
+                "\"a\\\n\"", "\"x'\"\"\"", "N1 M118 \"q\\\"\"*72\n",
+            ],
+        )
+        fun `tokens re-print the input byte for byte in every mode`(text: String) {
+            for (escape in GStringEscape.entries) {
+                assertEquals(text, GStrictReader.tokens(text, escape).joinToString("") { it.rawText() }, "$escape")
+            }
+        }
+
+        @Test
+        fun `an escaped string is covered by the checksum as written`() {
+            val block = GStrictReader.blocks("N1 M118 \"a\\\"b\"*119\n", GStringEscape.MARLIN_ESCAPE).single()
+            assertInstanceOf(GFramedBlock::class.java, block, block.toString())
+            assertEquals("a\"b", (GStrictReader.command(block)!!.params.single() as GUnnamedStr).str.string, block.toString())
+        }
+    }
+
     @Nested
     inner class WhatTheDialectLeavesOut {
 

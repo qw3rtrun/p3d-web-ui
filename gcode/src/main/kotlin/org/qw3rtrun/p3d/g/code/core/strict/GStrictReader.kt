@@ -40,11 +40,14 @@ import java.math.BigDecimal
  * slicers and firmwares write while this one accepts only what it can read in one pass. It differs
  * from `GTokenizer` in three places and is otherwise the same scan:
  *
- * - **Quoted strings end at the next `"`, always.** Content may not hold `\`, CR or LF, so neither
- *   Marlin's `\"` nor RepRapFirmware's `""` is an escape and the closing quote needs no lookahead:
- *   `"a""b"` is two strings. A `\` makes the string a `GUnknown` that still runs to its closing quote;
- *   a line break or the end of input ends an unterminated one as `GUnknown`, leaving the break in the
- *   lookahead, so a string can never carry a block past its line.
+ * - **Quoted strings escape by a [GStringEscape] mode** (strict spec 4.4), [GStringEscape.NO_ESCAPE]
+ *   by default. With none, a string ends at the next `"`, always - `"a""b"` is two strings - and a
+ *   `\`, `'` or `*` in it makes it a `GUnknown` that still runs to its closing quote. Marlin's mode
+ *   reads `\x` as `x`; RepRapFirmware's reads `""` as `"`, `''` as `'` and `'` before a letter as that
+ *   letter lower-cased, which is the one place a scan looks one character past the closing quote. A
+ *   line break or the end of input ends an unterminated string as `GUnknown`, leaving the break in the
+ *   lookahead, so a string can never carry a block past its line. The token keeps its lexeme, so the
+ *   stream re-prints byte for byte in every mode.
  * - **No `( )` comment and no `{ }` expression** - stock Marlin reads neither, so each delimiter is a
  *   one-character `GUnknown`.
  * - **No bare rest-of-line string**, which `GTokenizer` never produced either: here it is the rule,
@@ -65,6 +68,7 @@ import java.math.BigDecimal
  *
  * ```
  * GStrictReader.tokens("M117\"Hi\"").toList()   // [GLetter('M'), GInt(117), GQuotedString("Hi")]
+ * GStrictReader.tokens("\"a\\\"b\"", GStringEscape.MARLIN_ESCAPE).first()   // string a"b, lexeme "a\"b"
  * GStrictReader.blocks("N1 G28*18\n").first()   // GFramedBlock, number 1
  * ```
  */
@@ -74,17 +78,23 @@ object GStrictReader {
      * Tokenizes a text. Re-iterable: each pass builds its own scanner.
      *
      * @param gcode the text to lex
+     * @param escape how quoted strings escape a quote
      * @return the tokens, whose `rawText()` concatenates back to [gcode] byte for byte
      */
-    fun tokens(gcode: CharSequence): Sequence<GToken> = Sequence { GStrictTokenizerIterator(gcode.iterator()) }
+    @JvmOverloads
+    fun tokens(gcode: CharSequence, escape: GStringEscape = GStringEscape.NO_ESCAPE): Sequence<GToken> =
+        Sequence { GStrictTokenizerIterator(gcode.iterator(), escape) }
 
     /**
      * Tokenizes a bare character iterator. Single-use, because the source is.
      *
      * @param gcode the characters to lex, consumed as the tokens are read
+     * @param escape how quoted strings escape a quote
      * @return an iterator of tokens over [gcode]
      */
-    fun tokens(gcode: Iterator<Char>): Iterator<GToken> = GStrictTokenizerIterator(gcode)
+    @JvmOverloads
+    fun tokens(gcode: Iterator<Char>, escape: GStringEscape = GStringEscape.NO_ESCAPE): Iterator<GToken> =
+        GStrictTokenizerIterator(gcode, escape)
 
     /**
      * The whole read pipeline: text in, classified blocks out, through the general `GBlockReader`.
@@ -105,10 +115,12 @@ object GStrictReader {
      * ```
      *
      * @param gcode the text to read
+     * @param escape how quoted strings escape a quote
      * @return the blocks, each reproducing its own bytes
      */
-    fun blocks(gcode: CharSequence): Sequence<GBlock> =
-        Sequence { GStrictBlockIterator(GBlockReader(GStrictTokenizerIterator(gcode.iterator()))) }
+    @JvmOverloads
+    fun blocks(gcode: CharSequence, escape: GStringEscape = GStringEscape.NO_ESCAPE): Sequence<GBlock> =
+        Sequence { GStrictBlockIterator(GBlockReader(GStrictTokenizerIterator(gcode.iterator(), escape))) }
 
     /**
      * The command of a block's line, by spec 11's rule: the first field is the command word - `G`, `M`
@@ -203,8 +215,12 @@ private fun isUpper(c: Char) = c >= 'A' && c <= 'Z'
 private fun isLower(c: Char) = c >= 'a' && c <= 'z'
 private fun isLetter(c: Char) = isUpper(c) || isLower(c)
 private fun isSpace(c: Char) = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+private fun asciiLower(c: Char) = if (isUpper(c)) (c.code + 32).toChar() else c
 
-internal class GStrictTokenizerIterator(private val chars: Iterator<Char>) : Iterator<GToken> {
+internal class GStrictTokenizerIterator(
+    private val chars: Iterator<Char>,
+    private val escape: GStringEscape = GStringEscape.NO_ESCAPE,
+) : Iterator<GToken> {
 
     private var ch: Char? = null
 
@@ -268,23 +284,64 @@ internal class GStrictTokenizerIterator(private val chars: Iterator<Char>) : Ite
 
     private fun string(): GToken {
         val raw = StringBuilder().append('"')
+        val text = StringBuilder()
         var valid = true
         var current = read()
 
-        while (current != null && current != '"' && current != '\n' && current != '\r') {
-            if (current == '\\') valid = false // strict spec 4.4: no escapes, so no backslash
-            if (current == '*') valid = false // strict spec 4.4: Marlin ends the line at it, quotes or not
+        while (true) {
+            if (current == null || current == '\n' || current == '\r') {
+                ch = current // spec 11: a string never crosses a line end
+                return GUnknown(raw.toString())
+            }
             raw.append(current)
+            if (current == '"') {
+                if (escape != GStringEscape.REPRAP_ESCAPE) {
+                    current = null
+                    break
+                }
+                val next = read()
+                if (next != '"') { // strict spec 4.4: a lone quote closes; "" is one quote
+                    current = next
+                    break
+                }
+                raw.append(next)
+                text.append('"')
+            } else if (current == '\\' && escape == GStringEscape.MARLIN_ESCAPE) {
+                val next = read()
+                if (next == null || next == '\n' || next == '\r') {
+                    ch = next
+                    return GUnknown(raw.toString())
+                }
+                raw.append(next)
+                if (next == '*') valid = false // strict spec 4.4: Marlin ends the line at it, escaped or not
+                text.append(next)
+            } else if (current == '\'' && escape == GStringEscape.REPRAP_ESCAPE) {
+                val next = read()
+                if (next == '\'') { // strict spec 4.4: '' is one ', 'x is x lower-cased
+                    raw.append(next)
+                    text.append('\'')
+                } else if (next != null && isLetter(next)) {
+                    raw.append(next)
+                    text.append(asciiLower(next))
+                } else {
+                    text.append('\'')
+                    current = next
+                    continue
+                }
+            } else {
+                when (escape) { // strict spec 4.4: what each mode leaves out of a string
+                    GStringEscape.NO_ESCAPE -> if (current == '\\' || current == '\'' || current == '*') valid = false
+                    GStringEscape.MARLIN_ESCAPE -> if (current == '*') valid = false
+                    GStringEscape.REPRAP_ESCAPE -> if (current < ' ' || current.code == 0x7F) valid = false
+                }
+                text.append(current)
+            }
             current = read()
         }
+        ch = current
 
-        if (current != '"') {
-            ch = current // spec 11: a string never crosses a line end
-            return GUnknown(raw.toString())
-        }
-        raw.append('"')
         if (!valid) return GUnknown(raw.toString())
-        return GQuotedString(raw.substring(1, raw.length - 1))
+        return GQuotedString(text.toString(), raw.toString())
     }
 
     private fun tailComment(): GToken {

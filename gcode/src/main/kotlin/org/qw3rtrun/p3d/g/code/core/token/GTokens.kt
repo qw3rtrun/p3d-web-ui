@@ -203,11 +203,19 @@ sealed interface GNumber : GLiteral {
 }
 
 /**
- * A quoted string, spec 3.4. Renders with its delimiters, and with every inner `"` doubled as
- * spec 3.4b escapes it.
+ * A quoted string, spec 3.4: its decoded [string] and the [lexeme] it was read from, delimiters
+ * included. The lexeme defaults to spec 3.4b's spelling, every inner `"` doubled; a reader with
+ * another escape - Marlin's `\"`, say - passes what it read, so the token stream round-trips byte for
+ * byte, as a number's does.
+ *
+ * @property string the content, escapes applied
+ * @property lexeme the exact characters this string was read from
  */
-data class GQuotedString(override val string: String) : GString {
-    override fun rawText(): String = "\"${string.replace("\"", "\"\"")}\""
+data class GQuotedString @JvmOverloads constructor(
+    override val string: String,
+    val lexeme: String = "\"${string.replace("\"", "\"\"")}\"",
+) : GString {
+    override fun rawText(): String = lexeme
 }
 
 /**

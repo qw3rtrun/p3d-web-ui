@@ -132,6 +132,8 @@ digits = digit { digit } ;
 * An integer MUST fit a signed 32-bit value. A larger one is a lexical error.
 * There is no exponent (`1e3`), hexadecimal (`0x1F`), thousands separator or space inside a number.
   In `1e3`, the `e` is a letter, which takes the `3` as its value ([§14.2](#142-lines-with-no-command-or-not-strict)).
+  So no whitespace is needed before an `E` word: `X10E5` is `X10 E5`. RepRapFirmware reads it
+  otherwise ([§13.6](#136-reprapfirmware)).
 
 Writers SHOULD write a digit before the point (`0.5`, not `.5`), SHOULD NOT write a trailing point
 (`2.`) or a `+` sign, and SHOULD round to the precision the firmware uses (Marlin stores `float`).
@@ -583,6 +585,20 @@ prints `echo:`. A message with a prefix and a `;` cannot be sent at all
 * `M33`, `M16`, `M550` and `M810`–`M819` were not built into the measured simulator and are
   unmeasured.
 * Line length: see [§2.1](#21-line-length).
+
+### 13.6 RepRapFirmware
+
+Not measured: there is no RepRapFirmware simulator here. Read from RepRapFirmware `3.5-dev`,
+`StringParser.cpp`.
+
+* **An `E` right after a digit is an exponent.** `FindParameters()` and `Seen()` skip an `E` whose
+  previous character is a digit, so `G1X10E5` has no `E` word, and `ReadFloatValue()` reads `X`
+  from `10E5` through `SafeStrtof`, presumably as `1000000`. This dialect has no exponent
+  ([§4.3](#43-numbers)), so the line is valid strict G-code that RepRapFirmware reads differently.
+  Spaced text (`G1 X10 E5`) reads the same on both: a writer that targets RepRapFirmware MUST NOT use
+  compact mode, or MUST at least write a space before every `E` word that follows a number.
+* **Strings** read as [§4.4](#44-quoted-strings) describes for RepRapFirmware's escape mode. With no
+  escape, a string reads the same as on Marlin.
 
 ---
 

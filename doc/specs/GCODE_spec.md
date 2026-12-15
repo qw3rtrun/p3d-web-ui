@@ -634,8 +634,9 @@ The strict dialect is the subset of this syntax that this project writes to a pr
 specified on its own in **[STRICT_GCODE_spec.md](STRICT_GCODE_spec.md)**. In short, it narrows the
 rules above as follows:
 
-* strings are always quoted, with no escape, so a string ends at the next `"`; a string holds no
-  `*`, at which Marlin ends a line even inside quotes;
+* strings are always quoted, by default with no escape, so a string ends at the next `"` and holds
+  no `\` or `'`; a string holds no `*`, at which Marlin ends a line even inside quotes. A reader and
+  writer may agree on Marlin's or RepRapFirmware's escape instead;
 * whitespace is optional, because every token's kind is decided by its first character;
 * a line holds one command and every command ends with a line break, including the last. The first
   field is the command and every later field is a parameter, `G53`'s included;
@@ -737,7 +738,7 @@ dialect has its own reader and writer, in `core/strict` ([B.7](#b7-the-strict-di
 | Checksum marker `*` | `GChecksum` (object, `name == "*"`) : `GIdentifier` |
 | Integer | `GInt(int: Int, lexeme: String = int.toString())` : `GNumber` |
 | Decimal | `GFloat(value: BigDecimal, lexeme: String = value.toString())` : `GNumber` |
-| Quoted string | `GQuotedString(string: String)` : `GString` — `rawText()` re-doubles `"` |
+| Quoted string | `GQuotedString(string: String, lexeme: String)` : `GString` — `rawText()` is the lexeme, by default the string with `"` re-doubled |
 | Bare rest-of-line string ([§3.4](#34-string-values)a) | `GUnquotedString(string: String)` : `GString` — `rawText()` is the string itself, undelimited. **Never produced by the lexer**: which commands take one depends on the command number, so a decoder builds it |
 | Expression `{ … }` | `GRawExpression` : `GExpression` |
 | Tail comment `;` | `GTailComment(string, key = ";")` : `GComment` |

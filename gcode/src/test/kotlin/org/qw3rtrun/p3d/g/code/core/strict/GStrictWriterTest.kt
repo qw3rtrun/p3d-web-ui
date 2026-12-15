@@ -49,6 +49,13 @@ class GStrictWriterTest {
     inner class Commands {
 
         @Test
+        fun `two strings are always one space apart, so RepRapFirmware does not read them as one`() {
+            val two = cmd('M', 118, GParameterWord(GLetter('P'), GQuotedString("a")), str("b"), str("c"))
+            assertEquals("M118P\"a\" \"b\" \"c\"\n", compact.encode(two))
+            assertEquals("M118 P\"a\" \"b\" \"c\"\n", spaced.encode(two))
+        }
+
+        @Test
         fun `words are separated by one space by default`() {
             assertEquals("G1 X10 Y-2.5 F300\n", spaced.encode(g1))
         }
@@ -227,6 +234,62 @@ class GStrictWriterTest {
         }
     }
 
+    /** Strict spec 4.4: what each [GStringEscape] mode writes, and what it reads back as. */
+    @Nested
+    inner class Escapes {
+
+        private val marlin = GStrictWriter(escape = GStringEscape.MARLIN_ESCAPE)
+        private val reprap = GStrictWriter(noWhitespace = true, escape = GStringEscape.REPRAP_ESCAPE)
+
+        @Test
+        fun `Marlin escapes a quote and a backslash with a backslash`() {
+            assertEquals("M118 \"a\\\"b\\\\c'd\"\n", marlin.encode(cmd('M', 118, str("a\"b\\c'd"))))
+        }
+
+        @Test
+        fun `Marlin refuses a star, which ends its line inside quotes too`() {
+            assertThrows<IllegalArgumentException> { marlin.encode(cmd('M', 118, str("a*b"))) }
+        }
+
+        @Test
+        fun `RepRapFirmware doubles a quote and an apostrophe`() {
+            assertEquals("M118\"a\"\"b''c\\d*e\"\n", reprap.encode(cmd('M', 118, str("a\"b'c\\d*e"))))
+        }
+
+        @Test
+        fun `RepRapFirmware refuses a control character`() {
+            for (bad in listOf("a\tb", "a\nb", "a\u0001b")) {
+                assertThrows<IllegalArgumentException>(bad) { reprap.encode(cmd('M', 118, str(bad))) }
+            }
+        }
+
+        @Test
+        fun `a string is written from its content, not from the lexeme it was read with`() {
+            val read = GQuotedString("a\"b", "\"a\\\"b\"")
+            assertEquals("M118\"a\"\"b\"\n", reprap.encode(cmd('M', 118, GUnnamedStr(read))))
+        }
+
+        @Test
+        fun `each mode reads back the text it wrote, framed`() {
+            val texts = listOf("plain", "a\"b", "c\\d", "it's", "'A", "\"", "")
+            for (writer in listOf(marlin, reprap, GStrictWriter(noWhitespace = true, escape = GStringEscape.MARLIN_ESCAPE))) {
+                for (text in texts) {
+                    val line = writer.frame(7, cmd('M', 118, p('P', 1), str(text), str(text)))
+                    val block = GStrictReader.blocks(line, writer.escape).single()
+                    assertInstanceOf(GFramedBlock::class.java, block, line)
+                    val params = GStrictReader.command(block)!!.params
+                    assertEquals(listOf(text, text), params.drop(1).map { (it as GUnnamedStr).str.string }, line)
+                }
+            }
+        }
+
+        @Test
+        fun `a framed payload is read back in the writer's mode`() {
+            assertEquals("N1 M118 \"a\\\"b\"*119\n", marlin.frame(1, "M118 \"a\\\"b\""))
+            assertThrows<IllegalArgumentException> { spaced.frame(1, "M118 \"a\\\"b\"") }
+        }
+    }
+
     @Nested
     inner class Refusals {
 
@@ -263,7 +326,7 @@ class GStrictWriterTest {
 
         @Test
         fun `a string that holds a character the dialect cannot quote`() {
-            for (bad in listOf("a\"b", "a\\b", "a*b", "a\nb", "a\rb")) {
+            for (bad in listOf("a\"b", "a\\b", "a'b", "a*b", "a\nb", "a\rb")) {
                 assertThrows<IllegalArgumentException>(bad) { compact.encode(cmd('M', 117, str(bad))) }
             }
         }

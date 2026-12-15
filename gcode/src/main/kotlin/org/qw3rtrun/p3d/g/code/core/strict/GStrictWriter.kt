@@ -35,7 +35,14 @@ import org.qw3rtrun.p3d.g.code.core.token.GValue
  * [noWhitespace] picks the separator. Off, the bytes are `GEncoder`'s - a single space between words,
  * after the line number and before a trailing comment. On, there is no separator between words:
  * `N1 G1X10Y-2.5F300*88;c`. Both read back identically, because every token's kind is decided by its
- * first character; the checksum differs, because it covers the bytes as sent (spec 8.3).
+ * first character; the checksum differs, because it covers the bytes as sent (spec 8.3). One space
+ * always stands between two quoted strings, so no mode writes `"a""b"`, which RepRapFirmware reads as
+ * the one string `a"b`.
+ *
+ * [escape] picks how a string carries the characters that would end it, strict spec 4.4
+ * ([GStringEscape]). [GStringEscape.NO_ESCAPE], the default, writes a string's content as it is and
+ * refuses any `"`, `\`, `'` or `*` in it; Marlin's mode writes `\"` and `\\`, RepRapFirmware's `""`
+ * and `''`. The string is rendered from its content, never from the lexeme a value was read with.
  *
  * [spaceAfterLineNumber] keeps the one space after `N<n>` when [noWhitespace] is on, and is on by
  * default. Marlin finds the command of a line it writes to the card (`M28`, `M928`) at the first space
@@ -54,8 +61,10 @@ import org.qw3rtrun.p3d.g.code.core.token.GValue
  * - a `G53` with parameters: the dialect reads them as parameters, but Marlin's `parser.chain()` runs
  *   them as the next command, so `G53 G0 X0` would move the machine;
  * - a bare string (`GUnquotedString`) or an expression, anywhere;
- * - a quoted string holding `"`, `\`, CR or LF - the dialect has no escape - or `*`, at which Marlin
- *   ends the line inside quotes too (`M118 "a*b"` prints `a`);
+ * - a quoted string holding CR or LF, or what [escape] cannot carry: with no escape a `"`, `\` or `'`
+ *   (RepRapFirmware reads `'x` as `x` lower-cased), and in every mode but RepRapFirmware's a `*`, at
+ *   which Marlin ends the line inside quotes too (`M118 "a*b"` prints `a`); RepRapFirmware's refuses
+ *   any control character, as RepRapFirmware does;
  * - a flag directly before an unnamed string: `M32 P "f"` reads back as `P` with the value `"f"`,
  *   separator or not, since spec 2.1 lets a space stand between a letter and its value;
  * - an inline comment, a tail comment that is not the last part, or one holding CR or LF or opening
@@ -73,8 +82,13 @@ import org.qw3rtrun.p3d.g.code.core.token.GValue
  *
  * @property noWhitespace whether to write no separator between words, rather than one space
  * @property spaceAfterLineNumber whether a frame keeps its space after `N<n>` under [noWhitespace]
+ * @property escape how a quoted string escapes a quote
  */
-class GStrictWriter(val noWhitespace: Boolean = false, val spaceAfterLineNumber: Boolean = true) {
+class GStrictWriter @JvmOverloads constructor(
+    val noWhitespace: Boolean = false,
+    val spaceAfterLineNumber: Boolean = true,
+    val escape: GStringEscape = GStringEscape.NO_ESCAPE,
+) {
 
     /**
      * One command as one line of text, ended by `\n`.
@@ -179,7 +193,7 @@ class GStrictWriter(val noWhitespace: Boolean = false, val spaceAfterLineNumber:
     }
 
     private fun requireOneCommand(payload: String) {
-        val blocks = GStrictReader.blocks(payload + "\n").toList()
+        val blocks = GStrictReader.blocks(payload + "\n", escape).toList()
         require(blocks.size == 1 && blocks[0] is GPlainBlock) {
             "strict spec 8-9: a payload is one line, with no line number, checksum or line break"
         }
@@ -243,6 +257,7 @@ class GStrictWriter(val noWhitespace: Boolean = false, val spaceAfterLineNumber:
                 "spec 11: a flag before an unnamed string reads back as its value"
             }
             separate(out)
+            if (word is GUnnamedStr && out[out.length - 1] == '"') out.append(' ') // spec 4.7: "a""b" is a"b on RRF
             when (word) {
                 is GParameterWord<*> -> out.append(word.id.rawText()).append(value(word.value))
                 is GFlagWord -> out.append(word.id.rawText())
@@ -255,11 +270,25 @@ class GStrictWriter(val noWhitespace: Boolean = false, val spaceAfterLineNumber:
         if (value is GNumber) return value.rawText()
         require(value is GQuotedString) { "spec 11: only numbers and quoted strings, not ${value.rawText()}" }
         val text = value.string
+        val out = StringBuilder(text.length + 2).append('"')
         for (j in 0 until text.length) {
             val c = text[j]
-            require(c != '"' && c != '\\' && c != '*' && c != '\n' && c != '\r') { "spec 11: a string cannot hold '$c'" }
+            require(c != '\n' && c != '\r') { "strict spec 4.4: a string ends at the line" }
+            when (escape) { // strict spec 4.4
+                GStringEscape.NO_ESCAPE ->
+                    require(c != '"' && c != '\\' && c != '\'' && c != '*') { "strict spec 4.4: no escape for '$c'" }
+                GStringEscape.MARLIN_ESCAPE -> {
+                    require(c != '*') { "strict spec 4.4: Marlin ends the line at '*'" }
+                    if (c == '"' || c == '\\') out.append('\\')
+                }
+                GStringEscape.REPRAP_ESCAPE -> {
+                    require(c >= ' ' && c.code != 0x7F) { "strict spec 4.4: RepRapFirmware refuses a control character" }
+                    if (c == '"' || c == '\'') out.append(c)
+                }
+            }
+            out.append(c)
         }
-        return value.rawText()
+        return out.append('"').toString()
     }
 
     private fun separate(out: StringBuilder) {

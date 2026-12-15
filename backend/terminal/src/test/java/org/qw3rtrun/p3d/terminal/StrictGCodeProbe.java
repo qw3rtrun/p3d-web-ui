@@ -8,6 +8,7 @@ import org.qw3rtrun.p3d.g.code.core.command.GParameterWord;
 import org.qw3rtrun.p3d.g.code.core.command.GUnnamedStr;
 import org.qw3rtrun.p3d.g.code.core.command.GWord;
 import org.qw3rtrun.p3d.g.code.core.strict.GStrictWriter;
+import org.qw3rtrun.p3d.g.code.core.strict.GStringEscape;
 import org.qw3rtrun.p3d.g.code.core.token.GFloat;
 import org.qw3rtrun.p3d.g.code.core.token.GInt;
 import org.qw3rtrun.p3d.g.code.core.token.GLetter;
@@ -45,6 +46,7 @@ public final class StrictGCodeProbe {
 
     private static final GStrictWriter SPACED = new GStrictWriter(false, true);
     private static final GStrictWriter COMPACT = new GStrictWriter(true, true); // the space after N<n>: qw3rtrun/Marlin#2
+    private static final GStrictWriter MARLIN = new GStrictWriter(false, true, GStringEscape.MARLIN_ESCAPE);
 
     private StrictGCodeProbe() {
     }
@@ -162,6 +164,9 @@ public final class StrictGCodeProbe {
         p.add(new Probe("M117 quoted, compact", COMPACT.encode(cmd('M', 117, str("Hello strict")))));
         p.add(new Probe("M23 quoted, spaced - name in the failure", SPACED.encode(cmd('M', 23, str("nofile.gco")))));
         p.add(new Probe("M23 quoted, compact - name in the failure", COMPACT.encode(cmd('M', 23, str("nofile.gco")))));
+        // Marlin's escape mode (strict spec 4.4): expect the echo say "hi" \ ok, framed too.
+        p.add(new Probe("M118 Marlin-escaped quote and backslash", MARLIN.encode(cmd('M', 118, str("say \"hi\" \\ ok")))));
+        p.add(new Probe("N1 M118 Marlin-escaped, framed", MARLIN.frame(1, cmd('M', 118, str("q\"\\")), new XorCheckSum())));
 
         // Every later field a parameter; and the one chain.
         p.add(new Probe("G28 G0 X0 - G0 as a parameter", SPACED.encode(cmd('G', 28, p('G', "0"), p('X', "0")))));

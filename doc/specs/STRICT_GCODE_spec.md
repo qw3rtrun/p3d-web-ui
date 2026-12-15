@@ -1,7 +1,7 @@
 # Strict G-code Specification
 
 **Status.** Normative for everything this project *writes* to a printer, and for reading it back.
-Version 1, 2026-12-14.
+Version 2, 2026-12-15: a string's escape is a mode ([§4.4](#44-quoted-strings)).
 
 **Scope.** The strict dialect is a subset of G-code, defined here rather than by a firmware. A reader
 sees each character once and knows from that character alone what it is reading. This document
@@ -31,8 +31,10 @@ such as a file or what is sent over a link.
 2. **One command per line, ended by its line break.** A line has at most one command, and every
    command ends with a line break, including the last. A reader never has to guess where a command
    ends. It never acts on a line that was cut off.
-3. **No escapes.** A quoted string ends at the next `"`. The same bytes mean the same string to
-   Marlin (`\"` escapes) and RepRapFirmware (`""` escapes), because neither escape can occur.
+3. **No escapes, by default.** A quoted string ends at the next `"`, and holds none of the
+   characters either firmware treats specially in a string: Marlin's `\`, RepRapFirmware's `'`, a
+   `"`. The same bytes mean the same string to both. A reader and writer MAY instead agree on one
+   firmware's escape, at the cost of that portability ([§4.4](#44-quoted-strings)).
 4. **A subset of what Marlin reads.** Every line is one that stock Marlin parses with
    `GCODE_QUOTED_STRINGS` enabled. Where Marlin reads a line differently from this dialect, writers
    MUST NOT produce it ([§13](#13-firmware-compatibility)).
@@ -46,7 +48,7 @@ such as a file or what is sent over a link.
   `0`–`9`, `.` `+` `-` `*` `"` `;`, space, tab, `LF` and `CR` (in `CR LF` only). Any other character
   is a lexical error ([§4.9](#49-lexical-errors)).
 * Inside a quoted string or a comment, any byte except `CR` and `LF` MAY appear (a string also
-  excludes `"`, `\` and `*`). Writers SHOULD keep string content to printable ASCII `0x20`–`0x7E`.
+  excludes what its escape mode excludes, [§4.4](#44-quoted-strings)). Writers SHOULD keep string content to printable ASCII `0x20`–`0x7E`.
 * `NUL` (`0x00`) MUST NOT appear anywhere.
 
 ### 2.1 Line length
@@ -137,22 +139,45 @@ Writers SHOULD write a digit before the point (`0.5`, not `.5`), SHOULD NOT writ
 ### 4.4 Quoted strings
 
 ```
-quoted-string = '"' { char - ( '"' | "\" | "*" | CR | LF ) } '"' ;
+quoted-string = '"' { char - ( '"' | "\" | "'" | "*" | CR | LF ) } '"' ;      (* no escape *)
 ```
 
-* A string starts with `"` and ends at the **next** `"`. There is **no escape**: `"a""b"` is two
-  strings, `a` and `b`.
+* A string starts with `"` and ends at the **next** `"`. With no escape, `"a""b"` is two strings,
+  `a` and `b`. A writer never writes that spelling ([§12](#12-writer-rules)), because
+  RepRapFirmware reads it as the one string `a"b`.
 * A string MUST NOT contain `*`. Marlin ends a line at its first `*`, inside quotes or not, so no
   Marlin path reads such a string as written: `M118 "a*b"` prints `a`, and `N1 M118 "c*d"*39` prints
   `c` though its checksum is accepted ([§13.3](#133-writing-to-the-card-m28-m928)).
-* A string MUST NOT contain `\`. A string that holds one, or a `*`, is a lexical error that still
-  runs to its closing quote.
+* A string MUST NOT contain `\` or `'`. Marlin reads `\x` as `x`; RepRapFirmware reads `'x`, `x` a
+  letter, as `x` lower-cased, and `''` as `'`. A string that holds one of them, or a `*`, is a lexical
+  error that still runs to its closing quote.
 * A string MUST be closed on its own line. A string that reaches `CR`, `LF` or the end of input
   first is a lexical error. The line break still ends the line, so a string never carries a line
   into the next one.
 * The empty string `""` is valid.
 * Inside a string, `;`, `(`, spaces and letters are ordinary characters. A string's content
   is its characters between the quotes, unchanged.
+
+**Escape modes.** A reader and a writer MAY agree on one firmware's escape instead. The mode is a
+setting of both, not something a text says about itself: the same bytes are a different string in
+each mode, so a text is read in the mode it was written in.
+
+| Mode | `"` | `\` | `'` | `*` | Reading |
+|---|---|---|---|---|---|
+| no escape (default) | refused | refused | refused | refused | the characters as they are |
+| Marlin | `\"` | `\\` | as is | refused | `\x` is `x`, for any `x` but `CR`/`LF` |
+| RepRapFirmware | `""` | as is | `''` | as is | `""` is `"`; `''` is `'`; `'x`, `x` a letter, is `x` lower-cased; any other `'` is itself |
+
+* In Marlin's mode a `\` cannot escape a line break: `"a\` then `LF` is an unterminated string. A
+  `*` is refused escaped or not, since Marlin finds it before it unescapes anything.
+* In RepRapFirmware's mode a string holds no control character (`0x00`–`0x1F`, `0x7F`), which
+  RepRapFirmware refuses, and the closing quote is the one place the scan looks one character
+  further, for a second `"`. A `*` is content, as RepRapFirmware reads it; such a line is not one
+  Marlin reads ([§1](#1-design-goals) goal 4 holds in the other two modes only).
+* Marlin's and RepRapFirmware's escapes are each other's ordinary characters, so a string written in
+  one of those modes MUST NOT be sent to the other firmware. Sources: Marlin `parser.cpp`
+  `unescape_string()` and `queue.cpp` `process_stream_char()`; RepRapFirmware `StringParser.cpp`
+  `InternalGetQuotedString()`.
 
 ### 4.5 Checksum marker
 
@@ -191,7 +216,7 @@ text can be reported and reprinted, and lexing continues after it:
 | `(` `)` | there is no parenthesis comment |
 | `{` `}` `[` `]` | there are no expressions |
 | `#` `/` `!` `?` `,` `@` `'` `\` `=` … | not part of the dialect |
-| `\` or `*` inside a string | no escapes; Marlin cuts a line at `*` ([§4.4](#44-quoted-strings)) |
+| `\`, `'` or `*` inside a string | not with no escape; Marlin cuts a line at `*` ([§4.4](#44-quoted-strings)) |
 | a string not closed on its line | [§4.4](#44-quoted-strings) |
 | a lone `CR` | [§4.8](#48-line-breaks) |
 | a sign with no digit or dot after it; a number with no digit or two dots | [§4.3](#43-numbers) |
@@ -433,7 +458,7 @@ number         = [ sign ] ( digits [ "." [ digits ] ] | "." digits ) ;
 sign           = "+" | "-" ;
 digits         = digit { digit } ;
 digit          = "0".."9" ;
-quoted-string  = '"' { char - ( '"' | "\" | "*" | CR | LF ) } '"' ;
+quoted-string  = '"' { char - ( '"' | "\" | "'" | "*" | CR | LF ) } '"' ;   (* §4.4: other modes *)
 
 ws             = ( " " | TAB ) { " " | TAB } ;
 eol            = LF | CR LF ;
@@ -452,8 +477,9 @@ In particular, it:
 1. writes **one command per line**, and ends **every** line with `LF`, the last included;
 2. writes letters in **uppercase**;
 3. separates words with **one space**, or with **none** in compact mode. It always writes **one space
-   after `N<n>`**;
-4. writes every string as a **quoted string**, and never as bare text;
+   after `N<n>`**, and one space between two quoted strings, in either mode;
+4. writes every string as a **quoted string**, and never as bare text, escaped by its mode
+   ([§4.4](#44-quoted-strings)) from the string's content, never from how it was once read;
 5. puts a comment **last**, after the checksum, and frames a multi-command draft as consecutive lines
    `N<n>`, `N<n+1>`, … with the comment on the last line;
 6. computes the checksum over the exact bytes it sends, and adds or removes nothing afterwards.
@@ -465,8 +491,10 @@ It **refuses** (programmer error, not output):
 | a command word that is not `G`/`M`/`T` with an unsigned number | it would not read back as a command |
 | `G53` with any parameter | Marlin runs what follows `G53` as a second command ([§13.2](#132-g53)) |
 | a bare (unquoted) string or an expression | not in the dialect |
-| a string holding `"`, `\`, `CR` or `LF` | there is no escape |
-| a string holding `*` | Marlin ends the line at it, inside quotes too ([§4.4](#44-quoted-strings)) |
+| a string holding `CR` or `LF` | a string ends at the line |
+| with no escape, a string holding `"`, `\` or `'` | there is no escape ([§4.4](#44-quoted-strings)) |
+| outside RepRapFirmware's mode, a string holding `*` | Marlin ends the line at it, inside quotes too ([§4.4](#44-quoted-strings)) |
+| in RepRapFirmware's mode, a string holding a control character | RepRapFirmware refuses it |
 | a `frame(number, payload)` payload that is not exactly one command passing the checks above | the payload is framed verbatim, so it is read back first ([§15](#15-reference-implementation)) |
 | a flag directly before an unnamed string | it would read back as the flag's value ([§6.1](#61-pairing-a-letter-with-its-value)) |
 | a `( )` comment, a comment that is not last, or one holding `CR`/`LF` | [§10](#10-comments) |
@@ -493,6 +521,8 @@ Measured against Marlin `bugfix-2.1.x` (simulator build, `GCODE_QUOTED_STRINGS` 
 * Quoted strings with the quotes removed, in both spacings and inside framed lines, for `M23`, `M28`,
   `M30`, `M32`, `M0`/`M1` (after `S`/`P`), `M75`, `M117`, `M118` (without a prefix) and `M928`. A `;`
   inside quotes survives (`M118 "a;b"` prints `a;b`). `""` is accepted.
+* Marlin's escape mode ([§4.4](#44-quoted-strings)): `M118 "say \"hi\" \\ ok"` prints `say "hi" \ ok`,
+  and the framed `N1 M118 "q\"\\"*5` prints `q"\` with its checksum accepted.
 * A comment after the checksum (`N6M105*1;c`).
 
 ### 13.2 G53
@@ -595,11 +625,12 @@ G54
 
 | Spec concept | Kotlin |
 |---|---|
+| Escape modes ([§4.4](#44-quoted-strings)) | `GStringEscape`: `NO_ESCAPE` (default), `MARLIN_ESCAPE`, `REPRAP_ESCAPE`, the last argument of `tokens`, `blocks` and `GStrictWriter` |
 | Tokens ([§4](#4-tokens)) | `GStrictReader.tokens(text)`: `GLetter`, `GInt`, `GFloat`, `GQuotedString`, `GChecksum`, `GTailComment`, `GSpace`/`GTab`, `GLineBreak`, `GUnknown` |
 | Lines and framing classes ([§8.5](#85-framing-errors)) | `GStrictReader.blocks(text)`: `GPlainBlock`, `GFramedBlock`, `GCheckSumFailedBlock`, `GMissingChecksum`, `GMissingLineNumber`, `GMalformedLineNumber`, `GMalformedChecksum`, `GMeaninglessBlock` |
 | A line's command ([§7](#7-commands), [§9](#9-line-termination)) | `GStrictReader.command(block): GCommand?` (null when [§7.4](#74-a-line-with-no-command) applies) |
 | Fields ([§6](#6-fields)) | `GParameterWord`, `GFlagWord`, `GUnnamedStr` |
-| Writing ([§12](#12-writer-rules)) | `GStrictWriter(noWhitespace, spaceAfterLineNumber).encode(command \| draft)` / `.frame(number, command \| draft \| payload, checksum)` |
+| Writing ([§12](#12-writer-rules)) | `GStrictWriter(noWhitespace, spaceAfterLineNumber, escape).encode(command \| draft)` / `.frame(number, command \| draft \| payload, checksum)` |
 | Checksums ([§8.2](#82-checksum)) | `XorCheckSum`, `Crc16CheckSum`, `checkSumCalculatorFor(lexeme)` |
 | Firmware measurements ([§13](#13-firmware-compatibility)) | `backend/terminal/.../StrictGCodeProbe.java`, `./gradlew :backend:terminal:probeStrictGCode [-PprobeBattery=basic\|strings]` |
 
@@ -607,14 +638,17 @@ Tests: `GStrictReaderTest`, `GStrictWriterTest`.
 
 ### 15.1 Known deviations
 
-The reader follows this spec. Two framing rules are narrower than in the general reader, which keeps
+The reader follows this spec. A `GQuotedString` keeps the lexeme it was read from, so the tokens
+of every mode re-print byte for byte; two tokens with the same content but different spellings are
+not equal, as two numbers `01` and `1` are not. Two framing rules are narrower than in the general reader, which keeps
 Marlin's own tolerance: a signed line number is a *malformed line number*, and a field after the
 checksum makes the line a *malformed checksum* ([§8.5](#85-framing-errors)). The general
 `GBlockReader` still accepts both.
 
 The writer refuses everything the reader rejects. `frame(number, payload)` reads the payload back
 and refuses it unless it is one command that passes the same checks as a built one: no line number,
-checksum, comment or line break, no `G53` with parameters, no `*` or `\` in a string. A payload such
+checksum, comment or line break, no `G53` with parameters, no string its mode cannot carry. The
+payload is read in the writer's mode. A payload such
 as `M32 P "f.gco"` is accepted, because as bytes it is `P` with a string value. The flag-before-string
 refusal ([§6.1](#61-pairing-a-letter-with-its-value)) applies to built commands only.
 

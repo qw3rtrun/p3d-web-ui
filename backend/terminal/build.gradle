@@ -430,3 +430,23 @@ tasks.register('probeSdPreheat', JavaExec) {
             (findProperty('probePort') ?: '8099').toString(),
     ]
 }
+
+/**
+ * Issue #203: send what the strict dialect's writer writes - spaced and with no whitespace - to a
+ * running Marlin and print what each line answered. -PprobeBattery=basic|strings runs one half; the
+ * strings half writes, prints and deletes files on the card and ends with M16.
+ *
+ * Hand-run only, like the probes above: it needs a listener on the far end. It homes and moves the
+ * machine and sets the hotend target to 50 and back to 0.
+ */
+tasks.register('probeStrictGCode', JavaExec) {
+    group = 'verification'
+    description = 'Measure whether Marlin reads the strict G-code dialect as written (default localhost:8099).'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'org.qw3rtrun.p3d.terminal.StrictGCodeProbe'
+    args = [
+            (findProperty('probeHost') ?: 'localhost').toString(),
+            (findProperty('probePort') ?: '8099').toString(),
+            (findProperty('probeBattery') ?: '').toString(),
+    ]
+}

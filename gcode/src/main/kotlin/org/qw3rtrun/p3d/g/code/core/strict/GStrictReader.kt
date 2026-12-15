@@ -2,6 +2,11 @@ package org.qw3rtrun.p3d.g.code.core.strict
 
 import org.qw3rtrun.p3d.g.code.core.block.GBlock
 import org.qw3rtrun.p3d.g.code.core.block.GBlockReader
+import org.qw3rtrun.p3d.g.code.core.block.GCheckSumFailedBlock
+import org.qw3rtrun.p3d.g.code.core.block.GFramedBlock
+import org.qw3rtrun.p3d.g.code.core.block.GMalformedChecksum
+import org.qw3rtrun.p3d.g.code.core.block.GMalformedLineNumber
+import org.qw3rtrun.p3d.g.code.core.block.GOrdered
 import org.qw3rtrun.p3d.g.code.core.block.valueIndex
 import org.qw3rtrun.p3d.g.code.core.command.GCommand
 import org.qw3rtrun.p3d.g.code.core.command.GFlagWord
@@ -28,7 +33,7 @@ import org.qw3rtrun.p3d.g.code.core.token.GUnknown
 import java.math.BigDecimal
 
 /**
- * The strict dialect's reader, GCODE_spec.md section 11: characters in, the general token model out,
+ * The strict dialect's reader, STRICT_GCODE_spec.md: characters in, the general token model out,
  * then blocks through the general `GBlockReader`.
  *
  * A separate lexer rather than a mode of `GTokenizer`, so the general dialect keeps accepting what
@@ -48,11 +53,11 @@ import java.math.BigDecimal
  * Whitespace is optional everywhere outside a string or comment, because every token's kind is decided
  * by its first character: `N1G1X10*NN;c` reads as `N1 G1 X10*NN ;c`.
  *
- * **One command per line**: [line] reads a block's first field as its command and every later field
- * as a parameter of it - `M104 T0` is `M104` with `T0`, `G28 G0` is `G28` with `G0`. That is Marlin's
- * reading, which executes only a line's first command, and it is what lets a `T` or a `G` be told apart
- * without knowing any command number. The one exception is `G53`, which Marlin chains: `G53 G0 X0` is
- * a [GStrictLine] of `G53` and the chained `G0 X0`.
+ * **One command per line, ended by its line break**: [command] reads a block's first field as its
+ * command and every later field as a parameter of it - `M104 T0` is `M104` with `T0`, `G28 G0` is
+ * `G28` with `G0`, `G53 G0 X0` is `G53` with `G0` and `X0`. That is what lets a `T` or a `G` be told
+ * apart without knowing any command number. A block the input ends before its line break has no
+ * command: the line may have been cut off.
  *
  * Portable-core style (`low-level-protocol-dev`): ASCII predicates spelled out - duplicated from
  * `GTokenizer` deliberately, so a port takes this file whole - and one lookahead slot, written by each
@@ -60,7 +65,7 @@ import java.math.BigDecimal
  *
  * ```
  * GStrictReader.tokens("M117\"Hi\"").toList()   // [GLetter('M'), GInt(117), GQuotedString("Hi")]
- * GStrictReader.blocks("N1G28*50\n").first()    // GFramedBlock, number 1
+ * GStrictReader.blocks("N1 G28*18\n").first()   // GFramedBlock, number 1
  * ```
  */
 object GStrictReader {
@@ -85,40 +90,52 @@ object GStrictReader {
      * The whole read pipeline: text in, classified blocks out, through the general `GBlockReader`.
      * Re-iterable, like [tokens].
      *
+     * Two framing rules are narrower here than in the general reader, which keeps Marlin's own
+     * tolerance (GCODE_spec.md 7.1):
+     *
+     * - **the line number is unsigned** (strict spec 8.1): `N-1` or `N+1` makes the block a
+     *   `GMalformedLineNumber`, which names no line, so nobody asks for it again by that number;
+     * - **the checksum is the last field** (strict spec 8.2): anything but whitespace, a comment or
+     *   the line break after its value makes the block a `GMalformedChecksum`, whether the checksum
+     *   verified or not - `N1 G28*18 X5` would otherwise read as a verified `G28` with `X5` dropped.
+     *
+     * ```
+     * GStrictReader.blocks("N-1 G28*99\n").first()     // GMalformedLineNumber
+     * GStrictReader.blocks("N1 G28*18 X5\n").first()   // GMalformedChecksum, number 1
+     * ```
+     *
      * @param gcode the text to read
      * @return the blocks, each reproducing its own bytes
      */
     fun blocks(gcode: CharSequence): Sequence<GBlock> =
-        Sequence { GBlockReader(GStrictTokenizerIterator(gcode.iterator())) }
+        Sequence { GStrictBlockIterator(GBlockReader(GStrictTokenizerIterator(gcode.iterator()))) }
 
     /**
      * The command of a block's line, by spec 11's rule: the first field is the command word - `G`, `M`
      * or `T` with a spec 4.1 number - and every later field is a parameter of it, a later `G0`, `M105`
-     * or `T0` included. A quoted string with no letter in front of it is an unnamed string.
-     *
-     * The one exception is `G53`, which Marlin chains (see [GStrictLine]): the command word right after
-     * it starts the chained command, whose later fields are its own parameters. `G53` takes no
-     * parameters, since `chain()` reads whatever follows it as the next command.
+     * or `T0` included, with no exception for `G53`. A quoted string with no letter in front of it is
+     * an unnamed string.
      *
      * Reads [GBlock.body], so a framed block's `N` and `*` fields are not fields here. Null when there
-     * is no command - no field at all, or a first field that is not a command word - and when the body
-     * holds anything a line cannot: a `GUnknown`, a stray number, a `*`, a parameter on `G53`, or a
-     * chained `G53`.
+     * is no command: no field at all, a first field that is not a command word, anything a line cannot
+     * hold - a `GUnknown`, a stray number, a `*` - or **no line break at the end of the block**. Spec
+     * 11 ends every command with its line break, so a block the input stops in the middle of is not
+     * read as a command, however complete it looks.
      *
      * ```
-     * GStrictReader.line(GStrictReader.blocks("G28 G0 X0").first())   // G28 with parameters G0, X0
-     * GStrictReader.line(GStrictReader.blocks("G53 G0 X0").first())   // G53, chaining G0 X0
-     * GStrictReader.line(GStrictReader.blocks("X10").first())         // null
+     * GStrictReader.command(GStrictReader.blocks("G28 G0 X0\n").first())   // G28 with parameters G0, X0
+     * GStrictReader.command(GStrictReader.blocks("G28").first())            // null - no line break
+     * GStrictReader.command(GStrictReader.blocks("X10\n").first())          // null
      * ```
      *
      * @param block a block this reader read
-     * @return its line, or null
+     * @return its command, or null
      */
-    fun line(block: GBlock): GStrictLine? {
+    fun command(block: GBlock): GCommand? {
+        if (block.raw.lastOrNull() !is GLineBreak) return null // spec 11: a command ends with its line break
         val tokens = block.body
-        var prefix: GCommand? = null
         var head: GParameterWord<GNumber>? = null
-        var params = ArrayList<GWord>()
+        val params = ArrayList<GWord>()
         var i = 0
         while (i < tokens.size) {
             val token = tokens[i]
@@ -126,18 +143,14 @@ object GStrictReader {
                 i++
                 continue
             }
-            // spec 11: right after G53, chain() reads the next command - G53 has no parameters
-            val chaining = head != null && prefix == null && params.isEmpty() && isChainPrefix(head)
             if (token is GLetter) {
                 val j = tokens.valueIndex(i)
-                val number = if (j < 0) null else tokens[j]
-                val commandWord = number is GNumber && isCommandLetter(token.letter, true) &&
-                    isCommandNumber(number.lexeme)
-                if (head == null || chaining) {
-                    if (!commandWord) return null
-                    if (head != null) prefix = GCommand(head, params)
-                    head = GParameterWord(token, number as GNumber, tokens.subList(i, j + 1))
-                    params = ArrayList()
+                if (head == null) {
+                    val number = if (j < 0) null else tokens[j]
+                    if (number !is GNumber || !isCommandLetter(token.letter, true) || !isCommandNumber(number.lexeme)) {
+                        return null
+                    }
+                    head = GParameterWord(token, number, tokens.subList(i, j + 1))
                     i = j + 1
                 } else if (j < 0) {
                     params.add(GFlagWord(token))
@@ -148,18 +161,40 @@ object GStrictReader {
                 }
                 continue
             }
-            if (head != null && !chaining && token is GQuotedString) {
+            if (head != null && token is GQuotedString) {
                 params.add(GUnnamedStr(token))
                 i++
                 continue
             }
             return null
         }
-        if (head == null) return null
-        val command = GCommand(head, params)
-        if (prefix == null) return GStrictLine(command)
-        if (isChainPrefix(head)) return null // spec 11: a chain is one level deep
-        return GStrictLine(prefix, command)
+        return head?.let { GCommand(it, params) }
+    }
+}
+
+/**
+ * The general reader's blocks, narrowed to strict spec 8.1-8.2 (see [GStrictReader.blocks]): a signed
+ * line number and a field after the checksum are framing errors here.
+ */
+private class GStrictBlockIterator(private val blocks: Iterator<GBlock>) : Iterator<GBlock> {
+
+    override fun hasNext() = blocks.hasNext()
+
+    override fun next(): GBlock {
+        val block = blocks.next()
+        if (block !is GOrdered) return block
+        val sign = block.number.lexeme[0]
+        if (sign == '-' || sign == '+') return GMalformedLineNumber(block.raw) // spec 8.1: unsigned
+        if (block !is GFramedBlock && block !is GCheckSumFailedBlock) return block
+
+        val raw = block.raw
+        var star = -1
+        for (i in raw.indices) if (raw[i] == GChecksum) star = i // spec 8.2: the last '*'
+        for (i in raw.valueIndex(star) + 1 until raw.size) {
+            val token = raw[i]
+            if (token !is GSeparator && token !is GComment) return GMalformedChecksum(block.number, raw)
+        }
+        return block
     }
 }
 
@@ -237,7 +272,8 @@ internal class GStrictTokenizerIterator(private val chars: Iterator<Char>) : Ite
         var current = read()
 
         while (current != null && current != '"' && current != '\n' && current != '\r') {
-            if (current == '\\') valid = false // spec 11: no escapes, so no backslash
+            if (current == '\\') valid = false // strict spec 4.4: no escapes, so no backslash
+            if (current == '*') valid = false // strict spec 4.4: Marlin ends the line at it, quotes or not
             raw.append(current)
             current = read()
         }

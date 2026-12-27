@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d.terminal;
 
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.g.marlin.event.BedMeshReport;
 import org.qw3rtrun.p3d.g.marlin.event.EndstopReport;
 import org.qw3rtrun.p3d.g.marlin.event.EndstopStateRs;
 import org.qw3rtrun.p3d.g.marlin.event.EepromReport;
@@ -12,7 +13,9 @@ import org.qw3rtrun.p3d.g.protocol.GRs;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
 
+import java.math.BigDecimal;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -66,6 +69,29 @@ class ReplyFluxMultilineTest {
                         List.of(open("x_min"), open("y_min"), open("z_min")),
                         assertInstanceOf(EndstopReport.class, reply).getStates(),
                         "all three states, in the order the firmware reported them"))
+                .assertNext(reply -> assertInstanceOf(AdvancedOkRs.class, reply))
+                .expectComplete()
+                .verify(TIMEOUT);
+    }
+
+    /**
+     * A bilinear {@code G29}'s grid, as Marlin's {@code print_2d_array} writes it (source, not a
+     * capture - no machine here has a probe): six lines in, one {@code BedMeshReport} plus the
+     * {@code ok} out. The rows are not replies on their own and never reach the aggregate.
+     */
+    @Test
+    void aLevelingMeshArrivesAsOneReplyFollowedByItsOk() {
+        StepVerifier.create(replies(
+                        "Bilinear Leveling Grid:",
+                        "      0      1",
+                        " 0 +0.050 -0.025",
+                        " 1 +0.010 =====",
+                        "",
+                        "ok P15 B3"))
+                .assertNext(reply -> assertEquals(
+                        List.of(List.of(new BigDecimal("0.050"), new BigDecimal("-0.025")),
+                                Arrays.asList(new BigDecimal("0.010"), null)),
+                        assertInstanceOf(BedMeshReport.class, reply).getRows()))
                 .assertNext(reply -> assertInstanceOf(AdvancedOkRs.class, reply))
                 .expectComplete()
                 .verify(TIMEOUT);

@@ -482,6 +482,17 @@ export interface EndstopReport {
 }
 
 /**
+ * `type: "BedMeshReport"` - a whole leveling mesh, as the firmware printed it after a `G29` or for
+ * an `M420 V1`; the server folds its rows into this one event. `rows[y][x]` in millimetres, **front
+ * row first** (Marlin probes from the front-left), every row the same length. **`null` is a point
+ * never probed, not zero** - zero is a measurement exactly at the reference height. Replaces any
+ * earlier mesh wholesale; kept by the server, so a page opened later is handed the last one.
+ */
+export interface BedMeshReport {
+    rows: (number | null)[][]
+}
+
+/**
  * One endstop inside an {@link EndstopReport}.
  *
  * `name` is the firmware's own spelling and is all the identity an endstop has: `x_min`, `y_max`,

@@ -186,6 +186,16 @@ export function printer(uuid: string) {
             xyFeedRate?: number; zFeedRate?: number
         }) => send(at('/bed-corner'), corner),
 
+        // G29, bare - the probe's configured pass, refused server-side without Cap:Z_PROBE and
+        // Cap:AUTOLEVEL or on a busy/printing/autotuning machine. Resolving means accepted, not
+        // probed: the pass answers echo:busy: processing until it is done, so its progress is the
+        // connection going BUSY and back on the stream. Nothing is stored - storeSettings() is M500.
+        levelBed: () => send(at('/bed-leveling'), {}),
+
+        // M420 V1 - the mesh the firmware holds, printed. It arrives on the stream as a
+        // BedMeshReport, as G29's own printout does, not from this call.
+        readBedMesh: () => send(at('/bed-leveling/mesh'), {}),
+
         // Marlin's 0..255 scale, not a percentage - convert at the control.
         setFanSpeed: (speed: number, index?: number) =>
             send(at('/fan'), {index: index ?? null, speed}),

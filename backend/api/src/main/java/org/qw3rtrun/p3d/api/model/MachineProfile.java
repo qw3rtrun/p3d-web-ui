@@ -133,6 +133,32 @@ public record MachineProfile(Map<String, String> firmware,
         return Boolean.TRUE.equals(capabilities.get("LFN_WRITE"));
     }
 
+    /**
+     * Whether the firmware said it has a bed probe <em>and</em> an automatic {@code G29} to drive it
+     * with - Marlin's {@code Cap:Z_PROBE} and {@code Cap:AUTOLEVEL}, both. Decides whether the
+     * Calibration tab offers Bed Leveling.
+     *
+     * <p><strong>No {@code Cap:} line names a BLTouch</strong> (or a 3DTouch, or an inductive
+     * sensor): in {@code Marlin/src/gcode/host/M115.cpp} on {@code 2.1.x}, {@code Z_PROBE} is
+     * {@code HAS_BED_PROBE} - any probe at all - and {@code AUTOLEVEL} is {@code HAS_AUTOLEVEL},
+     * which is a probing {@code G29} (bilinear, linear, 3-point or UBL) and is false for a
+     * {@code PROBE_MANUALLY} build. A probe is what an operator means by "has a BLTouch", and the
+     * second capability is what makes the unattended pass this row runs exist: a probe with no
+     * automatic leveling built answers {@code G29} with nothing useful, and manual mesh leveling with
+     * no probe is a different, operator-driven procedure.
+     *
+     * <p>Both are <strong>UNMEASURED</strong> here: {@code BedLevelingProbe} found MarlinSim answers
+     * {@code G29} with {@code echo:Unknown command}, so the "capability present" path has no machine
+     * in this repository behind it. Names are from Marlin's source.
+     *
+     * <p>Absent is false, covering both "never reported" and "firmware does not know the
+     * capability"; {@link #isKnown()} tells those apart.
+     */
+    public boolean hasAutoBedLeveling() {
+        return Boolean.TRUE.equals(capabilities.get("Z_PROBE"))
+                && Boolean.TRUE.equals(capabilities.get("AUTOLEVEL"));
+    }
+
     public String firmwareName() {
         return firmware.get("FIRMWARE_NAME");
     }

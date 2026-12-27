@@ -12,6 +12,7 @@ import org.qw3rtrun.p3d.api.msg.SessionStarted;
 import org.qw3rtrun.p3d.api.msg.TerminalTraffic;
 import org.qw3rtrun.p3d.api.msg.SdUploadState;
 import org.qw3rtrun.p3d.g.marlin.event.BareTemperatureRs;
+import org.qw3rtrun.p3d.g.marlin.event.BedMeshReport;
 import org.qw3rtrun.p3d.g.marlin.event.EepromReport;
 import org.qw3rtrun.p3d.g.marlin.event.EndstopReport;
 import org.qw3rtrun.p3d.g.marlin.event.EndstopStateRs;
@@ -617,6 +618,30 @@ class EventStreamContractTest {
         assertEquals("EndstopReport", payload.get("type").asString());
         assertTrue(payload.get("event").get("states").isArray());
         assertEquals(0, payload.get("event").get("states").size());
+    }
+
+    // ---------------------------------------------------------------- the leveling mesh
+
+    /**
+     * What {@code BedLeveling.vue} draws its heatmap from: {@code type "BedMeshReport"} and one field,
+     * {@code rows}, an array of arrays - {@code rows[y][x]} in millimetres, front row first - where a
+     * point the firmware never probed is JSON {@code null}, not zero. A zero is a measurement of a
+     * point exactly at the reference height; drawing an unprobed point as one would be a lie in the
+     * colour the eye trusts most.
+     */
+    @Test
+    void aBedMeshIsRowsOfNumbersWithNullForAnUnprobedPoint() {
+        var payload = mapper.readTree(streamed(new BedMeshReport(List.of(
+                List.of(new BigDecimal("0.050"), new BigDecimal("-0.025")),
+                java.util.Arrays.asList(new BigDecimal("0.000"), null)))));
+
+        assertEquals("BedMeshReport", payload.get("type").asString());
+        var rows = payload.get("event").get("rows");
+        assertEquals(2, rows.size());
+        assertEquals(0.050, rows.get(0).get(0).asDouble());
+        assertEquals(-0.025, rows.get(0).get(1).asDouble());
+        assertTrue(rows.get(1).get(0).isNumber());
+        assertTrue(rows.get(1).get(1).isNull(), "an unprobed point is null, not 0");
     }
 
     // ---------------------------------------------------------------- the PID autotune

@@ -195,6 +195,34 @@ class MachineProfileTest {
         assertFalse(unknown.isKnown(), "the upload must be able to say 'not reported yet' instead");
     }
 
+    /** A BLTouch on a bilinear build: a probe, and a probing {@code G29} to drive it. */
+    @Test
+    void aFirmwareReportingAProbeAndAutoLevelingCanLevelItsBed() {
+        assertTrue(reported(Map.of("Z_PROBE", true, "AUTOLEVEL", true)).hasAutoBedLeveling());
+    }
+
+    /**
+     * Either one alone is not enough. A probe with no automatic leveling built has no unattended
+     * {@code G29}; {@code AUTOLEVEL} without a probe cannot happen in mainline Marlin, but a fork's
+     * roster is not this host's to trust, and offering a pass that would probe with nothing is worse
+     * than not offering it.
+     */
+    @Test
+    void aProbeAloneOrAutoLevelingAloneIsNotEnough() {
+        assertFalse(reported(Map.of("Z_PROBE", true, "AUTOLEVEL", false)).hasAutoBedLeveling());
+        assertFalse(reported(Map.of("Z_PROBE", true)).hasAutoBedLeveling());
+        assertFalse(reported(Map.of("Z_PROBE", false, "AUTOLEVEL", true)).hasAutoBedLeveling());
+    }
+
+    /** Never reported and "firmware does not know the capability" are both false; {@code isKnown} tells them apart. */
+    @Test
+    void aMachineNothingHasAskedIsNotKnownAndCannotLevelItsBed() {
+        var unknown = MachineProfile.unknown();
+
+        assertFalse(unknown.hasAutoBedLeveling());
+        assertFalse(unknown.isKnown());
+    }
+
     /** The capability map is the firmware's own, so an unusual key is carried rather than dropped. */
     @Test
     void theCapabilityMapIsKeptAsReported() {

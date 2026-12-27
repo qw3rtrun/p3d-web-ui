@@ -200,6 +200,25 @@ class PrinterCommandTranslationTest {
                 new BigDecimal("3000"), new BigDecimal("600"));
     }
 
+    // ------------------------------------------------------- bed leveling
+
+    /**
+     * A bare {@code G29} and nothing in front of it. No word, because every {@code G29} word means
+     * something different in each leveling build and none says which one a machine has; no
+     * {@code G28}, because the aggregate refuses per command and a home bundled here would still be
+     * sent when the {@code G29} behind it was refused - during a card print, for one.
+     */
+    @Test
+    void aLevelingPassIsABareG29() {
+        assertEquals(List.of("G29"), wire(new LevelBed()));
+    }
+
+    /** {@code V1} alone: the other {@code M420} words change leveling, and this is a read. */
+    @Test
+    void readingTheMeshIsM420V1AndNothingElse() {
+        assertEquals("M420 V1", one(new ReadBedMesh()));
+    }
+
     // ------------------------------------------------------- the PID autotune (#178)
 
     /** The run the probe captured end to end: three cycles at 200 C, one command, nothing else. */

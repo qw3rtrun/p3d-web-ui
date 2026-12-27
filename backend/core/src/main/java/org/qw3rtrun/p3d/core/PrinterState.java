@@ -14,6 +14,7 @@ import org.qw3rtrun.p3d.api.msg.SessionStarted;
 import org.qw3rtrun.p3d.g.marlin.command.AbortSDPrint;
 import org.qw3rtrun.p3d.g.marlin.command.AbsolutePositioning;
 import org.qw3rtrun.p3d.g.marlin.command.AutoHome;
+import org.qw3rtrun.p3d.g.marlin.command.BedLeveling;
 import org.qw3rtrun.p3d.g.marlin.command.DeleteSDFile;
 import org.qw3rtrun.p3d.g.marlin.command.EndstopStates;
 import org.qw3rtrun.p3d.g.marlin.command.FactoryReset;
@@ -50,6 +51,7 @@ import org.qw3rtrun.p3d.g.marlin.command.StartSDWrite;
 import org.qw3rtrun.p3d.g.marlin.command.StopSDWrite;
 import org.qw3rtrun.p3d.g.marlin.command.TemperatureAutoReport;
 import org.qw3rtrun.p3d.g.marlin.command.ValidateEEPROMContents;
+import org.qw3rtrun.p3d.g.marlin.event.BedMeshReport;
 import org.qw3rtrun.p3d.g.marlin.event.CapabilitiesReport;
 import org.qw3rtrun.p3d.g.marlin.event.CapabilityRs;
 import org.qw3rtrun.p3d.g.marlin.event.EepromReport;
@@ -161,6 +163,7 @@ public class PrinterState implements PrinterAggregate {
     private final EEPROMSettingsControl settings = new EEPROMSettingsControl();
 
     private final EndstopsControl endstops = new EndstopsControl();
+    private final BedMeshControl mesh = new BedMeshControl();
 
     private final PidAutotuneControl pid = new PidAutotuneControl();
 
@@ -343,6 +346,10 @@ public class PrinterState implements PrinterAggregate {
                 heard();
                 on(e);
             }
+            case BedMeshReport e -> {
+                heard();
+                on(e);
+            }
             case UnknownCommand e -> {
                 heard();
                 on(e);
@@ -396,6 +403,9 @@ public class PrinterState implements PrinterAggregate {
             // a measurement this machine actually produced - see their handlers.
             case PIDAutotune c -> handle(c);
             case SetHotendPID c -> handle(c);
+
+            // G29: refused without a probe, or on a machine that cannot give up its queue.
+            case BedLeveling c -> handle(c);
 
             // EEPROM (#88): M503 needs a decision of its own (see handle(ReportSettings)) and M500
             // needs one only as the second half of #178's apply. M200/M145/M149/G21 are deliberately
@@ -459,7 +469,7 @@ public class PrinterState implements PrinterAggregate {
     /**
      * Everything this aggregate holds, as the events that would have announced it - handed to a
      * late subscriber before anything live (see {@code PrinterReactor.updates()}). Facts only, in a
-     * fixed order (connection, profile, card, settings, endstops, last temperature); nothing that
+     * fixed order (connection, profile, card, settings, endstops, mesh, last temperature); nothing that
      * merely <em>happened</em> - a position, a card listing, an acknowledged or abandoned block, a
      * refused autotune - is here, or a late subscriber would see it as having just happened.
      *
@@ -475,6 +485,7 @@ public class PrinterState implements PrinterAggregate {
         facts.addAll(card.snapshot());
         facts.addAll(settings.snapshot());
         facts.addAll(endstops.snapshot());
+        facts.addAll(mesh.snapshot());
         facts.addAll(pid.snapshot());
         temperature.current().ifPresent(facts::add);
         return facts;
@@ -568,6 +579,49 @@ public class PrinterState implements PrinterAggregate {
     /** {@code M107} - fan off. */
     public void handle(FanOff fan) {
         passThrough(fan);
+    }
+
+    // ------------------------------------------------------------------------- bed leveling
+
+    /**
+     * {@code G29} - a probing leveling pass. Three refusals, none of them measured against a machine
+     * with a probe, since there is none in this repository: MarlinSim answers {@code G29} with
+     * {@code echo:Unknown command} ({@code BedLevelingProbe}).
+     *
+     * <ul>
+     *   <li><strong>No probe, or no automatic leveling built</strong> -
+     *       {@link MachineProfile#hasAutoBedLeveling()}. A firmware that never reported either is
+     *       refused too: the page only offers the row on a reported probe, so a request without one
+     *       is a stale tab or a caller that is not the page.</li>
+     *   <li><strong>An autotune in flight</strong> - it holds the queue for minutes and cannot be
+     *       interrupted, so a {@code G29} would not start now, it would start whenever the run
+     *       ends, moving the head with nobody expecting it.</li>
+     *   <li><strong>A machine that is printing or says it is busy</strong> - {@link #busyWith()}.
+     *       A pass drags a probe across the whole bed, which is a crash into a print in progress.
+     *       Once a pass is running its own {@code busy:} keepalives make the machine {@code BUSY},
+     *       which is what refuses a second one; between the {@code G29} going out and its first
+     *       keepalive (Marlin's default interval is two seconds) a second request is not refused,
+     *       and queues behind the first.</li>
+     * </ul>
+     */
+    public void handle(BedLeveling leveling) {
+        if (!profile.get().hasAutoBedLeveling()) {
+            refuse(leveling, "this machine has not reported both Cap:Z_PROBE and Cap:AUTOLEVEL, "
+                    + "so it has no probing G29 to run");
+            return;
+        }
+        var inFlight = pid.running();
+        if (inFlight != null) {
+            refuse(leveling, "an autotune is running on this machine (" + inFlight + ") and holds "
+                    + "its queue, so this G29 would start whenever that ends, unasked");
+            return;
+        }
+        var busy = busyWith();
+        if (busy != null) {
+            refuse(leveling, "a leveling pass moves the probe across the whole bed, and " + busy);
+            return;
+        }
+        passThrough(leveling);
     }
 
     // ------------------------------------------------------------------------- the PID autotune
@@ -869,6 +923,7 @@ public class PrinterState implements PrinterAggregate {
         card.sessionStarted();
         settings.sessionStarted();
         endstops.sessionStarted();
+        mesh.sessionStarted();
         pid.sessionStarted();
         autoReports.sessionStarted();
         handshakeTailStarted = false;
@@ -1025,6 +1080,16 @@ public class PrinterState implements PrinterAggregate {
     public void on(EndstopRs<?> reply) {
         endstops.on(reply);
         emitter.accept(reply);
+    }
+
+    /**
+     * A whole leveling mesh, folded from its rows by {@code :backend:terminal} - kept in
+     * {@link BedMeshControl} for a page opened later, and republished for one already open, as
+     * {@link #on(EndstopRs)} does.
+     */
+    public void on(BedMeshReport report) {
+        mesh.on(report);
+        emitter.accept(report);
     }
 
     /**

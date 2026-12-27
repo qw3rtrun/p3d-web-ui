@@ -1,17 +1,19 @@
 <script setup lang="ts">
-import {ref} from 'vue'
+import {computed, ref} from 'vue'
 import type {FarmRole} from '../api/types'
+import BedLeveling from './BedLeveling.vue'
 import LevelBedCorners from './LevelBedCorners.vue'
 import PidAutotune from './PidAutotune.vue'
 
 /**
  * The Calibration tab: a list of the calibrations this farm can drive, one row each.
  *
- * Two rows today, and the second one is the evidence the shape works: adding PID autotune (#178) was
- * a row and a child component, with nothing here restructured. More are coming (issue #174's `G29`,
- * and whatever follows). The rows are written out rather than driven from a registry on purpose:
- * each calibration takes the props it needs - bed levelling takes a bed size, autotune takes none -
- * and a registry would force every future one into a single prop shape.
+ * Two rows on every machine and a third on one with a probe, and each was the evidence the shape
+ * works: adding PID autotune (#178) and then Bed Leveling (issue #174's `G29`) was a row and a child
+ * component, with nothing here restructured. The rows are written out rather than driven from a
+ * registry on purpose: each calibration takes the props it needs - the corners take a bed size,
+ * autotune takes none, the probe takes whether it may save - and a registry would force every future
+ * one into a single prop shape.
  *
  * **A row's body mounts only while that row is open** - `v-if`, not `v-show`. A calibration panel is
  * not inert markup: `LevelBedCorners` subscribes to the printer's stream and asks the machine where
@@ -21,6 +23,11 @@ import PidAutotune from './PidAutotune.vue'
  * so the two would fight over the same element. The `ref` is needed regardless, since one row open
  * at a time is a decision about state rather than about markup - what is left is Bootstrap's
  * accordion classes, driven by `:class` and a click handler.
+ *
+ * **A row may be gated on the machine, and only Bed Leveling is.** It needs a probe - `data-auto-leveling`
+ * is `MachineProfile.hasAutoBedLeveling()` (`Cap:Z_PROBE` and `Cap:AUTOLEVEL`) rendered by the server -
+ * so on a machine without one the row is absent rather than present and refused. The tab stays
+ * ungated: the other two rows work on any machine.
  *
  * Note that this island itself mounts on page load whatever tab is showing, because Bootstrap keeps
  * every tab pane in the DOM from the start - which is the whole reason the `v-if` above matters.
@@ -33,7 +40,11 @@ const props = withDefaults(defineProps<{
     bedX?: string
     bedY?: string
     bedZ?: string
-}>(), {role: 'VIEWER'})
+    autoLeveling?: string
+    eeprom?: string
+}>(), {role: 'VIEWER', autoLeveling: 'false', eeprom: 'false'})
+
+const hasProbe = computed(() => props.autoLeveling === 'true')
 
 const open = ref<string | null>(null)
 
@@ -61,6 +72,24 @@ const toggle = (row: string) => open.value = open.value === row ? null : row
             <LevelBedCorners v-if="open === 'bed-corners'"
                              :uuid="props.uuid" :role="props.role"
                              :bed-x="props.bedX" :bed-y="props.bedY" :bed-z="props.bedZ"/>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="hasProbe" class="accordion-item">
+        <h2 class="accordion-header">
+          <button class="accordion-button" type="button"
+                  :class="{collapsed: open !== 'bed-leveling'}"
+                  :aria-expanded="open === 'bed-leveling'" aria-controls="calibration-bed-leveling"
+                  @click="toggle('bed-leveling')">
+            Bed Leveling (probe)
+          </button>
+        </h2>
+        <div id="calibration-bed-leveling" class="accordion-collapse collapse"
+             :class="{show: open === 'bed-leveling'}">
+          <div class="accordion-body">
+            <BedLeveling v-if="open === 'bed-leveling'"
+                         :uuid="props.uuid" :role="props.role" :eeprom="props.eeprom"/>
           </div>
         </div>
       </div>

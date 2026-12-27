@@ -126,11 +126,17 @@
                          The bed size rides in as three data- attributes because the corners are
                          computed from it and the server already knew it - and only when one is
                          declared: a null in th:attr omits the attribute rather than writing "null",
-                         which is what the bed-levelling row's own undeclared branch keys on. -->
+                         which is what the bed-levelling row's own undeclared branch keys on.
+                         data-auto-leveling gates a row, not the tab: a probe (Cap:Z_PROBE, a BLTouch
+                         or any other) with a probing G29 (Cap:AUTOLEVEL) - see
+                         MachineProfile.hasAutoBedLeveling(). data-eeprom decides only whether that
+                         row offers to save its mesh. -->
                     <div class="tab-pane fade" id="more" role="tabpanel" aria-labelledby="more-tab">
                         <div data-p3d="calibration-tab" th:with="bed=${printer.spec.bedVolume()}"
                              th:attr="data-uuid=${printer.uuid},
                                       data-role=${currentRole},
+                                      data-auto-leveling=${printer.profile.hasAutoBedLeveling()},
+                                      data-eeprom=${printer.profile.hasEeprom()},
                                       data-bed-x=${bed != null ? bed.x() : null},
                                       data-bed-y=${bed != null ? bed.y() : null},
                                       data-bed-z=${bed != null ? bed.z() : null}"></div>

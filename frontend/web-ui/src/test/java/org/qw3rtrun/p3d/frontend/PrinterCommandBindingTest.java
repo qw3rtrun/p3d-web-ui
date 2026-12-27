@@ -266,6 +266,22 @@ class PrinterCommandBindingTest {
         assertEquals("M303 E0 C8 S240", sent());
     }
 
+    /** {@code POST /bed-leveling} - the body {@code client.ts} sends is empty, and becomes one {@code G29}. */
+    @Test
+    void theBedLevelingPayloadBindsAsABareG29() {
+        post("/bed-leveling", "{}");
+
+        assertEquals("G29", sent());
+    }
+
+    /** {@code POST /bed-leveling/mesh} - an empty body, becoming the read. */
+    @Test
+    void theBedMeshReadBindsAsM420V1() {
+        post("/bed-leveling/mesh", "{}");
+
+        assertEquals("M420 V1", sent());
+    }
+
     /**
      * The optional field, which is the one that fails. {@code cycles} omitted must leave the
      * {@code C} word out - Marlin's own default is five, and omitting the word is how a request asks

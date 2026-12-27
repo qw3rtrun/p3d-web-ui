@@ -47,6 +47,12 @@
     --p3d-hotend: #b03a0a;
     --p3d-bed: #6d3fd4;
     --p3d-fan: #0a6a96;
+    /* the bed mesh heatmap's diverging scale: low (blue) <- neutral -> high (red). The two poles
+       validated with the dataviz palette checks against #ffffff: CVD dE 19.6, normal-vision 28.8. */
+    --p3d-mesh-low: #1c5cab;
+    --p3d-mesh-mid: #f0efec;
+    --p3d-mesh-high: #b8302f;
+    --p3d-mesh-ink-strong: #ffffff;  /* text on the scale's far ends */
     --p3d-focus: 0 0 0 2px #ffffff, 0 0 0 4px #1f3bb3;
     --p3d-menu-shadow: 0 4px 12px rgba(15, 20, 25, 0.18);
 }
@@ -78,6 +84,11 @@
     --p3d-info-soft: #10293a;
     --p3d-hotend: #ff8a4c;
     --p3d-bed: #b39bff;
+    /* validated against #161a20: CVD dE 19.2, normal-vision 29.0 */
+    --p3d-mesh-low: #3987e5;
+    --p3d-mesh-mid: #343a44;
+    --p3d-mesh-high: #e66767;
+    --p3d-mesh-ink-strong: #0d1014;
     --p3d-fan: #5cc0ee;
     --p3d-focus: 0 0 0 2px #0d1014, 0 0 0 4px #7d97ff;
     --p3d-menu-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);

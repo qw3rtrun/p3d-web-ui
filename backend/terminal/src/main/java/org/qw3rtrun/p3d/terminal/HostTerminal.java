@@ -10,6 +10,8 @@ import org.qw3rtrun.p3d.g.marlin.binary.MbpRsDecoder;
 import org.qw3rtrun.p3d.g.marlin.event.CapabilitiesReport;
 import org.qw3rtrun.p3d.g.marlin.event.CapabilitiesReportReader;
 import org.qw3rtrun.p3d.g.marlin.event.EndstopReport;
+import org.qw3rtrun.p3d.g.marlin.event.BedMeshReader;
+import org.qw3rtrun.p3d.g.marlin.event.BedMeshReport;
 import org.qw3rtrun.p3d.g.marlin.event.EndstopReportReader;
 import org.qw3rtrun.p3d.g.marlin.event.MarlinRsDecoder;
 import org.qw3rtrun.p3d.g.marlin.event.SdFileList;
@@ -685,6 +687,13 @@ public class HostTerminal {
          */
         private final SdFileListReader listing = new SdFileListReader();
 
+        /**
+         * A leveling mesh ({@code G29}'s, or {@code M420 V1}'s), being assembled. Works on raw lines
+         * like {@link #listing} and for its reason: a mesh row is too plain a shape to be a claimable
+         * reply - see {@code BedMeshReport}.
+         */
+        private final BedMeshReader mesh = new BedMeshReader();
+
         /** {@code M119}'s endstop report, being assembled - see {@link #accumulate}. */
         private final EndstopReportReader endstops = new EndstopReportReader();
 
@@ -888,10 +897,16 @@ public class HostTerminal {
                 sink.next(files);
                 return;
             }
+            BedMeshReport grid = mesh.read(line);
+            if (grid != null) {
+                sink.next(grid);
+                return;
+            }
             if (reply == null) {
                 // Not "unread" while a list is open: an entry is a line this host understands
                 // perfectly well and has just put into the listing being assembled.
-                TRAFFIC_LOGGER.debug(listing.isReading() ? "<- (in a listing) {}" : "<- (unread) {}", line);
+                TRAFFIC_LOGGER.debug(listing.isReading() ? "<- (in a listing) {}"
+                        : mesh.isReading() ? "<- (in a mesh) {}" : "<- (unread) {}", line);
                 return;
             }
             if (reply instanceof SdFileListBegin || reply instanceof SdFileListEnd) {

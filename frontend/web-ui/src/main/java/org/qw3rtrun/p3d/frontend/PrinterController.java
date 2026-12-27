@@ -8,6 +8,7 @@ import org.qw3rtrun.p3d.api.msg.EventMessage;
 import org.qw3rtrun.p3d.frontend.command.ApplyPidConstants;
 import org.qw3rtrun.p3d.frontend.command.DeleteFile;
 import org.qw3rtrun.p3d.frontend.command.HomeAxes;
+import org.qw3rtrun.p3d.frontend.command.LevelBed;
 import org.qw3rtrun.p3d.frontend.command.ListFiles;
 import org.qw3rtrun.p3d.frontend.command.MountCard;
 import org.qw3rtrun.p3d.frontend.command.MoveAxes;
@@ -15,6 +16,7 @@ import org.qw3rtrun.p3d.frontend.command.MoveToBedCorner;
 import org.qw3rtrun.p3d.frontend.command.PauseSdPrint;
 import org.qw3rtrun.p3d.frontend.command.PrintFile;
 import org.qw3rtrun.p3d.frontend.command.PrinterCommand;
+import org.qw3rtrun.p3d.frontend.command.ReadBedMesh;
 import org.qw3rtrun.p3d.frontend.command.ReadEndstops;
 import org.qw3rtrun.p3d.frontend.command.ReadSettings;
 import org.qw3rtrun.p3d.frontend.command.ReleaseCard;
@@ -211,6 +213,23 @@ public class PrinterController {
     @PostMapping("/bed-corner")
     public Mono<Void> moveToBedCorner(@PathVariable UUID id,
                                       @RequestBody Mono<MoveToBedCorner> command) {
+        return send(id, command);
+    }
+
+    // G29, bare - the configured probing pass of whichever leveling build the machine has (see
+    // LevelBed). 200 means accepted, not finished: a pass holds the command queue for as long as the
+    // probe takes, answering echo:busy: processing throughout, so the browser watches the connection
+    // go BUSY and back. Refused by the aggregate on a machine without Cap:Z_PROBE and Cap:AUTOLEVEL,
+    // or one that is busy, printing or autotuning. Nothing is stored; /store-settings is the M500.
+    @PostMapping("/bed-leveling")
+    public Mono<Void> levelBed(@PathVariable UUID id, @RequestBody Mono<LevelBed> command) {
+        return send(id, command);
+    }
+
+    // M420 V1 - the mesh the firmware holds, printed; it arrives on /stream as one BedMeshReport,
+    // as G29's own printout does. A read: no S, Z or L word can ride on it - see ReadBedMesh.
+    @PostMapping("/bed-leveling/mesh")
+    public Mono<Void> readBedMesh(@PathVariable UUID id, @RequestBody Mono<ReadBedMesh> command) {
         return send(id, command);
     }
 

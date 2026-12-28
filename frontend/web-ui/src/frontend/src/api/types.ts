@@ -340,10 +340,10 @@ export type FileMetadata = Record<string, string>
  * `slice`, so everything the slicer said was parsed and stored and then discarded in the browser.
  * `GcodeFileContractTest` is what notices now.
  *
- * `shortName` is the DOS-8.3 name this same file goes by on a card, and it is null for nearly every
- * file: one is generated and recorded only the first time a machine without `Cap:LFN_WRITE` needs
- * this file, so null means "never generated" and never "the name fits". Matching a stored file
- * against an `M20` listing therefore has to try both names.
+ * `shortName` is the DOS-8.3 name this file has on every card: chosen by the server when the file
+ * landed, unique across stored files, and the name every SD transfer opens it under, so it is what a
+ * bare `M20` lists back (issue #214). Null only for a file stored before #214 that the server's
+ * startup backfill has not reached yet.
  *
  * `preheat` is here rather than behind {@link FileMetadata} so a listing of twenty files stays one
  * request - a row can show the first layer's temperatures, and offer to start heating, without

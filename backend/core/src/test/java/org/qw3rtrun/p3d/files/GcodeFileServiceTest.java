@@ -3,7 +3,11 @@ package org.qw3rtrun.p3d.files;
 import org.junit.jupiter.api.Test;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
+import org.qw3rtrun.p3d.api.files.SliceInfo;
+import org.qw3rtrun.p3d.files.model.GcodeFileEntity;
 import org.qw3rtrun.p3d.files.service.GcodeBlobStore;
+import org.qw3rtrun.p3d.files.service.GcodeFileRepository;
+import org.qw3rtrun.p3d.files.service.GcodeFileServiceImpl;
 import org.qw3rtrun.p3d.files.service.GcodeThumbnailRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -21,6 +25,7 @@ import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -28,6 +33,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -59,6 +65,9 @@ class GcodeFileServiceTest {
 
     @Autowired
     private GcodeFileService files;
+
+    @Autowired
+    private GcodeFileRepository repo;
 
     private static ByteBuffer chunk(String text) {
         return ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8));
@@ -177,28 +186,69 @@ class GcodeFileServiceTest {
         }
     }
 
-    // null until a machine without Cap:LFN_WRITE has needed one, which is most rows for ever.
-    @Test
-    void aFileThatHasNeverNeededAShortNameDescribesWithoutOne() {
-        var stored = store("no-short-name.gcode", contentOf("90"));
+    // ------------------------------------------------- the short name, chosen at landing - issue #214
 
-        assertNull(stored.shortName(), "nothing has generated one yet");
-        assertNull(files.fetch(stored.id()).orElseThrow().shortName());
+    // the upload's own answer carries it, so a page can show it before anything is on a card.
+    @Test
+    void aFileGetsItsShortNameWhenItLands() {
+        var stored = store("short-name-at-landing.gcode", contentOf("90"));
+
+        assertEquals("SHOR~", stored.shortName().substring(0, 5), "a generated 8.3 name: " + stored.shortName());
+        assertTrue(stored.shortName().endsWith(".GCO"), stored.shortName());
+        assertEquals(stored.shortName(), files.shortName(stored.id()).orElseThrow());
     }
 
     // the column is loaded on every fetch anyway, so what is under test is that describe() hands it
     // out - a page matching a stored file against an M20 listing has only this to match on.
     @Test
-    void aRecordedShortNameReachesEveryWayTheRowIsRead() {
+    void theShortNameReachesEveryWayTheRowIsRead() {
         var stored = store("a_very_long_benchy_name.gcode", contentOf("91"));
 
-        files.rememberShortName(stored.id(), "AVER~A1F.GCO");
-
-        assertEquals("AVER~A1F.GCO", files.fetch(stored.id()).orElseThrow().shortName());
+        assertEquals(stored.shortName(), files.fetch(stored.id()).orElseThrow().shortName());
         try (Stream<GcodeFile> all = files.fetchAll()) {
-            assertEquals("AVER~A1F.GCO", all.filter(f -> f.id().equals(stored.id()))
+            assertEquals(stored.shortName(), all.filter(f -> f.id().equals(stored.id()))
                     .findFirst().orElseThrow().shortName(), "and in the listing, not only by id");
         }
+    }
+
+    // two uploads of one name with different bytes are two files, and both must fit on one card:
+    // the same short name would make the second transfer overwrite the first.
+    @Test
+    void twoFilesWithTheSameNameGetDifferentShortNames() {
+        var first = store("twin.gcode", contentOf("92"));
+        var second = store("twin.gcode", contentOf("93"));
+
+        assertNotEquals(first.id(), second.id());
+        assertEquals("TWIN.GCO", first.shortName(), "the first keeps its own spelling");
+        assertNotEquals(first.shortName(), second.shortName());
+        assertTrue(second.shortName().startsWith("TWIN~"), second.shortName());
+    }
+
+    // a re-upload of the same bytes is the same file, and the name on a card must not move.
+    @Test
+    void aReUploadKeepsTheShortName() {
+        var first = store("kept-name.gcode", contentOf("94"));
+        var again = store("renamed-on-upload.gcode", contentOf("94"));
+
+        assertEquals(first.shortName(), again.shortName());
+    }
+
+    // a row stored before #214 has none; the startup backfill names it, and shortName() does on the
+    // spot when an upload to a card gets there first.
+    @Test
+    void aRowStoredBeforeShortNamesWereChosenAtLandingIsNamedByTheBackfill() {
+        var old = repo.save(new GcodeFileEntity(UUID.randomUUID(), "from-before-214.gcode", null,
+                "b".repeat(64), 10, 1, LocalDateTime.now(), SliceInfo.unknown()));
+        var asked = repo.save(new GcodeFileEntity(UUID.randomUUID(), "asked-first.gcode", null,
+                "c".repeat(64), 10, 1, LocalDateTime.now(), SliceInfo.unknown()));
+        assertNull(files.fetch(old.getId()).orElseThrow().shortName(), "the state before the backfill");
+
+        var onTheSpot = files.shortName(asked.getId()).orElseThrow();
+        ((GcodeFileServiceImpl) files).backfillShortNames();
+
+        assertTrue(files.fetch(old.getId()).orElseThrow().shortName().startsWith("FROM~"));
+        assertEquals(onTheSpot, files.fetch(asked.getId()).orElseThrow().shortName(),
+                "the name given on the spot is the one kept");
     }
 
     private static byte[] png(int width, int height) throws IOException {

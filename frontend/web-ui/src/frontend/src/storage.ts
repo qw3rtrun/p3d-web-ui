@@ -10,11 +10,11 @@ import type {GcodeFile, SdFile} from './api/types'
  * touches Vue, a DOM node or the clock.
  *
  * **The rule: a card entry names a stored file if it equals that file's `name` or its `shortName`.**
- * The second half is the whole point. `M20` reports a real long name only on a build that announced
- * `Cap:LFN_WRITE`; without it the card answers DOS-8.3 upper case, so a file this very server
- * uploaded comes back as `AVER~A1F.GCO` and nothing a page compares against `name` will ever match
- * it. `shortName` is what this server generated and remembered for that machine
- * (`GcodeFileService.rememberShortName`), and is the only thing the two listings have in common.
+ * The second half is the whole point. The listing is a bare `M20`, which reports DOS-8.3 names, upper
+ * case, so a file this very server uploaded comes back as `AVER~A1F.GCO` and nothing a page compares
+ * against `name` will ever match it. `shortName` is the name the server gave the file when it landed
+ * and wrote it to the card under (issue #214), and is the one thing the two listings have in common.
+ * `name` still matches a file whose own name is already 8.3, put on the card by anything else.
  */
 
 /** One row of the combined table: a stored file, and the card entry that is the same file. */

@@ -63,15 +63,13 @@ import java.util.function.Function;
  *       {@code ;}, {@code *} and anything outside printable ASCII. {@link #start} asks the same
  *       question as a {@link ControlOutcome} in front of everything else, because the HTTP boundary's
  *       own check is not on the path a caller inside the farm takes (issue #82).</li>
- *   <li><strong>The name has to be one the firmware will open.</strong> A machine that never
- *       reported {@code Cap:LFN_WRITE} drops an over-long {@code M28} while still answering
- *       {@code ok}, so {@link #resolveCardName} substitutes a DOS-8.3 name before the open goes
- *       out - {@link #cardNameFor(String, boolean)}'s javadoc carries the measurement (issue
- *       #148). The substitution is <strong>persisted</strong> on {@code GcodeFile}'s own row,
- *       not recomputed every time: the generator is pure and deterministic today, but a card
- *       already holding a file under a generated name must not have that name move under it if
- *       the generator's own output ever changes, which only persisting - and not mere
- *       determinism - can promise.</li>
+ *   <li><strong>The name is the stored file's short name, on every machine.</strong> A machine that
+ *       never reported {@code Cap:LFN_WRITE} drops an over-long {@code M28} while still answering
+ *       {@code ok} ({@link #resolveCardName} carries the measurement, issue #148), and a machine that
+ *       did report it lists a long name back from a bare {@code M20} under FAT's own 8.3 alias,
+ *       which nothing here chose. So every transfer opens the DOS-8.3 name the file was given when it
+ *       landed ({@code GcodeFile.shortName}, issue #214), and the listing names a file the database
+ *       knows.</li>
  *   <li><strong>A preheat has to beat the {@code M28} onto the wire, and only being <em>inside</em>
  *       the transfer's own source gets it there.</strong> Issue #186 overlaps the transfer with
  *       heating the nozzle, so {@link #preheatLinesFor} builds the two lines and
@@ -277,20 +275,21 @@ public class SdUploader {
      * event stream says how it is going. Every way this can decline is a {@link ControlOutcome}, not
      * an exception - a stale file id and an unplugged printer are ordinary, and as exceptions both
      * used to answer 500. Checks run cheapest and most certain first (known machine, then the name,
-     * then link, then the capability if {@code binary} was asked for, then the card name's own cache
-     * and the file together, then "one at a time"), so a blocking round trip never runs for a
-     * printer that could not have taken the file anyway - the common case on a farm that is mostly
-     * idle. The capability joins the link in that first tier because it is the same kind of
-     * question: one volatile read of what the machine already said, with no store behind it. The
-     * card-name lookup moved behind both of those with issue #148's follow-on, once it stopped being
-     * pure CPU - see {@link #resolveCardName}.
+     * then link, then the capability if {@code binary} was asked for, then the file and its short
+     * name together, then "one at a time"), so a blocking round trip never runs for a printer that
+     * could not have taken the file anyway - the common case on a farm that is mostly idle. The
+     * capability joins the link in that first tier because it is the same kind of question: one
+     * volatile read of what the machine already said, with no store behind it.
      *
      * <p>The name is checked here, in front of all of it, because this is the entry a caller that is
      * <em>not</em> the HTTP surface uses: {@code PrinterController}'s {@code UploadToCard} already
      * refuses a bad name as a 400, and nothing else did until issue #82.
      *
      * @param reactor   the machine's runtime, which the caller has already opened
-     * @param requested what the operator asked to call it, which may lack an extension
+     * @param requested what the operator asked to call it, which may lack an extension. Checked, but
+     *                  since issue #214 the card name is the stored file's short name; this is used
+     *                  only for a file that has none, which a {@code GcodeFileService} test double
+     *                  is the one way to produce
      * @param binary    whether to use Marlin's Binary Protocol rather than the ASCII write loop -
      *                  refused rather than downgraded on a machine that never reported the
      *                  capability, since reporting success for a mode nobody asked for would hide a
@@ -337,18 +336,16 @@ public class SdUploader {
                 return Mono.just(ControlOutcome.wrongState(machineId, "printer " + machineId
                         + " cannot take an upload while " + busy));
             }
-            var longFilenameWriteSupported = reactor.profile().hasLongFilenameWrite();
-            // one blocking round trip, not two: the card name's own cache lookup (and the write
-            // behind a miss), the file and - when asked for - the file's first-layer temperatures
-            // all share the thread the file lookup already needed, rather than hopping onto
-            // boundedElastic once per query.
-            // the job check first, so a held machine neither caches a short name nor reads a file.
+            // one blocking round trip, not two: the short name, the file and - when asked for - the
+            // file's first-layer temperatures all share the thread the file lookup already needed,
+            // rather than hopping onto boundedElastic once per query.
+            // the job check first, so a held machine neither names nor reads a file.
             return Mono.fromCallable(() -> {
                         var holding = heldBy(machineId);
                         return holding != null
                                 ? new Resolved(holding, null, Optional.empty(), null)
                                 : new Resolved(null,
-                                        resolveCardName(fileId, extended, longFilenameWriteSupported),
+                                        resolveCardName(fileId, extended),
                                         files.fetch(fileId),
                                         preheat ? firstLayerOf(machineId, fileId) : null);
                     })
@@ -403,32 +400,28 @@ public class SdUploader {
     }
 
     /**
-     * The name this upload will actually use: {@code extended} verbatim when the machine can write
-     * a long name or it already fits DOS 8.3; otherwise the file's own cached short name
-     * ({@link GcodeFileService#shortName}), or - on a cache miss - a freshly generated one, written
-     * back through {@link GcodeFileService#rememberShortName} before it is used. The cache wins over
-     * a recomputation on purpose: {@link #shortened} is pure and deterministic today, but persisting
-     * is what keeps a name already on a card stable even if a future change to the fingerprint ever
-     * moved what that function would now produce.
+     * The name this upload opens on the card: the stored file's short name
+     * ({@link GcodeFileService#shortName}, chosen when the file landed - issue #214), whatever the
+     * machine reports for {@code Cap:LFN_WRITE}. {@code extended} only when the file has none, which
+     * only a test double can produce: the real store names every file at landing, or on the spot for
+     * one stored before #214.
+     *
+     * <p>Why 8.3 on every machine, measured by {@code LongFileNameProbe} against MarlinSim
+     * ({@code Marlin bugfix-2.1.x}, compiled Nov 18 2026) on 2026-11-21: a firmware built without
+     * {@code LONG_FILENAME_WRITE_SUPPORT} takes only DOS 8.3 - at most eight base characters, at most
+     * three of extension, {@code A-Za-z0-9} - and <strong>does not truncate anything longer: it drops
+     * the write and says so where nothing is listening.</strong> {@code M28 eightchr.gco} opens and
+     * lists back as {@code EIGHTCHR.GCO}; {@code M28 ninechars.gco} is echoed
+     * {@code Now fresh file: ninechars.gco}, then {@code open failed, File: ninechars.gco.}, and still
+     * answers {@code ok} - the next content line executed live on the machine. A firmware that can
+     * write a long name still lists it back from a bare {@code M20} under FAT's own 8.3 alias, which
+     * no stored file is called. Writing the short name ourselves avoids both.
      *
      * <p>Blocking - called only from inside the one {@code boundedElastic} callable {@link #start}
      * already schedules for the file lookup, never from the event loop.
-     *
-     * <p>Keyed by the file alone, not by this request's own {@code extended} name. That is correct
-     * for every caller in this farm today: the UI always asks for a file under its own stored name
-     * ({@code StorageTab.vue}), so the two agree on every real upload. A caller that asked for a
-     * different display name for the same file would still be handed whatever was cached for the
-     * first request, which is a known, narrow limitation rather than an oversight.
      */
-    private String resolveCardName(UUID fileId, String extended, boolean longFilenameWriteSupported) {
-        if (!needsShortening(extended, longFilenameWriteSupported)) {
-            return extended;
-        }
-        return files.shortName(fileId).orElseGet(() -> {
-            var shortName = shortened(extended);
-            files.rememberShortName(fileId, shortName);
-            return shortName;
-        });
+    private String resolveCardName(UUID fileId, String extended) {
+        return files.shortName(fileId).orElse(extended);
     }
 
     /**
@@ -823,8 +816,8 @@ public class SdUploader {
      * The name the file will have on the card. {@code M20} lists only {@code .gcode}, {@code .gco}
      * and {@code .g}; anything else opens under {@code M23} but is invisible to every listing, so an
      * operator typing {@code benchy} would make a file they cannot find or delete. The comparison is
-     * a plain lower-cased tail check, since the card's own names are ASCII; the result is what
-     * travels in {@code SdUploadProgressed}, so a page shows what is really on the card.
+     * a plain lower-cased tail check, since the card's own names are ASCII. Since issue #214 this is
+     * the card name only for a file with no short name ({@link #resolveCardName}).
      */
     static String cardNameFor(String requested) {
         var trimmed = requested == null ? "" : requested.trim();
@@ -835,119 +828,5 @@ public class SdUploader {
             }
         }
         return trimmed + DEFAULT_EXTENSION;
-    }
-
-    /**
-     * The name this machine will actually accept for a write. A firmware built without
-     * {@code LONG_FILENAME_WRITE_SUPPORT} takes only DOS 8.3 - at most eight base characters, at
-     * most three of extension, every one of them {@code A-Za-z0-9} - and <strong>does not truncate
-     * or rewrite anything longer: it drops the write and says so where nothing is listening.</strong>
-     * Measured by {@code LongFileNameProbe} against MarlinSim ({@code Marlin bugfix-2.1.x},
-     * compiled Nov 18 2026) on 2026-11-21, repeatable across two connections: {@code M28
-     * eightchr.gco} opens, writes and lists back as {@code EIGHTCHR.GCO}, while
-     * {@code M28 ninechars.gco} - one character over - is echoed
-     * {@code echo:Now fresh file: ninechars.gco} and then {@code open failed, File: ninechars.gco.}
-     * The {@code M28} line still answers {@code ok}, so nothing in the acknowledgement path
-     * notices; the next content line ({@code G28}) <em>executed live on the machine</em> instead of
-     * landing in a file, {@code M29} answered a bare {@code ok} with no {@code Done saving file.},
-     * and {@code M20} showed no trace of the file under any name. {@code M28 my file.gco} fails
-     * identically at seven base characters - <strong>length is not the whole rule, an illegal
-     * character is enough on its own</strong> - as does
-     * {@code M28 a_very_long_benchy_name.gco}. There is no decoder for
-     * {@code open failed, File:…} anywhere in {@code :gcode}, which is why this prevents rather
-     * than detects.
-     *
-     * <p>Pure, and kept so: this is the reference algorithm the deterministic shape is pinned
-     * against, and {@link #resolveCardName} is the production entry point - it asks
-     * {@link #needsShortening} the same question, but checks a per-file cache before shortening
-     * and writes the result back rather than returning it unconditionally (issue #148's
-     * follow-on).
-     *
-     * @param longFilenameWriteSupported {@code Cap:LFN_WRITE}, via
-     *        {@link org.qw3rtrun.p3d.api.model.MachineProfile#hasLongFilenameWrite()} - gated the
-     *        same way {@link #start} gates {@code Cap:BINARY_FILE_TRANSFER}, but
-     *        <em>substituted</em> rather than refused: issue #148 asks for an automatic fallback,
-     *        not a 409
-     */
-    static String cardNameFor(String requested, boolean longFilenameWriteSupported) {
-        var extended = cardNameFor(requested);
-        return needsShortening(extended, longFilenameWriteSupported) ? shortened(extended) : extended;
-    }
-
-    /**
-     * Whether this name needs the DOS-8.3 fallback at all - named once so {@link #cardNameFor} and
-     * {@link #resolveCardName} ask the same question rather than two copies of it that could drift.
-     */
-    private static boolean needsShortening(String extended, boolean longFilenameWriteSupported) {
-        return !longFilenameWriteSupported && !fitsDos83(extended);
-    }
-
-    /** Whether this name is one the measured firmware opens as it stands. */
-    private static boolean fitsDos83(String name) {
-        var dot = name.lastIndexOf('.');
-        if (dot < 0) {
-            return false; // cardNameFor always appends one; defensive only
-        }
-        return isDos83Safe(name.substring(0, dot), 8) && isDos83Safe(name.substring(dot + 1), 3);
-    }
-
-    /** One part of a DOS 8.3 name: non-empty, within {@code maxLength}, and alphanumeric throughout. */
-    private static boolean isDos83Safe(String part, int maxLength) {
-        if (part.isEmpty() || part.length() > maxLength) {
-            return false;
-        }
-        for (int i = 0; i < part.length(); i++) {
-            char c = part.charAt(i);
-            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * A deterministic, DOS-8.3-safe name generated without consulting the card: up to four
-     * characters from the requested base plus a tilde plus a 3-hex-digit fingerprint of the whole
-     * requested name - the shape VFAT's own {@code ~1}/{@code ~2}/{@code ~3} short names take, with
-     * a hash standing in for the sequential counter since nothing here tracks what the card already
-     * holds.
-     */
-    private static String shortened(String extended) {
-        var dot = extended.lastIndexOf('.');
-        var base = dot < 0 ? extended : extended.substring(0, dot);
-        var ext = dot < 0 ? "" : extended.substring(dot + 1);
-
-        var strippedBase = stripToDos83(base).toUpperCase(java.util.Locale.ROOT);
-        var prefix = strippedBase.isEmpty()
-                ? "FILE"
-                : strippedBase.substring(0, Math.min(4, strippedBase.length()));
-
-        var strippedExt = stripToDos83(ext).toUpperCase(java.util.Locale.ROOT);
-        var shortExt = strippedExt.isEmpty()
-                ? "GCO"
-                : strippedExt.substring(0, Math.min(3, strippedExt.length()));
-
-        return prefix + "~" + fingerprint(extended) + "." + shortExt;
-    }
-
-    /** Everything outside {@code A-Za-z0-9}, dropped rather than substituted. */
-    private static String stripToDos83(String s) {
-        var out = new StringBuilder();
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-                out.append(c);
-            }
-        }
-        return out.toString();
-    }
-
-    /** A 3-hex-digit (12-bit), deterministic fingerprint of the whole requested name. */
-    private static String fingerprint(String s) {
-        int h = 0;
-        for (byte b : s.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
-            h = (h * 31 + (b & 0xFF)) & 0xFFF;
-        }
-        return String.format("%03X", h);
     }
 }

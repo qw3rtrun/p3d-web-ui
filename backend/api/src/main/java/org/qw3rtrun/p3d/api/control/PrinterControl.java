@@ -137,7 +137,10 @@ public interface PrinterControl {
      * {@code SdUploadProgressed.trimmed()}, which is {@code true} on every ASCII transfer as a matter
      * of fact rather than of choice.
      *
-     * @param cardName what to call the file on the card - what will be listed, printed and deleted
+     * <p>The caller names no card name: the file goes onto the card under the short name it was
+     * given when it landed ({@code GcodeFile.shortName}, issue #214), which is what will be listed,
+     * printed and deleted.
+     *
      * @param binary   whether to use the binary protocol rather than the ASCII write loop
      * @param trim     whether a binary transfer should strip comments and blank lines rather than
      *                 copy the stored bytes. {@code false} is the default over the wire, the same
@@ -157,8 +160,8 @@ public interface PrinterControl {
      *                 What was actually heated comes back as {@code SdUploadProgressed.preheat},
      *                 which is {@code null} when nothing was
      */
-    Publisher<ControlOutcome> uploadToCard(UUID id, UUID fileId, String cardName, boolean binary,
-                                           boolean trim, boolean preheat);
+    Publisher<ControlOutcome> uploadToCard(UUID id, UUID fileId, boolean binary, boolean trim,
+                                           boolean preheat);
 
     /**
      * Stops a running transfer, leaving a short but closed file on the card - a stop, not a

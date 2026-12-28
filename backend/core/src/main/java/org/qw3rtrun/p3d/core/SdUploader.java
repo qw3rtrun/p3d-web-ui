@@ -56,16 +56,18 @@ import java.util.function.Function;
  *       printable, so a file written as {@code benchy} is on the card, printable by exact name, and
  *       invisible to every listing - measured, not read: a probe once wrote an extensionless file,
  *       got an empty listing, and the first conclusion drawn was that the simulator was broken.
- *       {@link #cardNameFor} gives it an extension instead.</li>
+ *       The short name a file is given when it lands always carries {@code GCO} or {@code G}
+ *       ({@code ShortNames}).</li>
  *   <li><strong>The name has to be a name and not a second command.</strong> It travels as a bare
  *       rest-of-line string, so {@link #openingLineFor} builds a {@link StartSDWrite} rather than
  *       concatenating one and the DSL's {@code bareString} refuses {@code \n}, {@code \r},
- *       {@code ;}, {@code *} and anything outside printable ASCII. {@link #start} asks the same
- *       question as a {@link ControlOutcome} in front of everything else, because the HTTP boundary's
- *       own check is not on the path a caller inside the farm takes (issue #82).</li>
+ *       {@code ;}, {@code *} and anything outside printable ASCII. A generated short name never
+ *       carries one, but {@link #start} still asks the question of the name it is about to send,
+ *       as a {@link ControlOutcome}, rather than trusting the store to have kept to it (issue
+ *       #82).</li>
  *   <li><strong>The name is the stored file's short name, on every machine.</strong> A machine that
  *       never reported {@code Cap:LFN_WRITE} drops an over-long {@code M28} while still answering
- *       {@code ok} ({@link #resolveCardName} carries the measurement, issue #148), and a machine that
+ *       {@code ok} (measured by {@code LongFileNameProbe}, issue #148), and a machine that
  *       did report it lists a long name back from a bare {@code M20} under FAT's own 8.3 alias,
  *       which nothing here chose. So every transfer opens the DOS-8.3 name the file was given when it
  *       landed ({@code GcodeFile.shortName}, issue #214), and the listing names a file the database
@@ -165,12 +167,6 @@ import java.util.function.Function;
  */
 @Slf4j
 public class SdUploader {
-
-    /** What Marlin's {@code M20} considers printable, lower-cased - anything else exists, prints, and is invisible to every listing. */
-    private static final List<String> PRINTABLE = List.of(".gcode", ".gco", ".g");
-
-    /** What a name without a printable extension gets. The short one, because the block is 96 bytes. */
-    static final String DEFAULT_EXTENSION = ".gco";
 
     /** 64 MiB. Not a protocol limit - see the class javadoc: the state machine holds the file. */
     static final long DEFAULT_BINARY_MAX_BYTES = 64L * 1024 * 1024;
@@ -281,15 +277,10 @@ public class SdUploader {
      * capability joins the link in that first tier because it is the same kind of question: one
      * volatile read of what the machine already said, with no store behind it.
      *
-     * <p>The name is checked here, in front of all of it, because this is the entry a caller that is
-     * <em>not</em> the HTTP surface uses: {@code PrinterController}'s {@code UploadToCard} already
-     * refuses a bad name as a 400, and nothing else did until issue #82.
+     * <p>There is no name to ask for: the card name is the short name the file was given when it
+     * landed (issue #214, and #216 for the request field that used to carry one).
      *
      * @param reactor   the machine's runtime, which the caller has already opened
-     * @param requested what the operator asked to call it, which may lack an extension. Checked, but
-     *                  since issue #214 the card name is the stored file's short name; this is used
-     *                  only for a file that has none, which a {@code GcodeFileService} test double
-     *                  is the one way to produce
      * @param binary    whether to use Marlin's Binary Protocol rather than the ASCII write loop -
      *                  refused rather than downgraded on a machine that never reported the
      *                  capability, since reporting success for a mode nobody asked for would hide a
@@ -306,23 +297,8 @@ public class SdUploader {
      *                  409 leaves it hot with nothing coming
      */
     public Mono<ControlOutcome> start(PrinterReactor reactor, UUID machineId, UUID fileId,
-                                      String requested, boolean binary, boolean trim,
-                                      boolean preheat) {
+                                      boolean binary, boolean trim, boolean preheat) {
         return Mono.defer(() -> {
-            // asked of what the caller asked for, before any substitution: the short-name fallback
-            // strips everything outside A-Za-z0-9, so a \n would be sanitised into an accepted
-            // upload and issue #82's refusal would be gone. The two character rules are layered,
-            // not one - a space is a legal bare string and an illegal DOS 8.3 name - so a name the
-            // wire cannot carry is refused here and a name the card cannot hold is substituted
-            // below.
-            var extended = cardNameFor(requested);
-            var unwritable = whyUnwritable(extended);
-            if (unwritable != null) {
-                // the name itself is not quoted back: it is the thing carrying a control character,
-                // and the DSL's message already names the character and its position.
-                return Mono.just(ControlOutcome.wrongState(machineId,
-                        "that name cannot open a file on the card - " + unwritable));
-            }
             if (!reactor.linked()) {
                 return Mono.just(ControlOutcome.wrongState(machineId, "printer " + machineId
                         + " is not connected, so nothing can be written to its card"));
@@ -345,7 +321,7 @@ public class SdUploader {
                         return holding != null
                                 ? new Resolved(holding, null, Optional.empty(), null)
                                 : new Resolved(null,
-                                        resolveCardName(fileId, extended),
+                                        files.shortName(fileId).orElse(null),
                                         files.fetch(fileId),
                                         preheat ? firstLayerOf(machineId, fileId) : null);
                     })
@@ -354,11 +330,34 @@ public class SdUploader {
                             ? Mono.just(ControlOutcome.wrongState(machineId, "printer " + machineId
                                     + " cannot take an upload while " + resolved.heldBy()))
                             : resolved.file()
-                                    .map(file -> begin(reactor, machineId, fileId, file,
+                                    .map(file -> beginNamed(reactor, machineId, fileId, file,
                                             resolved.cardName(), binary, trim, resolved.preheat()))
                                     .orElseGet(() -> Mono.just(ControlOutcome.absent(machineId,
                                             "there is no file " + fileId + " to upload"))));
         });
+    }
+
+    /**
+     * {@link #begin}, once the card name is known to be one: the file's short name, refused rather
+     * than sent if it is missing or could not travel as a bare string. Neither happens with the real
+     * store, which names every file at landing with {@code A-Z0-9~} alone; the check is on the name
+     * actually about to go out rather than a trust in where it came from. The name itself is not
+     * quoted back on a refusal - it is the thing carrying a control character, and the DSL's message
+     * already names the character and its position.
+     */
+    private Mono<ControlOutcome> beginNamed(PrinterReactor reactor, UUID machineId, UUID fileId,
+                                            GcodeFile file, String cardName, boolean binary,
+                                            boolean trim, Preheat preheat) {
+        if (cardName == null) {
+            return Mono.just(ControlOutcome.wrongState(machineId,
+                    "file " + fileId + " has no short name to open on the card"));
+        }
+        var unwritable = whyUnwritable(cardName);
+        if (unwritable != null) {
+            return Mono.just(ControlOutcome.wrongState(machineId,
+                    "that name cannot open a file on the card - " + unwritable));
+        }
+        return begin(reactor, machineId, fileId, file, cardName, binary, trim, preheat);
     }
 
     /**
@@ -399,30 +398,6 @@ public class SdUploader {
         return null;
     }
 
-    /**
-     * The name this upload opens on the card: the stored file's short name
-     * ({@link GcodeFileService#shortName}, chosen when the file landed - issue #214), whatever the
-     * machine reports for {@code Cap:LFN_WRITE}. {@code extended} only when the file has none, which
-     * only a test double can produce: the real store names every file at landing, or on the spot for
-     * one stored before #214.
-     *
-     * <p>Why 8.3 on every machine, measured by {@code LongFileNameProbe} against MarlinSim
-     * ({@code Marlin bugfix-2.1.x}, compiled Nov 18 2026) on 2026-11-21: a firmware built without
-     * {@code LONG_FILENAME_WRITE_SUPPORT} takes only DOS 8.3 - at most eight base characters, at most
-     * three of extension, {@code A-Za-z0-9} - and <strong>does not truncate anything longer: it drops
-     * the write and says so where nothing is listening.</strong> {@code M28 eightchr.gco} opens and
-     * lists back as {@code EIGHTCHR.GCO}; {@code M28 ninechars.gco} is echoed
-     * {@code Now fresh file: ninechars.gco}, then {@code open failed, File: ninechars.gco.}, and still
-     * answers {@code ok} - the next content line executed live on the machine. A firmware that can
-     * write a long name still lists it back from a bare {@code M20} under FAT's own 8.3 alias, which
-     * no stored file is called. Writing the short name ourselves avoids both.
-     *
-     * <p>Blocking - called only from inside the one {@code boundedElastic} callable {@link #start}
-     * already schedules for the file lookup, never from the event loop.
-     */
-    private String resolveCardName(UUID fileId, String extended) {
-        return files.shortName(fileId).orElse(extended);
-    }
 
     /**
      * Queues the transfer, or says why it could not be. A {@code Mono} because the binary branch has
@@ -436,8 +411,7 @@ public class SdUploader {
      * javadoc for why the lines go <em>inside</em> the transfer's own source rather than being
      * applied to the aggregate in front of it.
      *
-     * @param cardName the name as it will be on the card, already extended by
-     *                 {@link #cardNameFor} and already known to be one a block can carry
+     * @param cardName the file's short name, already known to be one a block can carry
      * @param preheat  the first-layer targets to set while the transfer runs, or null for none
      */
     private Mono<ControlOutcome> begin(PrinterReactor reactor, UUID machineId, UUID fileId,
@@ -810,23 +784,5 @@ public class SdUploader {
      */
     private static void read(Transfer transfer, ByteBuffer chunk) {
         transfer.bytesSent.addAndGet(chunk.duplicate().remaining());
-    }
-
-    /**
-     * The name the file will have on the card. {@code M20} lists only {@code .gcode}, {@code .gco}
-     * and {@code .g}; anything else opens under {@code M23} but is invisible to every listing, so an
-     * operator typing {@code benchy} would make a file they cannot find or delete. The comparison is
-     * a plain lower-cased tail check, since the card's own names are ASCII. Since issue #214 this is
-     * the card name only for a file with no short name ({@link #resolveCardName}).
-     */
-    static String cardNameFor(String requested) {
-        var trimmed = requested == null ? "" : requested.trim();
-        var lower = trimmed.toLowerCase(java.util.Locale.ROOT);
-        for (var extension : PRINTABLE) {
-            if (lower.endsWith(extension)) {
-                return trimmed;
-            }
-        }
-        return trimmed + DEFAULT_EXTENSION;
     }
 }

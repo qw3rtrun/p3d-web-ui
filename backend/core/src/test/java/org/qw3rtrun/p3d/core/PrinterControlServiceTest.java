@@ -141,7 +141,7 @@ class PrinterControlServiceTest {
                 new SdUploader(manager, storeThatMustNotBeAsked()));
         var nobody = UUID.randomUUID();
 
-        StepVerifier.create(control.uploadToCard(nobody, UUID.randomUUID(), "GHOST.GCO", false,
+        StepVerifier.create(control.uploadToCard(nobody, UUID.randomUUID(), false,
                         false, false))
                 .assertNext(outcome -> {
                     var refused = refusalOf(outcome);
@@ -167,7 +167,7 @@ class PrinterControlServiceTest {
         var control = new PrinterControlService(manager,
                 new SdUploader(manager, storeThatMustNotBeAsked()));
 
-        StepVerifier.create(control.uploadToCard(id, UUID.randomUUID(), "OFFLINE.GCO", false, false,
+        StepVerifier.create(control.uploadToCard(id, UUID.randomUUID(), false, false,
                         false))
                 .assertNext(outcome -> {
                     var refused = refusalOf(outcome);
@@ -199,8 +199,7 @@ class PrinterControlServiceTest {
         var uploads = new SdUploader(manager, storeThatMustNotBeAsked()) {
             @Override
             public Mono<ControlOutcome> start(PrinterReactor reactor, UUID machineId, UUID fileId,
-                                              String requested, boolean binary, boolean trim,
-                                              boolean preheat) {
+                                              boolean binary, boolean trim, boolean preheat) {
                 asked.set(binary);
                 trimAsked.set(trim);
                 preheatAsked.set(preheat);
@@ -209,7 +208,7 @@ class PrinterControlServiceTest {
         };
 
         StepVerifier.create(new PrinterControlService(manager, uploads)
-                        .uploadToCard(id, UUID.randomUUID(), "MBP.GCO", true, true, true))
+                        .uploadToCard(id, UUID.randomUUID(), true, true, true))
                 .expectNextCount(1)
                 .verifyComplete();
 
@@ -218,7 +217,7 @@ class PrinterControlServiceTest {
         assertEquals(Boolean.TRUE, preheatAsked.get());
 
         StepVerifier.create(new PrinterControlService(manager, uploads)
-                        .uploadToCard(id, UUID.randomUUID(), "BENCHY.GCO", false, false, false))
+                        .uploadToCard(id, UUID.randomUUID(), false, false, false))
                 .expectNextCount(1)
                 .verifyComplete();
 

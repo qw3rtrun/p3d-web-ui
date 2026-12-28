@@ -400,7 +400,7 @@ describe('StorageTab: the preheat tick', () => {
         const request = transferRequest()
         expect(request?.method).toBe('POST')
         expect(JSON.parse(request?.body ?? '{}')).toEqual({
-            fileId: uploaded.id, name: 'cube.gcode', binary: true, trim: false, preheat: true,
+            fileId: uploaded.id, binary: true, trim: false, preheat: true,
         })
     })
 

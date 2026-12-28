@@ -289,9 +289,8 @@ class FarmSchedulerTest {
             // Writing to a card is nothing to do with scheduling a job onto a machine, so these
             // two are here to satisfy the interface and for no other reason.
             @Override
-            public Publisher<ControlOutcome> uploadToCard(UUID id, UUID fileId, String cardName,
-                                                         boolean binary, boolean trim,
-                                                         boolean preheat) {
+            public Publisher<ControlOutcome> uploadToCard(UUID id, UUID fileId, boolean binary,
+                                                         boolean trim, boolean preheat) {
                 return Mono.just(ControlOutcome.accepted(id));
             }
 

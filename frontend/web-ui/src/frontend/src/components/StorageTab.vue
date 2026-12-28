@@ -458,8 +458,7 @@ function send() {
             startedAt.value = Date.now()
             // `held`, not the picked File: this is the record the server just made of these bytes,
             // so it is the first moment anything knows what the file's first layer asks for.
-            await api.uploadToCard(held.id, file.name, useBinary.value, trim.value,
-                preheatFor(held))
+            await api.uploadToCard(held.id, useBinary.value, trim.value, preheatFor(held))
         } catch (error) {
             sending.value = false
             throw error
@@ -478,8 +477,7 @@ function sendStored(file: GcodeFile) {
     void guarded(async () => {
         try {
             // This row's file decides, not whatever is in the picker above.
-            await api.uploadToCard(file.id, file.name, useBinary.value, trim.value,
-                preheatFor(file))
+            await api.uploadToCard(file.id, useBinary.value, trim.value, preheatFor(file))
         } catch (error) {
             sending.value = false
             throw error

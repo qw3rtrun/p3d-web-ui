@@ -119,10 +119,9 @@ class PrinterCommandBindingTest {
             }
 
             @Override
-            public Publisher<ControlOutcome> uploadToCard(UUID id, UUID fileId, String cardName,
-                                                         boolean binary, boolean trim,
-                                                         boolean preheat) {
-                uploaded.set(fileId + " -> " + cardName);
+            public Publisher<ControlOutcome> uploadToCard(UUID id, UUID fileId, boolean binary,
+                                                         boolean trim, boolean preheat) {
+                uploaded.set(fileId.toString());
                 uploadBinary.set(binary);
                 uploadTrim.set(trim);
                 uploadPreheat.set(preheat);
@@ -515,15 +514,16 @@ class PrinterCommandBindingTest {
         assertEquals(List.of(), received.get(), "nothing may reach the printer");
     }
 
-    // Names a stored file; carries no bytes - those go to /api-files first, two requests rather
-    // than one, so the same file can go to a second machine without being sent again.
+    // Names a stored file and nothing else; carries no bytes - those go to /api-files first, two
+    // requests rather than one, so the same file can go to a second machine without being sent
+    // again - and no card name, which is the stored file's own short name (issues #214, #216).
     @Test
-    void theUploadPayloadNamesAStoredFileAndItsNameOnTheCard() {
+    void theUploadPayloadNamesAStoredFile() {
         var fileId = UUID.randomUUID();
 
-        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"BENCHY.GCO\"}");
+        post("/sd/upload", "{\"fileId\":\"" + fileId + "\"}");
 
-        assertEquals(fileId + " -> BENCHY.GCO", uploaded.get());
+        assertEquals(fileId.toString(), uploaded.get());
         assertEquals(List.of(), received.get(), "an upload is not a command on the send path");
     }
 
@@ -534,7 +534,7 @@ class PrinterCommandBindingTest {
     void theUploadPayloadCarriesTheChoiceOfMode() {
         var fileId = UUID.randomUUID();
 
-        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"MBP.GCO\",\"binary\":true}");
+        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"binary\":true}");
 
         assertEquals(Boolean.TRUE, uploadBinary.get());
     }
@@ -546,7 +546,7 @@ class PrinterCommandBindingTest {
     void anUploadThatSaysNothingAboutTheModeIsAscii() {
         var fileId = UUID.randomUUID();
 
-        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"BENCHY.GCO\"}");
+        post("/sd/upload", "{\"fileId\":\"" + fileId + "\"}");
 
         assertEquals(Boolean.FALSE, uploadBinary.get(),
                 "an omitted flag must not bind as \"whatever the server prefers\"");
@@ -559,7 +559,7 @@ class PrinterCommandBindingTest {
     void theUploadPayloadCarriesTheChoiceToStripComments() {
         var fileId = UUID.randomUUID();
 
-        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"TRIM.GCO\","
+        post("/sd/upload", "{\"fileId\":\"" + fileId + "\","
                 + "\"binary\":true,\"trim\":true}");
 
         assertEquals(Boolean.TRUE, uploadTrim.get());
@@ -573,7 +573,7 @@ class PrinterCommandBindingTest {
     void anUploadThatSaysNothingAboutTrimmingKeepsTheStoredBytes() {
         var fileId = UUID.randomUUID();
 
-        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"BENCHY.GCO\",\"binary\":true}");
+        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"binary\":true}");
 
         assertEquals(Boolean.FALSE, uploadTrim.get(),
                 "an omitted flag must not bind as \"whatever the server prefers\"");
@@ -586,7 +586,7 @@ class PrinterCommandBindingTest {
     void theUploadPayloadCarriesTheChoiceToPreheat() {
         var fileId = UUID.randomUUID();
 
-        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"PRE.GCO\","
+        post("/sd/upload", "{\"fileId\":\"" + fileId + "\","
                 + "\"binary\":false,\"trim\":false,\"preheat\":true}");
 
         assertEquals(Boolean.TRUE, uploadPreheat.get());
@@ -600,21 +600,21 @@ class PrinterCommandBindingTest {
     void anUploadThatSaysNothingAboutPreheatingHeatsNothing() {
         var fileId = UUID.randomUUID();
 
-        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"BENCHY.GCO\"}");
+        post("/sd/upload", "{\"fileId\":\"" + fileId + "\"}");
 
         assertEquals(Boolean.FALSE, uploadPreheat.get(),
                 "an omitted flag must not bind as \"whatever the server prefers\"");
     }
 
-    // Not required of the browser - the server adds one, since M20 lists only printable
-    // extensions and a name without one would be on the card and invisible.
+    // A client written before #216 still sends a name. It is ignored, not refused - even one that
+    // could never have been a filename, since nothing reads it any more.
     @Test
-    void anUploadNameNeedsNoExtensionHere() {
+    void aNameAnOlderClientStillSendsIsIgnored() {
         var fileId = UUID.randomUUID();
 
-        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"benchy\"}");
+        post("/sd/upload", "{\"fileId\":\"" + fileId + "\",\"name\":\"a.gco\\nM112\"}");
 
-        assertEquals(fileId + " -> benchy", uploaded.get());
+        assertEquals(fileId.toString(), uploaded.get());
     }
 
     /** Cancelling needs no body, and is fine when nothing is running. */
@@ -625,24 +625,12 @@ class PrinterCommandBindingTest {
         assertTrue(cancelled.get());
     }
 
-    /** The same filename check as delete and print, on the request that actually writes the file. */
-    @Test
-    void anUploadNameCarryingANewlineIsRejectedAsABadRequest() {
-        client().post().uri("/api-printer/" + id + "/sd/upload")
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue("{\"fileId\":\"" + UUID.randomUUID() + "\",\"name\":\"a.gco\\nM112\"}")
-                .exchange()
-                .expectStatus().isBadRequest();
-
-        assertNull(uploaded.get(), "nothing may reach the printer");
-    }
-
     /** A request naming no file is a bad request, not a transfer of nothing. */
     @Test
     void anUploadWithNoFileIsRejectedAsABadRequest() {
         client().post().uri("/api-printer/" + id + "/sd/upload")
                 .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue("{\"name\":\"benchy.gco\"}")
+                .bodyValue("{\"binary\":true}")
                 .exchange()
                 .expectStatus().isBadRequest();
 
@@ -747,7 +735,7 @@ class PrinterCommandBindingTest {
         uploadAnswers.set(outcome);
         return client().post().uri("/api-printer/" + id + "/sd/upload")
                 .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue("{\"fileId\":\"" + UUID.randomUUID() + "\",\"name\":\"BENCHY.GCO\"}")
+                .bodyValue("{\"fileId\":\"" + UUID.randomUUID() + "\"}")
                 .exchange();
     }
 

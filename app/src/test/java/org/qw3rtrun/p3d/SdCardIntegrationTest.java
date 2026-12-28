@@ -634,23 +634,24 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
     }
 
     /**
-     * The same validator as {@code /sd/delete}, with a worse consequence if it let one through: a
-     * {@code ;} in a deleted file's name costs a rejected block, but in an {@code M28} it opens a
-     * file named half of what was typed, and the whole transfer goes into it.
+     * A client written before issue #216 still sends a card name, and this one could never have been
+     * a filename: a {@code ;} in an {@code M28} would open a file named half of it. The field is
+     * ignored now rather than refused, and the file opens under the short name it was given when it
+     * landed - so nothing the client typed can reach the wire.
      */
     @Test
-    void aCardNameThatWouldCorruptTheBlockIsRefusedBeforeAnyFileIsOpened() {
+    void aCardNameAnOlderClientStillSendsIsIgnored() {
         var printer = machine(MockPrinter.marlin());
-        var id = register("validating an upload", printer);
-        connectAndSettle(id, printer);
+        var id = register("ignoring an old name", printer);
+        var events = connectAndSettle(id, printer);
         var stored = idOf(upload(GcodeFixture.unsliced("sd-upload-bad").named("bad.gcode")));
 
         command(id, "/sd/upload", "{\"fileId\":\"" + stored + "\",\"name\":\"BAD;NAME.GCO\"}")
-                .expectStatus().isBadRequest();
+                .expectStatus().isOk();
 
-        quiet();
-        assertFalse(printer.sent("M28"), "a refused name must not open a file on the card");
-        assertNull(printer.writingTo());
+        var done = awaitTransfer(events, "DONE");
+        assertEquals("BAD.GCO", done.get("file"), "the stored file's short name, not the one sent");
+        assertFalse(printer.sent("M28 BAD;NAME.GCO"), "the name in the body must not reach the wire");
     }
 
     // ---------------------------------------------------------------- refusals - issue #65
@@ -669,7 +670,7 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
         var events = connectAndSettle(id, printer);
 
         var refusal = absent(command(id, "/sd/upload",
-                "{\"fileId\":\"" + UUID.randomUUID() + "\",\"name\":\"GHOST.GCO\"}"));
+                "{\"fileId\":\"" + UUID.randomUUID() + "\"}"));
         assertEquals(id.toString(), refusal.get("machineId"), "the refusal names the machine asked");
 
         quiet();
@@ -694,7 +695,7 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
         var nobody = UUID.randomUUID();
 
         var refusal = absent(command(nobody, "/sd/upload",
-                "{\"fileId\":\"" + stored + "\",\"name\":\"NOWHERE.GCO\"}"));
+                "{\"fileId\":\"" + stored + "\"}"));
         assertEquals(nobody.toString(), refusal.get("machineId"));
 
         quiet();
@@ -719,7 +720,7 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
         var stored = idOf(upload(file));
 
         wrongState(command(id, "/sd/upload",
-                "{\"fileId\":\"" + stored + "\",\"name\":\"OFFLINE.GCO\"}"));
+                "{\"fileId\":\"" + stored + "\"}"));
 
         quiet();
         assertFalse(printer.sessionOpen(), "a refused transfer dialled the machine anyway");
@@ -752,7 +753,7 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
         var second = idOf(upload(GcodeFixture.unsliced("sd-upload-second")
                 .named("second.gcode").withBodyLines(2)));
         var refusal = wrongState(command(id, "/sd/upload",
-                "{\"fileId\":\"" + second + "\",\"name\":\"SECOND.GCO\"}"));
+                "{\"fileId\":\"" + second + "\"}"));
         assertEquals(id.toString(), refusal.get("machineId"));
 
         printer.answerFreely();
@@ -921,7 +922,7 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
         printer.forget();
 
         var stored = idOf(upload(file));
-        var refusal = json(uploadStored(id, stored, "REFUSED.GCO", true)
+        var refusal = json(uploadStored(id, stored, true)
                 .expectStatus().isEqualTo(HttpStatus.CONFLICT));
 
         assertEquals("WRONG_STATE", refusal.get("refusal"));
@@ -936,7 +937,7 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
 
         // The slot is clean, so the machine can still take the file the way it does support. The
         // same stored file, so the same card name it was given when it landed (issue #214).
-        uploadStored(id, stored, "REFUSED.GCO", false).expectStatus().isOk();
+        uploadStored(id, stored, false).expectStatus().isOk();
         var done = awaitTransfer(events, "DONE");
         assertEquals(Boolean.FALSE, done.get("binary"));
         assertEquals(file.blocks(), printer.written("REFUSED.GCO"));
@@ -1254,11 +1255,10 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
      *
      * <p>The one it is really aimed at is <strong>the web layer</strong>: a preheat implemented in
      * {@code PrinterController} beside the request it arrived on would read the temperatures, send
-     * them, and only then discover the name cannot open a file. The refusal chosen is therefore the
-     * earliest one there is - a name carrying a {@code ;}, refused as a 400 by
-     * {@code UploadToCard}'s own constructor the way
-     * {@link #aFilenameThatWouldCorruptTheBlockIsRefused()} establishes - because the earliest
-     * refusal is the one a misplaced preheat beats. Heating a printer and then answering 400 leaves
+     * them, and only then discover the request names no file. The refusal chosen is therefore the
+     * earliest one there is - a body with no {@code fileId}, refused as a 400 by
+     * {@code UploadToCard}'s own constructor (a bad card name was, until #216 removed the field) -
+     * because the earliest refusal is the one a misplaced preheat beats. Heating a printer and then answering 400 leaves
      * it hot with nothing coming and no reason for anyone to look.
      */
     @Test
@@ -1267,9 +1267,9 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
         var id = register("preheat-refused", printer);
         var file = GcodeFixture.prusaSlicerWithConfig("preheat-refused").named("ref.gcode");
         connectAndSettle(id, printer);
-        var stored = idOf(upload(file));
+        idOf(upload(file));
 
-        uploadStored(id, stored, "BAD;NAME.GCO", false, false, true)
+        command(id, "/sd/upload", "{\"binary\":false,\"trim\":false,\"preheat\":true}")
                 .expectStatus().isBadRequest();
 
         quiet();
@@ -1277,7 +1277,7 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
         assertNull(commandStarting(received, "M104"),
                 "the transfer was refused and the printer was heated anyway: " + received);
         assertNull(commandStarting(received, "M140"), received.toString());
-        assertFalse(printer.sent("M28"), "a refused name must not reach the machine: " + received);
+        assertFalse(printer.sent("M28"), "a refused request must not reach the machine: " + received);
     }
 
     /**
@@ -1333,14 +1333,14 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
     /** The same, also naming whether comments were asked to be stripped - issue #146. */
     private void writeToCard(UUID id, GcodeFixture file, String cardName, boolean binary, boolean trim) {
         var stored = idOf(upload(storedAs(file, cardName)));
-        uploadStored(id, stored, cardName, binary, trim).expectStatus().isOk();
+        uploadStored(id, stored, binary, trim).expectStatus().isOk();
     }
 
     /** The same, also naming whether to preheat from the file's own first layer - issue #186. */
     private void writeToCard(UUID id, GcodeFixture file, String cardName, boolean binary,
                              boolean trim, boolean preheat) {
         var stored = idOf(upload(storedAs(file, cardName)));
-        uploadStored(id, stored, cardName, binary, trim, preheat).expectStatus().isOk();
+        uploadStored(id, stored, binary, trim, preheat).expectStatus().isOk();
     }
 
     /**
@@ -1353,9 +1353,8 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
     }
 
     /** The request itself, unasserted - for the tests whose subject is the refusal. */
-    private WebTestClient.ResponseSpec uploadStored(UUID id, UUID stored, String cardName,
-                                                    boolean binary) {
-        return uploadStored(id, stored, cardName, binary, false);
+    private WebTestClient.ResponseSpec uploadStored(UUID id, UUID stored, boolean binary) {
+        return uploadStored(id, stored, binary, false);
     }
 
     /**
@@ -1364,19 +1363,17 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
      * every pre-#186 test goes through this overload, so the server's own default for a missing
      * flag is exercised by all of them rather than asserted once.
      */
-    private WebTestClient.ResponseSpec uploadStored(UUID id, UUID stored, String cardName,
-                                                    boolean binary, boolean trim) {
+    private WebTestClient.ResponseSpec uploadStored(UUID id, UUID stored, boolean binary,
+                                                    boolean trim) {
         return command(id, "/sd/upload",
-                "{\"fileId\":\"" + stored + "\",\"name\":\"" + cardName
-                        + "\",\"binary\":" + binary + ",\"trim\":" + trim + "}");
+                "{\"fileId\":\"" + stored + "\",\"binary\":" + binary + ",\"trim\":" + trim + "}");
     }
 
     /** The same, spelling out {@code preheat} - issue #186. */
-    private WebTestClient.ResponseSpec uploadStored(UUID id, UUID stored, String cardName,
-                                                    boolean binary, boolean trim, boolean preheat) {
+    private WebTestClient.ResponseSpec uploadStored(UUID id, UUID stored, boolean binary,
+                                                    boolean trim, boolean preheat) {
         return command(id, "/sd/upload",
-                "{\"fileId\":\"" + stored + "\",\"name\":\"" + cardName
-                        + "\",\"binary\":" + binary + ",\"trim\":" + trim
+                "{\"fileId\":\"" + stored + "\",\"binary\":" + binary + ",\"trim\":" + trim
                         + ",\"preheat\":" + preheat + "}");
     }
 

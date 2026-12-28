@@ -57,41 +57,6 @@ class SdUploaderTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
 
-    // M20 lists only .gcode, .gco and .g; a file written as benchy is on the card and printable by
-    // exact name, but appears in no listing - measured, not read: a probe once wrote an
-    // extensionless file, got an empty listing, and the first conclusion was that the simulator was
-    // broken.
-    @ParameterizedTest
-    @CsvSource({
-            "benchy,          benchy.gco",
-            "benchy.stl,      benchy.stl.gco",
-            "a,               a.gco",
-            "  spaced  ,      spaced.gco",
-    })
-    void aNameWithoutAPrintableExtensionGetsOne(String requested, String expected) {
-        assertEquals(expected, SdUploader.cardNameFor(requested));
-    }
-
-    /** One that already has a printable extension is left exactly as it is, case and all. */
-    @ParameterizedTest
-    @CsvSource({
-            "benchy.gco,      benchy.gco",
-            "benchy.gcode,    benchy.gcode",
-            "benchy.g,        benchy.g",
-            "BENCHY.GCO,      BENCHY.GCO",
-            "Benchy.GcOdE,    Benchy.GcOdE",
-    })
-    void aPrintableExtensionIsLeftAlone(String requested, String expected) {
-        assertEquals(expected, SdUploader.cardNameFor(requested));
-    }
-
-    // the extension test is on the tail, not "contains a dot": notes.gco.txt ends in .txt and needs
-    // the extension, which matching the dot anywhere would have missed.
-    @Test
-    void aPrintableExtensionInTheMiddleDoesNotCount() {
-        assertEquals("notes.gco.txt.gco", SdUploader.cardNameFor("notes.gco.txt"));
-    }
-
     // -------------------------------------- the card name is the stored short name - issue #214
 
     /**
@@ -109,7 +74,7 @@ class SdUploaderTest {
         var files = new ShortNamedFiles(file, "AVER~A1F.GCO");
 
         StepVerifier.create(uploaderFor(id, reactor, files, DEFAULT_MAX)
-                        .start(reactor, id, file.id(), "a_very_long_benchy_name.gco", false, false, false))
+                        .start(reactor, id, file.id(), false, false, false))
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
 
@@ -119,19 +84,22 @@ class SdUploaderTest {
 
     /**
      * A file with no short name - which only a test double produces, since the real store names
-     * every file at landing - is opened under the requested name, with its listable extension.
+     * every file at landing - is refused rather than opened under a name nobody chose. Since #216
+     * there is no requested name to fall back on.
      */
     @Test
-    void aFileWithNoShortNameIsOpenedUnderTheRequestedName() {
+    void aFileWithNoShortNameIsRefused() {
         var id = UUID.randomUUID();
         var reactor = new StubReactor(id, CAPABLE);
-        var file = OneFile.of("benchy", "G28\n");
+        var file = OneFile.unnamed("benchy.gco", "G28\n");
 
-        uploaderFor(id, reactor, file, DEFAULT_MAX)
-                .start(reactor, id, file.id(), "benchy", false, false, false)
-                .block(TIMEOUT);
+        StepVerifier.create(uploaderFor(id, reactor, file, DEFAULT_MAX)
+                        .start(reactor, id, file.id(), false, false, false))
+                .assertNext(outcome -> assertTrue(refusalOf(outcome).reason().contains("no short name"),
+                        refusalOf(outcome).reason()))
+                .verifyComplete();
 
-        assertEquals("M28 benchy.gco", reactor.written.getFirst());
+        assertEquals(List.of(), reactor.written, "nothing may reach the wire");
     }
 
     // ------------------------------------------------- the shape of a transfer
@@ -401,7 +369,18 @@ class SdUploaderTest {
     /** One file and its bytes; anything else asked of the store fails the test. */
     private record OneFile(GcodeFile file, byte[] content) implements GcodeFileService {
 
+        /**
+         * A file whose short name is its own name - what the real store gives a name that already
+         * fits 8.3 - so a test reads the card name straight off the name it chose.
+         */
         static OneFile of(String name, String content) {
+            var bytes = content.getBytes(StandardCharsets.UTF_8);
+            return new OneFile(new GcodeFile(UUID.randomUUID(), name, name, "hash", bytes.length,
+                    0, LocalDateTime.now(), null, false), bytes);
+        }
+
+        /** A file with no short name, which the real store never holds. */
+        static OneFile unnamed(String name, String content) {
             var bytes = content.getBytes(StandardCharsets.UTF_8);
             return new OneFile(new GcodeFile(UUID.randomUUID(), name, null, "hash", bytes.length,
                     0, LocalDateTime.now(), null, false), bytes);
@@ -409,7 +388,7 @@ class SdUploaderTest {
 
         /** A record claiming {@code sizeBytes} without holding that many - what the ceiling is checked against. */
         static OneFile claiming(String name, long sizeBytes) {
-            return new OneFile(new GcodeFile(UUID.randomUUID(), name, null, "hash", sizeBytes,
+            return new OneFile(new GcodeFile(UUID.randomUUID(), name, name, "hash", sizeBytes,
                     0, LocalDateTime.now(), null, false), new byte[0]);
         }
 
@@ -556,7 +535,7 @@ class SdUploaderTest {
         // blocking round trip, so the cheap and certain check goes first.
         var uploader = uploaderFor(id, reactor, storeThatMustNotBeAsked(), DEFAULT_MAX);
 
-        StepVerifier.create(uploader.start(reactor, id, UUID.randomUUID(), "MBP.GCO", true, false, false))
+        StepVerifier.create(uploader.start(reactor, id, UUID.randomUUID(), true, false, false))
                 .assertNext(outcome -> {
                     var refused = refusalOf(outcome);
                     assertEquals(ControlOutcome.Refusal.WRONG_STATE, refused.refusal());
@@ -571,7 +550,7 @@ class SdUploaderTest {
         // the machine was not left busy: a legitimate ASCII upload still goes.
         var file = OneFile.of("benchy.gco", "G28\nG1 X1\n");
         StepVerifier.create(uploaderFor(id, reactor, file, DEFAULT_MAX)
-                        .start(reactor, id, file.id(), "benchy.gco", false, false, false))
+                        .start(reactor, id, file.id(), false, false, false))
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
     }
@@ -592,7 +571,7 @@ class SdUploaderTest {
         var reactor = new StubReactor(printer);
 
         StepVerifier.create(uploaderFor(id, reactor, storeThatMustNotBeAsked(), DEFAULT_MAX)
-                        .start(reactor, id, UUID.randomUUID(), "benchy.gco", binary, false, false))
+                        .start(reactor, id, UUID.randomUUID(), binary, false, false))
                 .assertNext(outcome -> {
                     var refused = refusalOf(outcome);
                     assertEquals(ControlOutcome.Refusal.WRONG_STATE, refused.refusal());
@@ -621,7 +600,7 @@ class SdUploaderTest {
                 new MachineProfile(Map.of(), CAPABLE, LocalDateTime.now()), null, lifecycle));
 
         StepVerifier.create(uploaderFor(id, reactor, storeThatMustNotBeAsked(), DEFAULT_MAX)
-                        .start(reactor, id, UUID.randomUUID(), "benchy.gco", true, false, false))
+                        .start(reactor, id, UUID.randomUUID(), true, false, false))
                 .assertNext(outcome -> assertTrue(refusalOf(outcome).reason().contains("busy"),
                         "the refusal has to say the firmware is busy: " + outcome))
                 .verifyComplete();
@@ -653,7 +632,7 @@ class SdUploaderTest {
         var uploader = new SdUploader(manager, file,
                 machine -> machine.equals(id) ? List.of(job) : List.of(), DEFAULT_MAX);
 
-        StepVerifier.create(uploader.start(reactor, id, file.id(), "benchy.gco", true, false, false))
+        StepVerifier.create(uploader.start(reactor, id, file.id(), true, false, false))
                 .assertNext(outcome -> {
                     if (refused) {
                         assertTrue(refusalOf(outcome).reason().contains("job"),
@@ -686,7 +665,7 @@ class SdUploaderTest {
                 new MachineProfile(Map.of(), CAPABLE, LocalDateTime.now()), null, lifecycle));
 
         StepVerifier.create(uploaderFor(id, reactor, storeThatMustNotBeAsked(), DEFAULT_MAX)
-                        .start(reactor, id, UUID.randomUUID(), "benchy.gco", true, false, false))
+                        .start(reactor, id, UUID.randomUUID(), true, false, false))
                 .assertNext(outcome -> assertTrue(refusalOf(outcome).reason().contains("acknowledged"),
                         "the refusal has to say why: " + outcome))
                 .verifyComplete();
@@ -705,7 +684,7 @@ class SdUploaderTest {
         var file = OneFile.of("benchy.gco", "G28\n");
 
         StepVerifier.create(uploaderFor(id, reactor, file, DEFAULT_MAX)
-                        .start(reactor, id, file.id(), "benchy.gco", false, false, false))
+                        .start(reactor, id, file.id(), false, false, false))
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
     }
@@ -718,7 +697,7 @@ class SdUploaderTest {
         var file = OneFile.of("benchy.gco", "G28\nG1 X1\nG1 X2\n");
 
         StepVerifier.create(uploaderFor(id, reactor, file, DEFAULT_MAX)
-                        .start(reactor, id, file.id(), "benchy", false, false, false))
+                        .start(reactor, id, file.id(), false, false, false))
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
 
@@ -740,7 +719,7 @@ class SdUploaderTest {
         var file = OneFile.claiming("huge.gco", 2_000);
 
         StepVerifier.create(uploaderFor(id, reactor, file, 1_024)
-                        .start(reactor, id, file.id(), "huge.gco", true, false, false))
+                        .start(reactor, id, file.id(), true, false, false))
                 .assertNext(outcome -> {
                     var refused = refusalOf(outcome);
                     assertEquals(ControlOutcome.Refusal.WRONG_STATE, refused.refusal());
@@ -756,24 +735,21 @@ class SdUploaderTest {
     }
 
     /**
-     * A name that cannot be written in a G-code block is refused <strong>without the HTTP
-     * boundary</strong>, which is the whole of issue #82. {@code PrinterController}'s
-     * {@code UploadToCard} runs a name through {@code SdFileName.checked} and answers 400, so a
-     * browser never gets here - but {@code PrinterControl.uploadToCard} is a public method of the
-     * {@code api} module and a farm that schedules its own uploads is the obvious next caller.
-     * Asserted at {@code start}, the entry such a caller uses, and with a store that fails the test
-     * if it is consulted: the name is pure CPU and the lookup a blocking round trip, so the cheap and
-     * certain check goes first. The second half - that a legitimate upload still goes afterwards - is
-     * the one with teeth: a refusal landing after the one-at-a-time claim would leave the machine
-     * marked busy with no transfer left to clear it.
+     * A card name that cannot be written in a G-code block is refused rather than sent - issue #82,
+     * asked since #216 of the short name the store hands back, since there is no requested name any
+     * more. The real store never generates one ({@code A-Z0-9~} alone); the check is on the name
+     * about to go out rather than a trust in where it came from. The second half - that a legitimate
+     * upload still goes afterwards - is the one with teeth: a refusal landing after the
+     * one-at-a-time claim would leave the machine marked busy with no transfer left to clear it.
      */
     @Test
-    void aNameThatWouldCorruptTheBlockIsRefusedWithoutTheHttpBoundary() {
+    void aShortNameThatWouldCorruptTheBlockIsRefused() {
         var id = UUID.randomUUID();
         var reactor = new StubReactor(id, CAPABLE);
-        var uploader = uploaderFor(id, reactor, storeThatMustNotBeAsked(), DEFAULT_MAX);
+        var corrupt = OneFile.of("a.gco\nM112", "G28\n");
+        var uploader = uploaderFor(id, reactor, corrupt, DEFAULT_MAX);
 
-        StepVerifier.create(uploader.start(reactor, id, UUID.randomUUID(), "bad\nM112.gco", false, false, false))
+        StepVerifier.create(uploader.start(reactor, id, corrupt.id(), false, false, false))
                 .assertNext(outcome -> {
                     var refused = refusalOf(outcome);
                     assertEquals(ControlOutcome.Refusal.WRONG_STATE, refused.refusal());
@@ -784,7 +760,7 @@ class SdUploaderTest {
 
         // the same name over the binary protocol: the file would be created with a name no later
         // M23 could select, so one rule for the field rather than two that differ by mode.
-        StepVerifier.create(uploader.start(reactor, id, UUID.randomUUID(), "bad\nM112.gco", true, false, false))
+        StepVerifier.create(uploader.start(reactor, id, corrupt.id(), true, false, false))
                 .assertNext(outcome -> assertEquals(ControlOutcome.Refusal.WRONG_STATE,
                         refusalOf(outcome).refusal()))
                 .verifyComplete();
@@ -796,7 +772,7 @@ class SdUploaderTest {
         // the machine was not left busy: a legitimate upload still goes.
         var file = OneFile.of("benchy.gco", "G28\nG1 X1\n");
         StepVerifier.create(uploaderFor(id, reactor, file, DEFAULT_MAX)
-                        .start(reactor, id, file.id(), "benchy.gco", false, false, false))
+                        .start(reactor, id, file.id(), false, false, false))
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
     }
@@ -815,7 +791,7 @@ class SdUploaderTest {
         var file = OneFile.claiming("mbp.gco", 250);
 
         StepVerifier.create(uploaderFor(id, reactor, file, DEFAULT_MAX)
-                        .start(reactor, id, file.id(), "mbp.gco", true, false, false))
+                        .start(reactor, id, file.id(), true, false, false))
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
 
@@ -845,7 +821,7 @@ class SdUploaderTest {
         var file = OneFile.claiming("mbp.gco", 250);
         var uploader = uploaderFor(id, reactor, file, DEFAULT_MAX);
 
-        uploader.start(reactor, id, file.id(), "mbp.gco", true, false, false).block(TIMEOUT);
+        uploader.start(reactor, id, file.id(), true, false, false).block(TIMEOUT);
         reactor.acknowledged.next(96L);
         uploader.reportProgress();
         reactor.acknowledged.next(250L);
@@ -863,7 +839,7 @@ class SdUploaderTest {
         var text = OneFile.of("benchy.gco", "G28\nG1 X1\n");
 
         uploaderFor(id, ascii, text, DEFAULT_MAX)
-                .start(ascii, id, text.id(), "benchy.gco", false, false, false).block(TIMEOUT);
+                .start(ascii, id, text.id(), false, false, false).block(TIMEOUT);
 
         assertFalse(ascii.announced.isEmpty());
         assertTrue(ascii.announced.stream().noneMatch(SdUploadProgressed::binary),
@@ -896,7 +872,7 @@ class SdUploaderTest {
         var file = OneFile.of("trim.gco", COMMENTED);
 
         StepVerifier.create(uploaderFor(id, reactor, file, DEFAULT_MAX)
-                        .start(reactor, id, file.id(), "trim.gco", true, true, false))
+                        .start(reactor, id, file.id(), true, true, false))
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
 
@@ -923,7 +899,7 @@ class SdUploaderTest {
         var file = OneFile.of("verbatim.gco", COMMENTED);
 
         uploaderFor(id, reactor, file, DEFAULT_MAX)
-                .start(reactor, id, file.id(), "verbatim.gco", true, false, false)
+                .start(reactor, id, file.id(), true, false, false)
                 .block(TIMEOUT);
 
         assertArrayEquals(COMMENTED.getBytes(StandardCharsets.UTF_8), reactor.binaryData,
@@ -947,9 +923,9 @@ class SdUploaderTest {
         var file = OneFile.of("ascii.gco", COMMENTED);
 
         uploaderFor(id, asked, file, DEFAULT_MAX)
-                .start(asked, id, file.id(), "ascii.gco", false, true, false).block(TIMEOUT);
+                .start(asked, id, file.id(), false, true, false).block(TIMEOUT);
         uploaderFor(id, notAsked, file, DEFAULT_MAX)
-                .start(notAsked, id, file.id(), "ascii.gco", false, false, false).block(TIMEOUT);
+                .start(notAsked, id, file.id(), false, false, false).block(TIMEOUT);
 
         assertEquals(List.of("M28 ascii.gco", "G28", "G1 X1", "M29"), asked.written);
         assertEquals(asked.written, notAsked.written);
@@ -1029,7 +1005,7 @@ class SdUploaderTest {
         var file = OneFile.of("pre.gco", "G28\nG1 X1\n");
         var uploader = uploaderFor(id, reactor, sliced(file, "240", "75"), DEFAULT_MAX);
 
-        StepVerifier.create(uploader.start(reactor, id, file.id(), "pre.gco", false, false, true))
+        StepVerifier.create(uploader.start(reactor, id, file.id(), false, false, true))
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
 
@@ -1047,7 +1023,7 @@ class SdUploaderTest {
         var file = OneFile.of("preb.gco", "G28\n");
 
         uploaderFor(id, reactor, sliced(file, "240", "75"), DEFAULT_MAX)
-                .start(reactor, id, file.id(), "preb.gco", true, false, true).block(TIMEOUT);
+                .start(reactor, id, file.id(), true, false, true).block(TIMEOUT);
 
         assertEquals(List.of("M104 S240.00 T0", "M140 S75.00", "M28 B1"), reactor.written,
                 "an ASCII line landing after M28 B1 is a mis-framed packet stream, not a junk line");
@@ -1066,7 +1042,7 @@ class SdUploaderTest {
         var file = OneFile.of("dual.gco", "G28\n");
 
         uploaderFor(id, reactor, sliced(file, "215,215", "60,60"), DEFAULT_MAX)
-                .start(reactor, id, file.id(), "dual.gco", false, false, true).block(TIMEOUT);
+                .start(reactor, id, file.id(), false, false, true).block(TIMEOUT);
 
         assertEquals(List.of("M104 S215.00 T0", "M140 S60.00", "M28 dual.gco", "G28", "M29"),
                 reactor.written);
@@ -1086,7 +1062,7 @@ class SdUploaderTest {
         var file = OneFile.of("unknown.gco", "G28\nG1 X1\n");
 
         StepVerifier.create(uploaderFor(id, reactor, metadataOf(file, FileMetadata.empty()), DEFAULT_MAX)
-                        .start(reactor, id, file.id(), "unknown.gco", false, false, true))
+                        .start(reactor, id, file.id(), false, false, true))
                 .assertNext(outcome -> assertInstanceOf(ControlOutcome.Accepted.class, outcome))
                 .verifyComplete();
 
@@ -1111,7 +1087,7 @@ class SdUploaderTest {
                 () -> fail("the file's metadata was read for a transfer that did not ask to preheat"));
 
         uploaderFor(id, reactor, files, DEFAULT_MAX)
-                .start(reactor, id, file.id(), "off.gco", false, false, false).block(TIMEOUT);
+                .start(reactor, id, file.id(), false, false, false).block(TIMEOUT);
 
         assertEquals(List.of("M28 off.gco", "G28", "M29"), reactor.written,
                 "a file naming a first-layer temperature is not permission to heat a machine");
@@ -1131,7 +1107,7 @@ class SdUploaderTest {
         var file = OneFile.of("ev.gco", "G28\n");
 
         uploaderFor(id, reactor, sliced(file, "240", "75"), DEFAULT_MAX)
-                .start(reactor, id, file.id(), "ev.gco", false, false, true).block(TIMEOUT);
+                .start(reactor, id, file.id(), false, false, true).block(TIMEOUT);
 
         var expected = new Preheat(new BigDecimal("240"), new BigDecimal("75"));
         assertFalse(reactor.announced.isEmpty());

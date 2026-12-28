@@ -535,17 +535,17 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
         writeToCard(id, file, "BENCHY");
 
         var done = awaitTransfer(events, "DONE");
-        closed(printer, "BENCHY.gco");
+        closed(printer, "BENCHY.GCO");
 
-        assertEquals("BENCHY.gco", done.get("file"),
+        assertEquals("BENCHY.GCO", done.get("file"),
                 "the page shows what is really on the card, not what was typed");
-        assertEquals("M28 BENCHY.gco", withoutSdStatusPoll(printer).getFirst(),
+        assertEquals("M28 BENCHY.GCO", withoutSdStatusPoll(printer).getFirst(),
                 "the extension has to be on the wire, not only in the report");
 
         command(id, "/sd/list").expectStatus().isOk();
         await(() -> "a listing containing the uploaded file. The card listed "
                         + names(events.payloadOf("SdFileList")),
-                () -> names(events.payloadOf("SdFileList")).contains("BENCHY.gco"));
+                () -> names(events.payloadOf("SdFileList")).contains("BENCHY.GCO"));
     }
 
     // ------------------------------------------------- the short-name fallback - issue #148
@@ -591,12 +591,13 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
     }
 
     /**
-     * The pair with the test above, proving the capability gate is read rather than assumed -
-     * {@link MockPrinter#withLongFilenameWrite()}'s {@code Cap:LFN_WRITE:1} is the one difference,
-     * and it is enough to keep the name exactly as asked.
+     * The pair with the test above, and since issue #214 its reversal: a machine that reported
+     * {@code Cap:LFN_WRITE} gets the stored file's short name too. It could open the long name, but a
+     * bare {@code M20} would list it back under FAT's own 8.3 alias, which no stored file is called,
+     * so the Storage tab could never say the file is on the card.
      */
     @Test
-    void aMachineThatReportsLfnWriteGetsTheNameItWasAskedForVerbatim() {
+    void aMachineThatReportsLfnWriteGetsTheShortNameToo() {
         var printer = machine(MockPrinter.withLongFilenameWrite());
         var id = register("can write a long name", printer);
         var file = GcodeFixture.unsliced("sd-upload-longname-ok").named("longname-ok.gcode").withBodyLines(2);
@@ -606,10 +607,13 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
 
         var done = awaitTransfer(events, "DONE");
 
-        assertEquals("M28 a_very_long_benchy_name.gco", withoutSdStatusPoll(printer).getFirst(),
-                "a machine that reported Cap:LFN_WRITE must get the long name unshortened");
-        assertEquals("a_very_long_benchy_name.gco", done.get("file"));
-        assertFalse(printer.written("a_very_long_benchy_name.gco").isEmpty());
+        var opened = withoutSdStatusPoll(printer).getFirst();
+        assertTrue(opened.startsWith("M28 "), "the first block of a transfer is always the open: " + opened);
+        var wireName = opened.substring("M28 ".length());
+
+        assertDos83Shape(wireName);
+        assertEquals(wireName, done.get("file"));
+        assertFalse(printer.written(wireName).isEmpty());
     }
 
     /**
@@ -930,11 +934,12 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
         assertNull(transferIn(events, "UPLOADING"),
                 "a refused transfer must not draw a progress bar: " + transferStates(events));
 
-        // The slot is clean, so the machine can still take the file the way it does support.
-        writeToCard(id, file, "ASCII.GCO", false);
+        // The slot is clean, so the machine can still take the file the way it does support. The
+        // same stored file, so the same card name it was given when it landed (issue #214).
+        uploadStored(id, stored, "REFUSED.GCO", false).expectStatus().isOk();
         var done = awaitTransfer(events, "DONE");
         assertEquals(Boolean.FALSE, done.get("binary"));
-        assertEquals(file.blocks(), printer.written("ASCII.GCO"));
+        assertEquals(file.blocks(), printer.written("REFUSED.GCO"));
     }
 
     /**
@@ -1327,15 +1332,24 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
 
     /** The same, also naming whether comments were asked to be stripped - issue #146. */
     private void writeToCard(UUID id, GcodeFixture file, String cardName, boolean binary, boolean trim) {
-        var stored = idOf(upload(file));
+        var stored = idOf(upload(storedAs(file, cardName)));
         uploadStored(id, stored, cardName, binary, trim).expectStatus().isOk();
     }
 
     /** The same, also naming whether to preheat from the file's own first layer - issue #186. */
     private void writeToCard(UUID id, GcodeFixture file, String cardName, boolean binary,
                              boolean trim, boolean preheat) {
-        var stored = idOf(upload(file));
+        var stored = idOf(upload(storedAs(file, cardName)));
         uploadStored(id, stored, cardName, binary, trim, preheat).expectStatus().isOk();
+    }
+
+    /**
+     * The fixture stored under the name the test wants on the card. Since issue #214 the card name is
+     * the stored file's short name, chosen when it lands, so a test that names a card name in 8.3 gets
+     * exactly that name by storing the file under it.
+     */
+    private static GcodeFixture storedAs(GcodeFixture file, String cardName) {
+        return file.named(cardName);
     }
 
     /** The request itself, unasserted - for the tests whose subject is the refusal. */

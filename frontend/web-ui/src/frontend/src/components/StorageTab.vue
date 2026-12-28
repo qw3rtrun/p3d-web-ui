@@ -6,7 +6,7 @@ import type {
     EventMessage, FarmRole, FileMetadata, GcodeFile, Preheat, SdFile, SdFileList, SdUploadProgressed,
 } from '../api/types'
 import {
-    clock, estimate, fileDetail, fileSize, filamentUsed, preheatDetail, preheatPair, transferRate,
+    clock, estimate, fileSize, fileTooltip, filamentUsed, preheatDetail, preheatPair, transferRate,
 } from '../format'
 import {useSessionScope} from '../session'
 import {groupStorage} from '../storage'
@@ -30,7 +30,7 @@ import PreviousSession from './PreviousSession.vue'
  * Two stores, one table: a stored file and the card's entry for it are the same file, so they are one
  * row - the card's own Print and Delete beside the slicer summary only the server has - and a card
  * entry nothing stored accounts for is listed separately as untracked. `storage.ts` owns which is
- * which (both names, since a machine without `Cap:LFN_WRITE` lists the short one) and the invariant
+ * which (both names, since the card lists the short one) and the invariant
  * that every card entry appears exactly once across the two tables.
  *
  * Uploading is two requests: `/api-files` takes the bytes first, so the same stored file can reach a
@@ -714,7 +714,7 @@ onUnmounted(() => {
         </thead>
         <tbody>
         <template v-for="row in rows" :key="row.stored.id">
-        <tr :title="fileDetail(row.stored)">
+        <tr :title="fileTooltip(row.stored)">
           <!-- The picture the slicer embedded, read when the file was stored. A link to the full size,
                since a 300px preview shrunk to a row's height is for recognising a part, not
                inspecting it. lazy: a long list loads only the pictures scrolled into view. -->
@@ -730,9 +730,7 @@ onUnmounted(() => {
             <!-- The badge and not the buttons is what tells a viewer which files are on the card:
                  `mayControl` is false for them, so the whole action cell is empty. -->
             <span v-if="row.card" class="badge bg-light text-dark ms-1"
-                  :title="row.card.name === row.stored.name
-                          ? 'This file is on the card.'
-                          : `On the card as ${row.card.name} - this firmware lists DOS 8.3 names, so that is what the card calls it.`">
+                  :title="`On the card as ${row.card.name}.`">
               on card
             </span>
           </td>

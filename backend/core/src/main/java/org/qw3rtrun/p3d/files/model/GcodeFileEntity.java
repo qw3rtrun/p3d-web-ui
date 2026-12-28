@@ -20,19 +20,16 @@ import java.util.UUID;
  * One row about a stored file. The bytes are not here and never will be.
  *
  * <p>What is kept is what can be answered without opening the file: the hash that identifies it,
- * its size and line count, and whatever the slicer said. Everything but {@link #shortName} was
- * computed once, while the upload streamed past, and never changes afterwards - a stored file is
- * immutable in that sense, and there is no operation on this entity that edits any of it.
+ * its size and line count, whatever the slicer said, and the short name it has on every card. All of
+ * it is decided once, when the upload lands, and never changes afterwards - a stored file is
+ * immutable in that sense.
  *
- * <p><strong>{@code shortName} is the one exception, and it is why this entity now carries
- * {@code @DynamicUpdate}</strong> (#148's follow-on, revisiting #100's "neither @DynamicUpdate nor
- * @Version" note). {@link #rememberShortName} is a write {@code store} never makes: it lands on a
- * row the insert already committed, once, the first time a machine without {@code Cap:LFN_WRITE}
- * needs this file. Without {@code @DynamicUpdate} that write would be a full-row {@code UPDATE}
- * naming every column, which costs nothing incorrect here - nothing else is concurrently writing
- * this row - but states the wrong thing in SQL about what the write decides. There is still no
- * {@code @Version}: two machines asking for the same file's short name at once both compute the
- * same deterministic value and the second write is a no-op, not a conflict.
+ * <p><strong>{@link #assignShortName} is the one exception, and it is why this entity carries
+ * {@code @DynamicUpdate}</strong>. Since issue #214 a file gets its short name in the constructor;
+ * only a row stored before then has none, and the startup backfill gives it one, once. Without
+ * {@code @DynamicUpdate} that write would be a full-row {@code UPDATE} naming every column, which
+ * costs nothing incorrect - nothing else writes this row - but states the wrong thing in SQL about
+ * what the write decides.
  */
 @Entity
 @Table(name = "gcode_file")
@@ -74,17 +71,18 @@ public class GcodeFileEntity {
     BigDecimal layerHeight;
 
     /**
-     * The DOS-8.3 name a machine without {@code Cap:LFN_WRITE} uses for this file, once one has
-     * had to be generated - null until then. Written by {@link #rememberShortName}, the one method
-     * on this entity that is not part of the constructor.
+     * The DOS-8.3 name this file has on every card, upper case and unique across stored files
+     * ({@code ShortNames}, issue #214). Null only on a row stored before #214 that the startup
+     * backfill has not reached yet.
      */
-    @Column(name = "short_name", length = 12)
+    @Column(name = "short_name", length = 12, unique = true)
     String shortName;
 
-    public GcodeFileEntity(UUID id, String name, String contentHash, long sizeBytes, long lineCount,
-                           LocalDateTime uploadedAt, SliceInfo slice) {
+    public GcodeFileEntity(UUID id, String name, String shortName, String contentHash, long sizeBytes,
+                           long lineCount, LocalDateTime uploadedAt, SliceInfo slice) {
         this.id = id;
         this.name = name;
+        this.shortName = shortName;
         this.contentHash = contentHash;
         this.sizeBytes = sizeBytes;
         this.lineCount = lineCount;
@@ -97,11 +95,10 @@ public class GcodeFileEntity {
     }
 
     /**
-     * Records the short name this file will use from now on. Idempotent - the generator is
-     * deterministic, so a second machine asking for the same file computes and writes the same
-     * value - and it is the only write this entity ever takes outside its constructor.
+     * Gives a row stored before issue #214 the short name every newer row got at landing. The only
+     * write this entity ever takes outside its constructor.
      */
-    public void rememberShortName(String shortName) {
+    public void assignShortName(String shortName) {
         this.shortName = shortName;
     }
 

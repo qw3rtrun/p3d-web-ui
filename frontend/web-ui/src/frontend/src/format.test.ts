@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest'
-import {fileDetail, sliceSummary, timeOfDay} from './format'
+import {fileDetail, fileTooltip, sliceSummary, timeOfDay} from './format'
 import type {GcodeFile, SliceInfo} from './api/types'
 
 /**
@@ -73,5 +73,27 @@ describe('sliceSummary', () => {
         expect(sliceSummary(file({known: true, estimatedSeconds: 4_800}))).toBeNull()
         expect(fileDetail(file({known: true, estimatedSeconds: 4_800})))
             .toBe('The slicer did not name itself.')
+    })
+})
+
+/**
+ * The Storage tab's row tooltip (issue #214): the short name a file has on every card, which nothing
+ * else on the row shows, above the same {@link fileDetail} sentence the row carried before.
+ */
+describe('fileTooltip', () => {
+    const file = (shortName: string | null): GcodeFile => ({
+        id: 'id', name: 'a_very_long_benchy_name.gcode', shortName, contentHash: 'a'.repeat(64),
+        sizeBytes: 4_000, lineCount: 100, uploadedAt: '2026-12-01T10:00:00',
+        slice: {slicer: 'PrusaSlicer', estimatedSeconds: null, filamentMillimetres: null, layerHeight: null,
+            known: true},
+        thumbnail: false, preheat: null,
+    })
+
+    it('names the card name first, then the slicer detail', () => {
+        expect(fileTooltip(file('AVER~A1F.GCO'))).toBe('On a card as AVER~A1F.GCO\nPrusaSlicer')
+    })
+
+    it('is the slicer detail alone for a file not yet given a short name', () => {
+        expect(fileTooltip(file(null))).toBe('PrusaSlicer')
     })
 })

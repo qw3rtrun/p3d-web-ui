@@ -81,19 +81,61 @@ public class GcodeFileServiceImpl implements GcodeFileService {
                         .subscribeOn(Schedulers.boundedElastic()));
     }
 
+    /**
+     * The row for these bytes: the one already held, or a new one with its short name chosen here
+     * (issue #214). The short name is checked against the table before the insert, and the unique
+     * constraint behind it settles the race the check cannot: a concurrent upload that took the same
+     * name - or stored the same bytes - first makes this insert fail, and the second try sees it.
+     */
     private GcodeFile record(String name, GcodeBlobStore.Stored stored) {
+        try {
+            return recordOnce(name, stored);
+        } catch (DataIntegrityViolationException raced) {
+            log.debug("{} raced another upload for its short name or its bytes; trying again", name);
+            return recordOnce(name, stored);
+        }
+    }
+
+    private GcodeFile recordOnce(String name, GcodeBlobStore.Stored stored) {
         var existing = repo.findByContentHash(stored.contentHash());
         if (existing.isPresent()) {
             log.info("{} is the same file as {}, so it was not stored twice",
                     name, existing.get().getName());
-            return describe(existing.get());
+            return describe(withShortName(existing.get()));
         }
+        var shortName = freeShortName(name);
         var entity = repo.save(new GcodeFileEntity(
-                UUID.randomUUID(), name, stored.contentHash(), stored.sizeBytes(),
+                UUID.randomUUID(), name, shortName, stored.contentHash(), stored.sizeBytes(),
                 stored.lineCount(), LocalDateTime.now(), readSlice(stored.contentHash())));
-        log.info("stored {} as {} ({} bytes, {} lines)",
-                name, stored.contentHash(), stored.sizeBytes(), stored.lineCount());
+        log.info("stored {} as {} ({} bytes, {} lines), {} on a card",
+                name, stored.contentHash(), stored.sizeBytes(), stored.lineCount(), shortName);
         return describe(entity);
+    }
+
+    /**
+     * The first {@link ShortNames#candidate} no stored file goes by. Throws only after
+     * {@link ShortNames#ATTEMPTS} misses, which would take that many stored files sharing one name's
+     * four-character prefix and fingerprint sequence - a state the farm should hear about, not one it
+     * should paper over with a name that overwrites another file on a card.
+     */
+    private String freeShortName(String name) {
+        for (int attempt = 0; attempt < ShortNames.ATTEMPTS; attempt++) {
+            var candidate = ShortNames.candidate(name, attempt);
+            if (!repo.existsByShortName(candidate)) {
+                return candidate;
+            }
+        }
+        throw new IllegalStateException("no free short name for " + name + " after "
+                + ShortNames.ATTEMPTS + " attempts");
+    }
+
+    /** This row, given its short name first if it was stored before #214 and has none yet. */
+    private GcodeFileEntity withShortName(GcodeFileEntity entity) {
+        if (entity.getShortName() != null) {
+            return entity;
+        }
+        entity.assignShortName(freeShortName(entity.getName()));
+        return repo.save(entity);
     }
 
     /** An upload's own answer, after both readings - so a re-upload is where an older file gets them. */
@@ -193,6 +235,7 @@ public class GcodeFileServiceImpl implements GcodeFileService {
     @EventListener(ApplicationReadyEvent.class)
     public void backfillReadings() {
         Schedulers.boundedElastic().schedule(() -> {
+            backfillShortNames();
             var picturesRead = thumbnails.filesRead();
             var settingsRead = meta.filesRead(FileMetadata.READ_MARKER);
             var all = repo.findAll();
@@ -308,19 +351,38 @@ public class GcodeFileServiceImpl implements GcodeFileService {
         return thumbnails.findById(id).flatMap(GcodeThumbnailEntity::describe);
     }
 
+    /**
+     * The short name of this file, assigned on the spot if it was stored before #214 and the
+     * backfill has not reached it yet - so an upload to a card never has to go without one.
+     */
     @Override
     public Optional<String> shortName(UUID id) {
-        return repo.findById(id).map(GcodeFileEntity::getShortName);
-    }
-
-    @Override
-    public void rememberShortName(UUID id, String shortName) {
         // findById and save are each their own transaction here, like every other multi-step
         // method in this class - so the entity is detached by the time it is mutated, and the
         // mutation needs its own save to reach the row.
-        repo.findById(id).ifPresent(entity -> {
-            entity.rememberShortName(shortName);
-            repo.save(entity);
-        });
+        return repo.findById(id).map(this::withShortName).map(GcodeFileEntity::getShortName);
+    }
+
+    /**
+     * Gives every row stored before issue #214 a short name, oldest first - so where changeset 5
+     * cleared a duplicate, the file that kept the name is the one uploaded first. Part of
+     * {@link #backfillReadings}'s walk, and first in it, since it reads no blob and is the one
+     * reading a card listing depends on.
+     */
+    public void backfillShortNames() {
+        var unnamed = repo.findByShortNameIsNullOrderByUploadedAtAsc();
+        for (var entity : unnamed) {
+            try {
+                withShortName(entity);
+            } catch (DataIntegrityViolationException raced) {
+                // an upload of the same name took the candidate between the check and this save;
+                // the file is named on its next upload to a card instead (shortName above)
+                log.warn("could not name {} for a card yet: {}", entity.getName(), raced.getMessage());
+            }
+        }
+        if (!unnamed.isEmpty()) {
+            log.info("gave {} files stored before short names were chosen at landing a short name",
+                    unnamed.size());
+        }
     }
 }

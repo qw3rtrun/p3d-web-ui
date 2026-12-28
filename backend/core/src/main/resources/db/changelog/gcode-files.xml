@@ -132,4 +132,31 @@
         </createIndex>
     </changeSet>
 
+    <!--
+      Every stored file's short name is now chosen when it lands, and is the name it has on every
+      card (issue #214) - so it is the file's identity on a card, and two files may not share one.
+
+      Before this changeset the name was a pure function of the requested name, so two uploads of
+      benchy.gcode with different bytes could hold the same short name. Only one of them can be the
+      file on a card under it, and the earlier upload keeps it; the later ones are cleared here, and
+      GcodeFileServiceImpl's startup backfill gives them (and every row that never had one) a name of
+      their own. H2 allows any number of NULLs under a unique constraint, which is what lets the
+      constraint go on before the backfill has run.
+    -->
+    <changeSet id="5" author="agentic">
+        <sql>
+            UPDATE gcode_file g SET short_name = NULL
+            WHERE g.short_name IS NOT NULL
+              AND EXISTS (SELECT 1 FROM gcode_file o
+                          WHERE UPPER(o.short_name) = UPPER(g.short_name)
+                            AND (o.uploaded_at &lt; g.uploaded_at
+                                 OR (o.uploaded_at = g.uploaded_at AND o.id &lt; g.id)))
+        </sql>
+        <sql>
+            UPDATE gcode_file SET short_name = UPPER(short_name) WHERE short_name IS NOT NULL
+        </sql>
+        <addUniqueConstraint tableName="gcode_file" columnNames="short_name"
+                             constraintName="uq_gcode_file_short_name"/>
+    </changeSet>
+
 </databaseChangeLog>

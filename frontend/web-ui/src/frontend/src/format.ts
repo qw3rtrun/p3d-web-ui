@@ -228,3 +228,15 @@ export function fileDetail(file: GcodeFile): string {
         ? 'The slicer did not name itself.'
         : 'No slicer summary could be read from this file. It is still printable.'
 }
+
+/**
+ * A stored file's row tooltip on the Storage tab: the short name it has on every card, then
+ * {@link fileDetail}. The short name comes first because it is the one thing on the row a viewer
+ * cannot see otherwise, and the name the printer's own screen shows (issue #214). A file with no
+ * short name - stored before #214, until the server's startup backfill reaches it - gets
+ * {@link fileDetail} alone, not a line saying nothing.
+ */
+export function fileTooltip(file: GcodeFile): string {
+    const detail = fileDetail(file)
+    return file.shortName ? `On a card as ${file.shortName}\n${detail}` : detail
+}

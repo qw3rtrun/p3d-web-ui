@@ -6,6 +6,7 @@ import org.qw3rtrun.p3d.api.msg.MDeletedEvent;
 import org.qw3rtrun.p3d.api.msg.MRegisteredEvent;
 import org.qw3rtrun.p3d.api.msg.MSpecDeclaredEvent;
 import org.qw3rtrun.p3d.terminal.TerminalManager;
+import org.qw3rtrun.p3d.terminal.TerminalSettings;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.Ordered;
@@ -18,6 +19,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -92,6 +94,9 @@ public class PrinterReactorManager {
 
     private final Scheduler retries;
 
+    // volatile: set while the context is built, read by startReactor under this monitor.
+    private volatile TerminalSettings terminalSettings = TerminalSettings.standard();
+
     private final Map<UUID, PrinterReactor> running = new HashMap<>();
 
     private boolean shuttingDown;
@@ -149,6 +154,15 @@ public class PrinterReactorManager {
         this.retries = retries;
         this.quiesceBudget = quiesceBudget;
         this.releaseBudget = releaseBudget;
+    }
+
+    /**
+     * How every machine dialled from here is dialled and supervised - {@code p3d.terminal.*}, see
+     * {@link TerminalSettings}. A setter rather than a sixth constructor argument because it is
+     * configuration, read only when a runtime is next built.
+     */
+    public void setTerminalSettings(TerminalSettings terminalSettings) {
+        this.terminalSettings = Objects.requireNonNull(terminalSettings, "terminalSettings");
     }
 
     /**
@@ -366,7 +380,7 @@ public class PrinterReactorManager {
     private PrinterReactor startReactor(PrinterDirectory.Entry entry) {
         var uuid = entry.id();
         var aggregate = (PrinterState) aggregateManager.loadState(uuid);
-        return new PrinterReactor(new TerminalManager(entry.connection()), aggregate, roster,
+        return new PrinterReactor(new TerminalManager(entry.connection(), terminalSettings), aggregate, roster,
                 policy, threads.aggregateOf(uuid), threads.listenersOf(uuid), retries);
     }
 }

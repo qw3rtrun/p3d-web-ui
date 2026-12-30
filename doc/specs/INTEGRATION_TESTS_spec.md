@@ -770,6 +770,12 @@ rather than assumes.
 It is the same rule as §4.3 rather than an exception to it: the test decides when the machine
 answers, and nothing is waited out.
 
+`freeze()` (#228) is the whole-session version: nothing is answered or pushed again, and the socket
+stays open - a serial bridge that lost power. It is the one case here that *is* waited out, because
+what it proves is a timeout: the host's silence watchdog, which `application-test.properties` runs at
+3 s for the shared context. The watchdog arms only on a real auto-report, so it reaches no test that
+does not call `reportTemperature(…)`.
+
 **The ordering of two sources is not a race either, and that is a property of the application rather
 than of the mock.** `PrinterReactor.handle` applies a command on the aggregate's own executor and
 completes its `Mono` afterwards, so a 200 from `/report-temp` means the `M105` is already in the

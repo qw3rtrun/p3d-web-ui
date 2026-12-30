@@ -697,6 +697,9 @@ public final class MockPrinter implements AutoCloseable {
     private volatile Socket live;
     private volatile boolean closed;
 
+    /** Set by {@link #freeze()}, cleared by the next session; read and written under {@link #writing}. */
+    private boolean frozen;
+
     /**
      * The {@code N} of the block being answered right now, or null when it carried none. Plain, not
      * {@code volatile}: {@link #receive(String)} is the only writer and every read happens on the
@@ -810,6 +813,18 @@ public final class MockPrinter implements AutoCloseable {
             socket.close();
         } catch (IOException ignored) {
             // the point is that it is gone; a socket that would not close is gone either way
+        }
+    }
+
+    /**
+     * Goes silent <em>with the socket open</em> - a serial bridge that lost power or Wi-Fi, which
+     * sends no FIN and no RST (#228). Unlike {@link #hangUp()} the host is told nothing: what it
+     * writes is still read and recorded, and nothing is ever answered or pushed again. For this
+     * session only; the next dial is served normally.
+     */
+    public void freeze() {
+        synchronized (writing) {
+            frozen = true;
         }
     }
 
@@ -1091,6 +1106,7 @@ public final class MockPrinter implements AutoCloseable {
                 var writer = new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.US_ASCII);
                 synchronized (writing) {
                     out = writer;
+                    frozen = false;
                 }
                 read(in);
             } catch (IOException e) {
@@ -1876,7 +1892,7 @@ public final class MockPrinter implements AutoCloseable {
     private void write(String line) {
         synchronized (writing) {
             var writer = out;
-            if (writer == null) {
+            if (writer == null || frozen) {
                 return;
             }
             if (BINARY_MODE_ECHO.equals(line)) {

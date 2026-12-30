@@ -3,12 +3,15 @@ package org.qw3rtrun.p3d.core;
 import org.qw3rtrun.p3d.api.control.FarmView;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.jobs.JobService;
+import org.qw3rtrun.p3d.terminal.TerminalSettings;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import reactor.core.scheduler.Schedulers;
+
+import java.time.Duration;
 
 /**
  * The core submodel's beans: the per-printer runtime and what it is built from.
@@ -48,13 +51,18 @@ public class CoreConfiguration {
         return PrinterThreads.virtualPerPrinter();
     }
 
+    /** {@code p3d.terminal.connect-timeout} and {@code p3d.terminal.silence-limit} - #228, see {@link TerminalSettings}. */
     @Bean
     public PrinterReactorManager printer(PrinterDirectory directory, PrinterAggregateManager aggregates,
                                          ApplicationEventPublisher roster,
                                          ConnectionPolicy policy,
-                                         PrinterThreads threads) {
-        return new PrinterReactorManager(directory, aggregates, roster, policy,
+                                         PrinterThreads threads,
+                                         @Value("${p3d.terminal.connect-timeout:5s}") Duration connectTimeout,
+                                         @Value("${p3d.terminal.silence-limit:15s}") Duration silenceLimit) {
+        var manager = new PrinterReactorManager(directory, aggregates, roster, policy,
                 threads, Schedulers.parallel());
+        manager.setTerminalSettings(new TerminalSettings(connectTimeout, silenceLimit));
+        return manager;
     }
 
     /** The only way into this module from the web - see {@link PrinterControlService}. */

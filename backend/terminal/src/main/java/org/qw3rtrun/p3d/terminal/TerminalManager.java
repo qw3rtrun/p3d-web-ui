@@ -1,10 +1,12 @@
 package org.qw3rtrun.p3d.terminal;
 
+import io.netty.channel.ChannelOption;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import org.qw3rtrun.p3d.api.model.ConnectionDetails;
 import reactor.core.publisher.Mono;
 import reactor.netty.Connection;
+import reactor.core.scheduler.Schedulers;
 import reactor.netty.tcp.TcpClient;
 
 import java.time.Duration;
@@ -23,10 +25,25 @@ public class TerminalManager {
 
     private final TcpClient client;
 
+    private final TerminalSettings settings;
+
     public TerminalManager(@NonNull ConnectionDetails connectionDetails) {
+        this(connectionDetails, TerminalSettings.standard());
+    }
+
+    /**
+     * {@code SO_KEEPALIVE} is on, but it is the operating system's backstop and not the detector:
+     * its first probe waits for the OS idle time (two hours by default on Linux and Windows). The
+     * detector is {@link HostTerminal}'s silence watchdog.
+     */
+    public TerminalManager(@NonNull ConnectionDetails connectionDetails, @NonNull TerminalSettings settings) {
+        this.settings = settings;
         this.client = TcpClient.create()
                 .host(connectionDetails.host())
                 .port(connectionDetails.port())
+                .option(ChannelOption.SO_KEEPALIVE, true)
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS,
+                        (int) Math.min(Integer.MAX_VALUE, settings.connectTimeout().toMillis()))
                 .doOnConnect(cfg -> System.out.println("TCPClient doOnConnect " + cfg))
                 .doOnConnected(cfg -> System.out.println("TCPClient doOnConnected " + cfg))
                 .doOnDisconnected(cfg -> System.out.println("TCPClient doOnDisconnected " + cfg))
@@ -48,7 +65,8 @@ public class TerminalManager {
                                 .sendByteArray(p).then(),
                         // The terminal cancels its two halves; only the thing that opened the
                         // connection can close it, and that is here.
-                        closeAfterFlush(conn)
+                        closeAfterFlush(conn),
+                        settings.silenceLimit(), Schedulers.parallel()
                 ));
     }
 

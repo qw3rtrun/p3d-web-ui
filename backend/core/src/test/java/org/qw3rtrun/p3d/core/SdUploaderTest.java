@@ -611,13 +611,14 @@ class SdUploaderTest {
     }
 
     /**
-     * A machine a job holds - assigned to it, feeding it, or paused mid-feed - is refused. The
-     * firmware may look idle between two blocks of a host-fed print, so neither the connection state
-     * nor the card says so; the queue is the only thing that knows. A job that has finished holds
-     * nothing.
+     * A machine a job holds with nothing feeding it - assigned and about to start, or paused
+     * mid-print - is refused, and only the queue knows either. A {@code RUNNING} row is not asked
+     * about here (#227): while its feed is live the aggregate refuses through {@code busyWith()} -
+     * see {@link #aMachineFeedingAJobIsRefusedAnUploadByTheAggregate} - and a running row with no
+     * live feed holds no wire. A job that has finished holds nothing.
      */
     @ParameterizedTest
-    @CsvSource({"ASSIGNED, true", "RUNNING, true", "PAUSED, true", "COMPLETED, false", "CANCELLED, false"})
+    @CsvSource({"ASSIGNED, true", "RUNNING, false", "PAUSED, true", "COMPLETED, false", "CANCELLED, false"})
     void aMachineHeldByAJobIsRefusedAnUpload(JobState state, boolean refused) {
         var id = UUID.randomUUID();
         var reactor = new StubReactor(id, CAPABLE);
@@ -648,6 +649,28 @@ class SdUploaderTest {
         if (refused) {
             assertEquals(List.of(), reactor.announced, "a refusal is not a transfer and announces none");
         }
+    }
+
+    /** A live host feed is the aggregate's to know, so the queue is never asked (#227). */
+    @Test
+    void aMachineFeedingAJobIsRefusedAnUploadByTheAggregate() {
+        var id = UUID.randomUUID();
+        var printer = new PrinterState(id, new MachineProfile(Map.of(), CAPABLE, LocalDateTime.now()));
+        var jobId = UUID.randomUUID();
+        printer.onHostFeed(new HostFeed.Begin(jobId, "part.gcode"));
+        var reactor = new StubReactor(printer);
+
+        StepVerifier.create(uploaderFor(id, reactor, storeThatMustNotBeAsked(), DEFAULT_MAX)
+                        .start(reactor, id, UUID.randomUUID(), false, false, false))
+                .assertNext(outcome -> {
+                    var refused = refusalOf(outcome);
+                    assertEquals(ControlOutcome.Refusal.WRONG_STATE, refused.refusal());
+                    assertTrue(refused.reason().contains(jobId.toString()),
+                            "the refusal names the job: " + refused.reason());
+                })
+                .verifyComplete();
+
+        assertEquals(List.of(), reactor.written, "nothing may reach the wire");
     }
 
     /**

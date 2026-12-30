@@ -6,6 +6,7 @@ import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.files.Preheat;
 import org.qw3rtrun.p3d.api.jobs.Job;
+import org.qw3rtrun.p3d.api.jobs.JobState;
 import org.qw3rtrun.p3d.api.msg.SdUploadProgressed;
 import org.qw3rtrun.p3d.api.msg.SdUploadState;
 import org.qw3rtrun.p3d.g.code.core.GEncoder;
@@ -388,10 +389,17 @@ public class SdUploader {
         return wanted;
     }
 
-    /** Why a job holds this machine, or null - an assigned, running or paused job is feeding it or about to. */
+    /**
+     * Why a job holds this machine while nothing is feeding it, or null - an {@code ASSIGNED} job
+     * about to start, or a {@code PAUSED} one sitting positioned over its part. Only the queue knows
+     * either. A {@code RUNNING} job is deliberately not asked about here (#227): while its feed is
+     * live the aggregate knows it and {@code busyWith()} has already refused, and one question must
+     * not have two spellings. A {@code RUNNING} row with no live feed is a feed that has just ended
+     * or not quite begun, and holds no wire.
+     */
     private String heldBy(UUID machineId) {
         for (var job : jobsOf.apply(machineId)) {
-            if (job.state().holdsAMachine()) {
+            if (job.state() == JobState.ASSIGNED || job.state() == JobState.PAUSED) {
                 return "job " + job.id() + " (" + job.fileName() + ") holds it as " + job.state();
             }
         }

@@ -19,6 +19,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 import reactor.core.Disposable;
+import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Sinks;
 
@@ -239,17 +240,22 @@ public class JobFeeder {
 
         log.info("job {} is feeding {} ({} bytes) from block {} to {}", event.jobId(), file.name(),
                 file.sizeBytes(), skip, event.machineId());
-        var subscription = reactor.feed(lines).subscribe(
+        // recorded before anything can end it (#222): feed() refuses an unlinked machine with an
+        // immediate error, so finished() can run inside subscribe() and has to find this to remove.
+        // A swap disposed by then disposes whatever is installed into it afterwards.
+        var subscription = Disposables.swap();
+        var watchingTheLink = Disposables.swap();
+        var watchingForAbandonment = Disposables.swap();
+        feeding.put(event.jobId(), new Feed(event.jobId(), event.machineId(), stop, sent,
+                cancelled, subscription, watchingTheLink, watchingForAbandonment, progress));
+
+        subscription.update(reactor.feed(lines).subscribe(
                 nothing -> {
                 },
                 error -> finished(event, sent.get(), cancelled.get(), error),
-                () -> finished(event, sent.get(), cancelled.get(), null));
-
-        var watchingTheLink = watchTheLink(event, reactor, cancelled);
-        var watchingForAbandonment = watchForAbandonedBlocks(event, reactor, cancelled);
-
-        feeding.put(event.jobId(), new Feed(event.jobId(), event.machineId(), stop, sent,
-                cancelled, subscription, watchingTheLink, watchingForAbandonment, progress));
+                () -> finished(event, sent.get(), cancelled.get(), null)));
+        watchingTheLink.update(watchTheLink(event, reactor, cancelled));
+        watchingForAbandonment.update(watchForAbandonedBlocks(event, reactor, cancelled));
     }
 
     /**

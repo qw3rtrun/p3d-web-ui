@@ -15,7 +15,9 @@ import org.qw3rtrun.p3d.api.jobs.JobState;
 import org.qw3rtrun.p3d.api.jobs.JobStateChanged;
 import org.qw3rtrun.p3d.api.model.ConnectionDetails;
 import org.qw3rtrun.p3d.api.msg.BlocksAbandoned;
+import org.qw3rtrun.p3d.api.msg.EventMessage;
 import org.reactivestreams.Publisher;
+import org.qw3rtrun.p3d.terminal.GSender;
 import org.qw3rtrun.p3d.terminal.TerminalManager;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -29,6 +31,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -58,6 +61,12 @@ class JobFeederTest {
 
     private final PrinterState printer = new PrinterState(machineId);
 
+    /** Set to make the transport refuse a feed the moment it is asked, as a reactor with no link does. */
+    private RuntimeException feedRefusedWith;
+
+    /** Subscribers of {@code updates()} still attached - what a feed's two watchers hold open. */
+    private final AtomicInteger watching = new AtomicInteger();
+
     private final PrinterReactor reactor = new PrinterReactor(
             new TerminalManager(new ConnectionDetails("localhost", 8099)), printer,
             event -> {
@@ -68,9 +77,28 @@ class JobFeederTest {
         // feed is "under way" for exactly as long as the file has more to give.
         @Override
         public Mono<Void> feed(Publisher<String> blocks) {
+            if (feedRefusedWith != null) {
+                return Mono.error(feedRefusedWith);
+            }
             return Flux.from(blocks).doOnNext(onTheWire::add).then();
         }
+
+        @Override
+        public Flux<EventMessage> updates() {
+            return super.updates()
+                    .doOnSubscribe(subscription -> watching.incrementAndGet())
+                    .doFinally(signal -> watching.decrementAndGet());
+        }
     };
+
+    // a running job's machine is linked; an OFFLINE fixture would hand the link watcher a snapshot
+    // saying the link is gone, which only went unnoticed while the feed was registered after it.
+    {
+        printer.onOnline(new GSender(this::nothingToTheWire));
+    }
+
+    private void nothingToTheWire(String handshake) {
+    }
 
     private final PrinterReactorManager reactors =
             new PrinterReactorManager(new PrinterDirectory(), uuid -> printer, event -> {
@@ -220,6 +248,30 @@ class JobFeederTest {
         assertEquals(3L, failed.getFirst().progress().blocksSent(),
                 "all three blocks were sent - the window dropping them afterwards does not unsend"
                         + " them, and nothing here can say how many the machine actually ran");
+    }
+
+    /**
+     * A feed the transport refuses at once fails the job once and leaves nothing running - issue
+     * #222. {@code PrinterReactor.feed} answers {@code Mono.error} synchronously when the machine has
+     * no link, so {@code finished} runs inside {@code subscribe}. The feed used to be recorded only
+     * after that, so {@code finished} found nothing to remove and the feed was then stored for good:
+     * the timer reported progress on a failed job every second and both watchers stayed subscribed.
+     */
+    @Test
+    void aFeedRefusedAtOnceFailsTheJobOnceAndLeavesNothingBehind() {
+        feedRefusedWith = new IllegalStateException(
+                "printer " + machineId + " is not connected, so nothing can be fed to it");
+
+        feeder.onJobStarted(started());
+        feeder.reportProgress();
+
+        assertEquals(1, publishedOf(JobFeedFailed.class).size(), "published " + published);
+        assertEquals(List.of(), publishedOf(JobFeedCompleted.class), "published " + published);
+        assertEquals(List.of(), publishedOf(JobProgressed.class),
+                "a failed job is no longer being fed, so the timer has nothing to report on it;"
+                        + " published " + published);
+        assertEquals(0, watching.get(),
+                "both watchers belong to the feed that was refused, so neither may outlive it");
     }
 
     // ------------------------------------------------------------------ the collaborators

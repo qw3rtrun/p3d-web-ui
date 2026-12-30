@@ -55,6 +55,7 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -490,9 +491,12 @@ public class HostTerminal {
     /** The timer fired, on the timer's thread: close the socket and end the bus with why. */
     private Flux<String> linkLost() {
         log.warn("IN: nothing from the printer for {}; closing the link as lost", silenceLimit);
-        // Off the timer's thread: closeAfterFlush may wait up to its CLOSE_BUDGET for the event loop.
-        Schedulers.boundedElastic().schedule(disposeConnection);
-        return Flux.error(new LinkSilent(silenceLimit));
+        var lost = new LinkSilent(silenceLimit);
+        // The outbound fails first and the socket closes second: a close first completes
+        // reactor-netty's send, and a caller zipping both halves reads that as the peer hanging up.
+        // Off the timer's thread, because closeAfterFlush may wait its CLOSE_BUDGET.
+        outSide.fail(lost, () -> Schedulers.boundedElastic().schedule(disposeConnection));
+        return Flux.error(lost);
     }
 
     /**
@@ -1096,6 +1100,12 @@ public class HostTerminal {
         Publisher<String> gcode;
         Subscription subscription;
         Subscriber<? super byte[]> subscriber;
+
+        /** A failure the transport decided itself - the silence watchdog's - parked so the drain loop
+         * signals it: an {@code onError} from the timer's thread could overlap an {@code onNext}. */
+        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+        private volatile Runnable afterFailure = () -> {
+        };
         private final Requested subscriptionRequested = new Requested();
         private final Requested requestedFromGCode = new Requested();
         /**
@@ -1338,6 +1348,10 @@ public class HostTerminal {
             }
             int missed = 1;
             for (; ; ) {
+                Throwable failed = failure.getAndSet(null);
+                if (failed != null) {
+                    failNow(failed);
+                }
                 if (!terminated.get()) {
                     applyWindowEvents();
                     write();
@@ -1355,6 +1369,26 @@ public class HostTerminal {
                     return;
                 }
             }
+        }
+
+        /** Ends the outbound with {@code cause}, then runs {@code after} - in that order, from the
+         * drain loop. */
+        void fail(Throwable cause, Runnable after) {
+            afterFailure = after;
+            failure.compareAndSet(null, cause);
+            processRequest();
+        }
+
+        private void failNow(Throwable cause) {
+            if (terminated.compareAndSet(false, true)) {
+                if (subscription != null) {
+                    subscription.cancel();
+                }
+                if (subscriber != null) {
+                    subscriber.onError(cause);
+                }
+            }
+            afterFailure.run();
         }
 
         /**

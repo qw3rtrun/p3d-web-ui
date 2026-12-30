@@ -489,9 +489,15 @@ turns it off). Four things a caller depends on:
   decoder claims is the printer talking. It is `Flux.timeout` on the raw inbound, each timer
   `supervised.asMono().then(Mono.delay(limit))`, so there is no hand-written subscriber and no timer
   at all until the arm.
-- **On firing, the socket is closed and `messageFlux()` errors with `LinkSilent`.** The close runs
-  on `boundedElastic`, because `closeAfterFlush` may wait its `CLOSE_BUDGET` and the timer's thread
-  is a non-blocking one. Cancelling a reactor-netty receive does not close the channel, so without
+- **On firing, both halves end with `LinkSilent` and then the socket is closed - in that order.**
+  The outbound's error is parked for `CommandProcessor`'s drain loop (`fail`), because an `onError`
+  from the timer's thread could overlap an `onNext` there (rule 1.3), and the drain loop schedules
+  the close only after signalling it. Measured in `:app` with the close first: it completed
+  reactor-netty's send, `PrinterReactor`'s `Mono.zip` of the two halves completed empty ahead of the
+  bus error, and the drop was announced as "the machine closed the connection".
+  `aSupervisedLinkThatFallsSilentIsClosedAfterTheLimit` pins the order. The close runs on
+  `boundedElastic`, because `closeAfterFlush` may wait its `CLOSE_BUDGET` and the timer's thread is
+  a non-blocking one. Cancelling a reactor-netty receive does not close the channel, so without
   the close a session whose redial kept failing would hold the dead socket until the process ended.
   `PrinterReactor`'s retry chain then sees an ordinary dropped link: `CONNECTING`, backoff, redial.
 - **A stop takes its timer with it.** `stop()` cancels the inbound, which cancels the timeout

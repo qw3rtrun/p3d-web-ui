@@ -11,8 +11,10 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -37,6 +39,11 @@ class HostTerminalSilenceTest {
 
     private final CountDownLatch closed = new CountDownLatch(1);
 
+    /** What the outbound half ended with, and whether it had ended by the time the socket closed. */
+    private final AtomicReference<Throwable> outboundError = new AtomicReference<>();
+
+    private final AtomicReference<Throwable> outboundErrorAtClose = new AtomicReference<>();
+
     private HostTerminal terminal;
 
     @AfterEach
@@ -46,10 +53,12 @@ class HostTerminalSilenceTest {
 
     private HostTerminal started(Duration limit) {
         terminal = new HostTerminal(wire::asFlux, out -> Flux.from(out).then(), () -> {
+            outboundErrorAtClose.set(outboundError.get());
             closes.incrementAndGet();
             closed.countDown();
         }, limit, clock);
-        terminal.start(Flux.never()).subscribe();
+        terminal.start(Flux.never()).subscribe(ignored -> {
+        }, outboundError::set);
         return terminal;
     }
 
@@ -80,7 +89,11 @@ class HostTerminalSilenceTest {
                 .verify(TIMEOUT);
 
         assertTrue(closed.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS),
-                "the socket must be closed too, or the redial has nothing to replace");
+                "the socket must be closed too, or a session whose redial keeps failing holds it for ever");
+        // Closing first completes reactor-netty's send, and PrinterReactor's zip of the two halves
+        // then reads the drop as the peer hanging up - measured in :app before this ordering.
+        assertInstanceOf(HostTerminal.LinkSilent.class, outboundErrorAtClose.get(),
+                "the outbound must end with the same error, before the socket closes");
     }
 
     /** Every chunk restarts the clock, and the limit is counted from the last one. */

@@ -1,6 +1,13 @@
 package org.qw3rtrun.p3d.core;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.qw3rtrun.p3d.api.control.ControlOutcome;
+import org.qw3rtrun.p3d.api.control.ControlOutcome.Refusal;
+import org.qw3rtrun.p3d.api.msg.BlockAcknowledged;
+import org.qw3rtrun.p3d.g.marlin.command.PIDAutotune;
+import org.qw3rtrun.p3d.g.protocol.GRq;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.jobs.Job;
@@ -24,6 +31,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
@@ -35,7 +43,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.qw3rtrun.p3d.core.OutcomeAssertions.assertAccepted;
+import static org.qw3rtrun.p3d.core.OutcomeAssertions.assertRefused;
 
 /**
  * What ends a feed, and what the farm is told when it ends - the half of plan item C3 that decides
@@ -272,6 +283,144 @@ class JobFeederTest {
                         + " published " + published);
         assertEquals(0, watching.get(),
                 "both watchers belong to the feed that was refused, so neither may outlive it");
+    }
+
+    // ------------------------------------------------------------------ a live feed makes the machine busy (#227)
+
+    /** What the aggregate answers an autotune with, through the same route an endpoint uses. */
+    private ControlOutcome autotune() {
+        return reactor.handle(List.<GRq<?>>of(new PIDAutotune(0, 3, new BigDecimal("200"), null, false)))
+                .block();
+    }
+
+    /**
+     * Issue #227: a host-streamed print was not among the things {@code busyWith()} knew, so an
+     * {@code M303} - which holds the send window for minutes - started mid-print. The firmware says
+     * {@code busy:} rarely while a print streams, so nothing else refused it.
+     */
+    @Test
+    void anAutotuneIsRefusedWhileAJobIsFeedingAndAllowedOnceItEnds() {
+        printer.onEvent(new BlockAcknowledged(1, 0));
+        feeder.onJobStarted(started());
+        theFileSays("G21\nG90\n");
+
+        var refused = assertRefused(Refusal.WRONG_STATE, autotune());
+        assertTrue(refused.reason().contains(jobId.toString()),
+                "the operator is told which job holds the machine: " + refused.reason());
+
+        file.tryEmitComplete();
+
+        assertNull(printer.busyWith(), "the feed ended, so nothing holds the machine any more");
+        assertAccepted(autotune());
+    }
+
+    private JobStateChanged stoppedAs(JobState to) {
+        return new JobStateChanged(jobId, fileId, JobState.RUNNING, to, machineId, null,
+                LocalDateTime.now());
+    }
+
+    @Test
+    void aLiveFeedNamesItsJobAsWhatTheMachineIsBusyWith() {
+        printer.onEvent(new BlockAcknowledged(1, 0));
+        feeder.onJobStarted(started());
+
+        var busy = printer.busyWith();
+        assertTrue(busy != null && busy.contains(jobId.toString()), "busy with " + busy);
+    }
+
+    @Test
+    void aFeedRefusedAtOnceLeavesTheMachineNotBusy() {
+        printer.onEvent(new BlockAcknowledged(1, 0));
+        feedRefusedWith = new IllegalStateException("not connected");
+
+        feeder.onJobStarted(started());
+
+        assertNull(printer.busyWith(), "the refused feed must not hold the machine (#222's path)");
+    }
+
+    @Test
+    void aFeedFailedByTheTransportLeavesTheMachineNotBusy() {
+        printer.onEvent(new BlockAcknowledged(1, 0));
+        feeder.onJobStarted(started());
+        theFileSays("G21\n");
+
+        file.tryEmitError(new IllegalStateException("the file store went away"));
+
+        assertEquals(1, publishedOf(JobFeedFailed.class).size(), "published " + published);
+        assertNull(printer.busyWith());
+    }
+
+    @Test
+    void aFeedWhoseBlocksWereAbandonedLeavesTheMachineNotBusy() {
+        printer.onEvent(new BlockAcknowledged(1, 0));
+        feeder.onJobStarted(started());
+        theFileSays("G21\n");
+
+        printer.onEvent(new BlocksAbandoned(15, 1));
+
+        assertEquals(1, publishedOf(JobFeedFailed.class).size(), "published " + published);
+        assertNull(printer.busyWith());
+    }
+
+    @Test
+    void aFeedWhoseLinkDroppedLeavesTheMachineNotBusy() {
+        printer.onEvent(new BlockAcknowledged(1, 0));
+        feeder.onJobStarted(started());
+        theFileSays("G21\n");
+
+        printer.onOffline("the socket closed");
+
+        assertEquals(1, publishedOf(JobFeedFailed.class).size(), "published " + published);
+        assertNull(printer.busyWith());
+    }
+
+    /** Pause, cancel and a failure decided elsewhere all reach the feed through {@code onJobStopped}. */
+    @ParameterizedTest
+    @EnumSource(value = JobState.class, names = {"PAUSED", "CANCELLED", "FAILED"})
+    void aFeedStoppedByTheQueueLeavesTheMachineNotBusy(JobState to) {
+        printer.onEvent(new BlockAcknowledged(1, 0));
+        feeder.onJobStarted(started());
+        theFileSays("G21\n");
+
+        feeder.onJobStopped(stoppedAs(to));
+
+        assertNull(printer.busyWith(), "stopped as " + to);
+    }
+
+    /** The cool-down a cancel sends is the feeder's own interjection and must not be refused by its gate. */
+    @Test
+    void theCoolDownAfterACancelStillReachesTheMachine() {
+        var interjected = new ArrayList<List<String>>();
+        var coolingReactor = new PrinterReactor(
+                new TerminalManager(new ConnectionDetails("localhost", 8099)), printer, event -> {
+                }, ConnectionPolicy.standard(), Schedulers.immediate(), Schedulers.immediate()) {
+            @Override
+            public Mono<Void> feed(Publisher<String> blocks) {
+                return Flux.from(blocks).doOnNext(onTheWire::add).then();
+            }
+
+            @Override
+            public void interject(List<String> blocks) {
+                interjected.add(blocks);
+            }
+        };
+        var coolingManager = new PrinterReactorManager(new PrinterDirectory(), uuid -> printer, event -> {
+        }) {
+            @Override
+            public PrinterReactor runtimeOf(UUID uuid) {
+                return machineId.equals(uuid) ? coolingReactor : null;
+            }
+        };
+        var cooling = new JobFeeder(coolingManager, new OneFile(), new NoQueue(), published::add);
+        printer.onEvent(new BlockAcknowledged(1, 0));
+        cooling.onJobStarted(started());
+        theFileSays("G21\nG90\n");
+
+        cooling.onJobStopped(stoppedAs(JobState.CANCELLED));
+
+        assertEquals(List.of("G21", "G90"), onTheWire, "the feed's own blocks went out");
+        assertEquals(1, interjected.size(), "the cool-down went out: " + interjected);
+        assertTrue(interjected.getFirst().contains("M104 S0"), "cool-down " + interjected);
     }
 
     // ------------------------------------------------------------------ the collaborators

@@ -56,6 +56,16 @@ import java.util.concurrent.atomic.AtomicReference;
  * feed's {@link #watchTheLink} can no longer be handed a previous feed's stale
  * {@link BlocksAbandoned} as if it had just happened.
  *
+ * <h3>The machine's aggregate is told a feed is live (#227)</h3>
+ * {@link HostFeed.Begin} goes to the reactor the moment a feed is recorded and {@link HostFeed.End}
+ * from the only two places one is removed, {@link #stop} and {@link #finished} - so completion,
+ * an immediate refusal (#222), a transport failure, abandoned blocks, a dropped link and every
+ * stop the queue decides (pause, cancel, fail) all clear it. That is what makes
+ * {@code PrinterState.busyWith()} answer "a job is printing on it", which refuses {@code G29},
+ * {@code M303}, a card write, homing and jogs mid-print. This feeder's own blocks and its
+ * {@link #coolDown} go out through {@code feed}/{@code interject}, past that gate. A machine
+ * deleted mid-feed takes its aggregate with it, so there is nothing left to clear.
+ *
  * <h3>Every way a feed ends takes one exact reading, and who announces it differs (#62, #102)</h3>
  * {@link #reading} is the only place {@code blocksSent}/{@code inFlight} are read, by the progress
  * timer, by {@link #stop} and by {@link #finished} - and only the timer's is approximate. Before
@@ -117,8 +127,9 @@ public class JobFeeder {
      * @param sent      how many blocks have gone out, for the event at the end
      * @param cancelled set when the stop was deliberate, so a stopped feed is not reported as a
      *                  finished one
+     * @param reactor   the runtime told this feed began, so the same aggregate is told it ended
      */
-    private record Feed(UUID jobId, UUID machineId, Sinks.Empty<Void> stop, AtomicLong sent,
+    private record Feed(UUID jobId, UUID machineId, PrinterReactor reactor, Sinks.Empty<Void> stop, AtomicLong sent,
                         AtomicBoolean cancelled, Disposable subscription, Disposable watchingTheLink,
                         Disposable watchingForAbandonment, Progress progress) {
 
@@ -246,8 +257,10 @@ public class JobFeeder {
         var subscription = Disposables.swap();
         var watchingTheLink = Disposables.swap();
         var watchingForAbandonment = Disposables.swap();
-        feeding.put(event.jobId(), new Feed(event.jobId(), event.machineId(), stop, sent,
+        feeding.put(event.jobId(), new Feed(event.jobId(), event.machineId(), reactor, stop, sent,
                 cancelled, subscription, watchingTheLink, watchingForAbandonment, progress));
+        // queued ahead of the feed's own subscribe, so an immediate refusal's End lands behind it
+        reactor.hostFeed(new HostFeed.Begin(event.jobId(), file.name()));
 
         subscription.update(reactor.feed(lines).subscribe(
                 nothing -> {
@@ -340,6 +353,7 @@ public class JobFeeder {
             return null;
         }
         log.info("job {} stopped after {} blocks ({})", jobId, feed.sent().get(), to);
+        feed.reactor().hostFeed(new HostFeed.End(jobId));
         feed.cancelled().set(true);
         feed.stop().tryEmitEmpty();
         feed.watchingTheLink().dispose();
@@ -398,6 +412,7 @@ public class JobFeeder {
         var feed = feeding.remove(event.jobId());
         var reading = JobProgress.none();
         if (feed != null) {
+            feed.reactor().hostFeed(new HostFeed.End(event.jobId()));
             feed.watchingTheLink().dispose();
             feed.watchingForAbandonment().dispose();
             reading = reading(feed);

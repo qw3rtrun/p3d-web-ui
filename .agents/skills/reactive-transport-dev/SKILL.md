@@ -512,6 +512,16 @@ of which would otherwise cost a host-streamed print. `HostTerminalSilenceTest` p
 it costs nothing there: the mock has no clock and never auto-reports unless a test pushes a line,
 so nothing else in the suite ever arms it.
 
+Measured end to end on 2026-12-31: `:app:bootRun` with the production 15 s, against MarlinSim on
+`localhost:8099` behind a scratch TCP proxy that could stop forwarding with both sockets open and
+refuse new connections (a bridge that lost power). Armed 1 s after `IDLE`; last line received
+`00:04:59.829`, link closed `00:05:14.831` (15.002 s), `CONNECTING` with reason *the printer has said
+nothing for 15 s ...*, four refused redials, `OFFLINE` at `00:05:35` when `ConnectionPolicy` ran out;
+unfrozen, a Connect reached `IDLE` again. A dial to the unroutable `10.255.255.1` failed
+`ConnectTimeoutException ... after 5000 ms`. And the quiet case met by accident: the first session
+of that run found the simulator still auto-reporting from an earlier client and never answering
+`M110` - no `Cap:` lines, so nothing armed, and it sat at `ONLINE` as before this change.
+
 ### A reply reaches the subscriber whenever it subscribed, and whatever thread published it
 
 Two things a caller may rely on, and neither used to hold:

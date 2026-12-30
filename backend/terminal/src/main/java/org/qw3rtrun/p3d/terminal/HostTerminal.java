@@ -107,7 +107,9 @@ import static org.qw3rtrun.p3d.api.msg.TerminalTraffic.Direction.SENT;
  * {@code M105}, which waits behind a full planner like any block and needs a slot a wedged window
  * does not have. An operator who turns the auto-report off mid-session is dropped after the limit
  * and the redial's handshake turns it back on. The limit is chosen, not measured - see
- * {@link TerminalSettings}.
+ * {@link TerminalSettings}. Measured end to end against MarlinSim behind a proxy that stopped
+ * forwarding with both sockets open (2026-12-31): last line {@code 00:04:59.829}, link closed
+ * {@code 00:05:14.831}, then {@code CONNECTING} with this reason and the ordinary retry series.
  *
  * <p><strong>One command does not go through any of that.</strong> {@link #emergencyStop()} writes
  * {@code M112} out of band - unframed, and without waiting for room either in {@link GSendWindow}

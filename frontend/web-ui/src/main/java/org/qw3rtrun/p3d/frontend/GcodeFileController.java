@@ -59,10 +59,25 @@ public class GcodeFileController {
     // The name is a header, not a multipart form: multipart would mean the framework deciding where
     // to put the parts, a temporary file or the heap for something this size. A raw body keeps the
     // bytes under this method's control the whole way.
+    //
+    // A header value is a ByteString, so a browser refuses to send a name above U+00FF (#218):
+    // fetch throws before the request leaves. client.ts therefore percent-encodes the name as UTF-8
+    // and says so in X-File-Name-Encoding: uri. The marker, rather than decoding every name, is
+    // what keeps an older caller's literal "%41.gcode" its own name: without it the header is taken
+    // as it arrives, which is what every caller before #218 relied on.
     @PostMapping(consumes = MediaType.ALL_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    public Mono<GcodeFile> upload(@RequestHeader(value = "X-File-Name", defaultValue = "upload.gcode") String name,
-                                  @RequestBody Flux<DataBuffer> body) {
-        return Mono.from(files.store(name, body.map(DataBuffers::copyAndRelease)));
+    public Mono<ResponseEntity<GcodeFile>> upload(
+            @RequestHeader(value = "X-File-Name", defaultValue = "upload.gcode") String name,
+            @RequestHeader(value = "X-File-Name-Encoding", required = false) String encoding,
+            @RequestBody Flux<DataBuffer> body) {
+        String decoded = UploadNames.decode(name, encoding);
+        if (decoded == null) {
+            // Not stored under a name nobody chose; the body is drained and released unread.
+            return body.doOnNext(DataBufferUtils::release).then(
+                    Mono.just(ResponseEntity.badRequest().build()));
+        }
+        return Mono.from(files.store(decoded, body.map(DataBuffers::copyAndRelease)))
+                .map(ResponseEntity::ok);
     }
 
     @GetMapping(produces = MediaType.APPLICATION_JSON_VALUE)

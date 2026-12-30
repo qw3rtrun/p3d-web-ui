@@ -382,7 +382,13 @@ export const files = {
     upload: async (file: File): Promise<GcodeFile> => {
         const response = await request('/api-files', {
             method: 'POST',
-            headers: {'X-File-Name': file.name, 'Content-Type': 'application/octet-stream'},
+            // A header value cannot carry a character above U+00FF - fetch throws on `Ёлка.gcode`
+            // before anything is sent - so the name travels percent-encoded, and says so (#218).
+            headers: {
+                'X-File-Name': encodeURIComponent(file.name),
+                'X-File-Name-Encoding': 'uri',
+                'Content-Type': 'application/octet-stream',
+            },
             body: file,
         })
         return await response.json() as GcodeFile

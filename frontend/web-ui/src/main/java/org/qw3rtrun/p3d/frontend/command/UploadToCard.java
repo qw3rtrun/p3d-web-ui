@@ -13,11 +13,12 @@ import java.util.UUID;
  * into a content-addressed store, and this names the result - so the same file can reach several
  * machines without being sent again, and a failed transfer can be retried without a re-upload.
  *
+ * <p>It names no card name either: the file goes onto the card under the short name it was given
+ * when it landed (issue #214), which comes back on the event stream with the first progress report.
+ * A client that still sends the {@code name} this record used to carry is not refused - the field is
+ * ignored, like any other the record does not declare (issue #216).
+ *
  * @param fileId the file in the server's store
- * @param name   what to call it on the card. An extension is <strong>not</strong> required - the
- *               server adds one if missing, since {@code M20} lists only printable extensions and a
- *               file without one is invisible. The name actually used comes back on the event
- *               stream with the first progress report
  * @param binary whether to ask for Marlin's Binary Protocol ({@code M28 B1} and packets) rather
  *               than the ASCII {@code M28}/write-loop/{@code M29}. Omitted binds {@code false},
  *               which is the right server default: the capable path is opt-in over the wire even
@@ -44,11 +45,8 @@ import java.util.UUID;
  *               back as {@code SdUploadProgressed.preheat}, which is null when nothing was heated.
  *               {@code Boolean} for the same reason {@code binary} is
  */
-public record UploadToCard(UUID fileId, String name, Boolean binary, Boolean trim, Boolean preheat) {
+public record UploadToCard(UUID fileId, Boolean binary, Boolean trim, Boolean preheat) {
 
-    // See SdFileName: the name reaches the printer verbatim in an M28 - the longest of the commands
-    // that carry a filename, which is why its length budget is sized against M28 specifically.
-    //
     // binary, trim and preheat are boxed because a primitive one cannot be omitted from the body: Jackson 3's
     // FAIL_ON_NULL_FOR_PRIMITIVES is on by default, so `boolean` answers every body without the
     // field with "Cannot map `null` into type `boolean`" - a 400 on the request every existing
@@ -59,7 +57,6 @@ public record UploadToCard(UUID fileId, String name, Boolean binary, Boolean tri
         if (fileId == null) {
             throw new IllegalArgumentException("a file is required");
         }
-        name = SdFileName.checked(name);
         binary = binary != null && binary;
         trim = trim != null && trim;
         preheat = preheat != null && preheat;

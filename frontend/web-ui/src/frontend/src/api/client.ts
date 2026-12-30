@@ -338,9 +338,11 @@ export function printer(uuid: string) {
         // them from the stored file and does nothing at all if it named none, so this is a hint and
         // never a temperature: there is no way to say *what* to heat to from here. What it actually
         // heated comes back on SdUploadProgressed.preheat.
-        uploadToCard: (fileId: string, name: string, binary: boolean, trim: boolean,
-                       preheat: boolean) =>
-            send(at('/sd/upload'), {fileId, name, binary, trim, preheat}),
+        //
+        // No card name: the server writes the file under the short name it gave it when it landed
+        // (GcodeFile.shortName), and that is what comes back on SdUploadProgressed.file.
+        uploadToCard: (fileId: string, binary: boolean, trim: boolean, preheat: boolean) =>
+            send(at('/sd/upload'), {fileId, binary, trim, preheat}),
 
         // A stop, not a cancel: the content ends but M29 still goes out, leaving a short closed file
         // (safe to delete, not to print). Expect state: 'CANCELLED'.

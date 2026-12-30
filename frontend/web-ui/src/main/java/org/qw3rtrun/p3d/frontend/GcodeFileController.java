@@ -105,8 +105,7 @@ public class GcodeFileController {
                 .map(file -> ResponseEntity.ok()
                         .contentType(MediaType.APPLICATION_OCTET_STREAM)
                         .contentLength(file.sizeBytes())
-                        .header(HttpHeaders.CONTENT_DISPOSITION,
-                                "attachment; filename=\"" + file.name().replace("\"", "") + "\"")
+                        .header(HttpHeaders.CONTENT_DISPOSITION, UploadNames.attachment(file.name()))
                         .body(Flux.from(files.read(id)).map(BUFFERS::wrap)))
                 .defaultIfEmpty(ResponseEntity.notFound().build());
     }

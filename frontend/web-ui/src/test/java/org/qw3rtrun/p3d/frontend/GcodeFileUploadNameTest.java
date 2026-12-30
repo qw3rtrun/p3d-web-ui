@@ -7,6 +7,7 @@ import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.files.SliceInfo;
 import org.reactivestreams.Publisher;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import reactor.core.publisher.Flux;
@@ -33,19 +34,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 class GcodeFileUploadNameTest {
 
     private final List<String> storedAs = new ArrayList<>();
+    private final List<GcodeFile> held = new ArrayList<>();
 
     private final GcodeFileService files = new GcodeFileService() {
         @Override
         public Publisher<GcodeFile> store(String name, Publisher<ByteBuffer> content) {
             storedAs.add(name);
-            return Flux.from(content).then(Mono.just(new GcodeFile(UUID.randomUUID(), name, null,
-                    "a".repeat(64), 1L, 1L, LocalDateTime.of(2026, 12, 30, 12, 0),
-                    SliceInfo.unknown(), false)));
+            var file = new GcodeFile(UUID.randomUUID(), name, null, "a".repeat(64), 4L, 1L,
+                    LocalDateTime.of(2026, 12, 30, 12, 0), SliceInfo.unknown(), false);
+            held.add(file);
+            return Flux.from(content).then(Mono.just(file));
         }
 
         @Override
         public Optional<GcodeFile> fetch(UUID id) {
-            return Optional.empty();
+            return held.stream().filter(file -> file.id().equals(id)).findFirst();
         }
 
         @Override
@@ -55,7 +58,7 @@ class GcodeFileUploadNameTest {
 
         @Override
         public Publisher<ByteBuffer> read(UUID id) {
-            return Flux.empty();
+            return Flux.just(ByteBuffer.wrap("G28\n".getBytes()));
         }
 
         @Override
@@ -126,6 +129,13 @@ class GcodeFileUploadNameTest {
             "bad%zz.gcode",     // not hex
             "%FF%FE.gcode",     // bytes that are not UTF-8
             "%20%20",           // decodes to nothing anybody would pick
+            "a%0D%0AX-Evil:%201.gcode", // CR LF: would split the download's header
+            "a%00b.gcode",      // NUL
+            "tab%09.gcode",     // any C0 control
+            "del%7F.gcode",     // DEL
+            "c1%C2%85.gcode",   // a C1 control (NEL), valid UTF-8
+            "..%2F..%2Fetc.gcode", // a path separator
+            "dir%5Cfile.gcode", // the other one
     })
     void anEncodedNameThatDoesNotDecodeIsABadRequestAndStoresNothing(String header) {
         upload(header, "uri").expectStatus().isBadRequest();
@@ -136,5 +146,50 @@ class GcodeFileUploadNameTest {
     void anEncodingThisServerDoesNotKnowIsABadRequest() {
         upload("Elka.gcode", "base64").expectStatus().isBadRequest();
         assertThat(storedAs).isEmpty();
+    }
+
+    // ------------------------------------------------------------------ the name on the way back
+
+    private String dispositionOfADownload(String encodedName) {
+        upload(encodedName, "uri").expectStatus().isOk();
+        return client.get().uri("/api-files/{id}/content", held.getLast().id())
+                .exchange()
+                .expectStatus().isOk()
+                .returnResult(byte[].class)
+                .getResponseHeaders().getFirst(HttpHeaders.CONTENT_DISPOSITION);
+    }
+
+    @Test
+    void aCyrillicNameDownloadsUnderItsOwnNameAndAnAsciiStandIn() {
+        assertThat(dispositionOfADownload("%D0%81%D0%BB%D0%BA%D0%B0%2020mm.gcode")).isEqualTo(
+                "attachment; filename=\"____ 20mm.gcode\"; "
+                        + "filename*=UTF-8''%D0%81%D0%BB%D0%BA%D0%B0%2020mm.gcode");
+    }
+
+    @Test
+    void anAsciiNameDownloadsWithTheHeaderItAlwaysHad() {
+        // GcodeFileIntegrationTest pins the same spelling end to end.
+        assertThat(UploadNames.attachment("saved-as-this.gcode"))
+                .isEqualTo("attachment; filename=\"saved-as-this.gcode\"");
+    }
+
+    @Test
+    void aQuoteIsStillDroppedFromAnAsciiName() {
+        assertThat(UploadNames.attachment("say \"hi\".gcode"))
+                .isEqualTo("attachment; filename=\"say hi.gcode\"");
+    }
+
+    @Test
+    void aBackslashLeavesTheQuotedFormAndTravelsInTheEncodedOne() {
+        // Only reachable for a name stored before #218 or through another path; decode refuses it.
+        assertThat(UploadNames.attachment("a\\b.gcode"))
+                .isEqualTo("attachment; filename=\"ab.gcode\"; filename*=UTF-8''a%5Cb.gcode");
+    }
+
+    @Test
+    void aLatin1NameIsEncodedTooSinceTheQuotedFormIsAsciiOnly() {
+        assertThat(UploadNames.attachment("Würfel groß.gcode")).isEqualTo(
+                "attachment; filename=\"W_rfel gro_.gcode\"; "
+                        + "filename*=UTF-8''W%C3%BCrfel%20gro%C3%9F.gcode");
     }
 }

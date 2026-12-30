@@ -488,6 +488,7 @@ value it can carry.
 ## Testing
 
 - **`vue-tsc`** on every build - see above.
+- **Vitest** (`*.test.ts`) in `check`, as `:frontend:web-ui:testFrontend`.
 - **`EventStreamContractTest`** for anything the UI reads out of the stream by name.
 - **The pages are verified by running.** This repository's convention is that findings are proved
   with real output, and for the UI that means the assembled application, a browser or `curl`, and a
@@ -505,9 +506,9 @@ value it can carry.
   paths that resolve under `/pages/` and **have never existed**. They had been dead since the POC
   moved, and a grep for the filename made them look like live callers. **Check that a reference
   resolves before treating it as a dependency.**
-- **There is no test runner for the TypeScript.** `vue-tsc` checks types and nothing checks
-  behaviour. A component with real logic in it - unit conversion, a state machine, throttling -
-  wants Vitest before that logic grows.
+- ~~**There is no test runner for the TypeScript.**~~ **Gone.** Vitest suites sit beside the
+  sources (`*.test.ts`) and `check` runs them as `:frontend:web-ui:testFrontend` (#221), so CI
+  fails on a broken one. A component with real logic in it wants a suite there.
 - **The theme ships a lot of dead markup.** Unused dropdowns, fake notification counts and demo
   charts came with it. Leave them alone unless the task touches them; removing them wholesale is
   its own change.

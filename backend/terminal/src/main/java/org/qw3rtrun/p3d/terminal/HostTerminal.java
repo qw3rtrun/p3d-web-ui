@@ -7,6 +7,7 @@ import org.qw3rtrun.p3d.api.msg.TerminalTraffic;
 import org.qw3rtrun.p3d.g.code.core.session.GSendWindow;
 import org.qw3rtrun.p3d.g.marlin.binary.MbpRs;
 import org.qw3rtrun.p3d.g.marlin.binary.MbpRsDecoder;
+import org.qw3rtrun.p3d.g.marlin.event.BareTemperatureRs;
 import org.qw3rtrun.p3d.g.marlin.event.CapabilitiesReport;
 import org.qw3rtrun.p3d.g.marlin.event.CapabilitiesReportReader;
 import org.qw3rtrun.p3d.g.marlin.event.EndstopReport;
@@ -89,6 +90,23 @@ import static org.qw3rtrun.p3d.api.msg.TerminalTraffic.Direction.SENT;
  * <p>{@link #messageFlux()} ends only when the connection does; a firmware error is a value on it
  * (see {@link ReplaySubscriber#onNext}). {@link #stop()} cancels both halves and disposes the
  * connection, because cancelling alone does not close the socket.
+ *
+ * <p><strong>The silence watchdog (#228).</strong> A serial bridge that loses power or Wi-Fi sends
+ * no FIN and no RST, so without one the socket stays open for ever - the machine reads as linked,
+ * a job as running, and an emergency stop is written into nothing. With a {@code silenceLimit}, a
+ * timer restarts on every chunk the socket delivers; when it runs out the socket is closed and
+ * {@link #messageFlux()} ends with {@link LinkSilent}, which the layer above treats as any other
+ * dropped link. <strong>It is armed only once the link has proved it is self-clocking</strong>:
+ * {@code Cap:AUTOREPORT_TEMP:1} in this session's {@code M115} answer, and then a
+ * {@code BareTemperatureRs} actually arriving - the {@code M155 S1} heartbeat
+ * {@code PrinterState.onOnline} asks every machine for. Until then silence proves nothing: an idle
+ * firmware with no auto-report says nothing by design, and an {@code ok} is owed only when the
+ * slowest block in flight ends ({@code G4 P60000}, {@code M400} behind a long move), which nothing
+ * here bounds - so "something is in flight" was rejected as the gate, and so was a probe
+ * {@code M105}, which waits behind a full planner like any block and needs a slot a wedged window
+ * does not have. An operator who turns the auto-report off mid-session is dropped after the limit
+ * and the redial's handshake turns it back on. The limit is chosen, not measured - see
+ * {@link TerminalSettings}.
  *
  * <p><strong>One command does not go through any of that.</strong> {@link #emergencyStop()} writes
  * {@code M112} out of band - unframed, and without waiting for room either in {@link GSendWindow}
@@ -183,9 +201,48 @@ public class HostTerminal {
     public HostTerminal(Supplier<Flux<String>> inbound,
                         Function<Publisher<byte[]>, Mono<Void>> outbound,
                         Runnable disposeConnection) {
+        this(inbound, outbound, disposeConnection, null, Schedulers.parallel());
+    }
+
+    /**
+     * @param silenceLimit how long a supervised link may say nothing; null, zero or negative for no
+     *                     watchdog at all
+     * @param silenceTimer the clock the watchdog runs on - a {@code VirtualTimeScheduler} in a test
+     */
+    public HostTerminal(Supplier<Flux<String>> inbound,
+                        Function<Publisher<byte[]>, Mono<Void>> outbound,
+                        Runnable disposeConnection,
+                        Duration silenceLimit, Scheduler silenceTimer) {
         this.inbound = inbound;
         this.outbound = outbound;
         this.disposeConnection = disposeConnection;
+        this.silenceLimit = silenceLimit != null && silenceLimit.isPositive() ? silenceLimit : null;
+        this.silenceTimer = silenceTimer;
+    }
+
+    /** Null when there is no watchdog. */
+    private final Duration silenceLimit;
+
+    private final Scheduler silenceTimer;
+
+    /** Completes when the link is proved self-clocking; every silence timer waits on it first, so
+     * nothing is timed before then. Emitted once, from the netty inbound loop. */
+    private final Sinks.Empty<Void> supervised = Sinks.empty();
+
+    // Both confined to the netty inbound loop (ReplaySubscriber.onNext), so plain.
+    private boolean reportsTemperature;
+    private boolean supervising;
+
+    /**
+     * The firmware stopped talking on a link that had proved it talks every second - issue #228's
+     * half-open socket. The error {@link #messageFlux()} ends with; the connection is closed beside
+     * it, so the layer above takes the same path as a dropped socket.
+     */
+    public static final class LinkSilent extends RuntimeException {
+        LinkSilent(Duration limit) {
+            super("the printer has said nothing for " + limit.toSeconds()
+                    + " s on a link that reports every second", null, false, false);
+        }
     }
 
     /**
@@ -414,9 +471,53 @@ public class HostTerminal {
     public Mono<Void> start(Publisher<String> gcodes) {
         this.inSide = new ReplaySubscriber();
         this.outSide = new CommandProcessor(gcodes);
-        new ReplyFlux(inbound.get(), () -> binaryMode, this::reportTraffic)
+        Flux<String> wire = inbound.get();
+        if (silenceLimit != null) {
+            // Per chunk, before framing: a partial line or one no decoder claims is still the
+            // printer talking. Cancelling the receive here does not close a reactor-netty socket.
+            wire = wire.timeout(silence(), chunk -> silence(), Flux.defer(this::linkLost));
+        }
+        new ReplyFlux(wire, () -> binaryMode, this::reportTraffic)
                 .subscribe(inSide);
         return outbound.apply(outSide);
+    }
+
+    /** One silence timer: nothing until the link is supervised, then the limit. */
+    private Mono<Long> silence() {
+        return supervised.asMono().then(Mono.delay(silenceLimit, silenceTimer));
+    }
+
+    /** The timer fired, on the timer's thread: close the socket and end the bus with why. */
+    private Flux<String> linkLost() {
+        log.warn("IN: nothing from the printer for {}; closing the link as lost", silenceLimit);
+        // Off the timer's thread: closeAfterFlush may wait up to its CLOSE_BUDGET for the event loop.
+        Schedulers.boundedElastic().schedule(disposeConnection);
+        return Flux.error(new LinkSilent(silenceLimit));
+    }
+
+    /**
+     * Arms the watchdog once the link has proved it is self-clocking: {@code Cap:AUTOREPORT_TEMP:1}
+     * in this session's {@code M115} answer, and then an auto-report actually arriving. Inbound loop
+     * only.
+     */
+    private void superviseFrom(GRs<?> reply) {
+        if (silenceLimit == null || supervising) {
+            return;
+        }
+        if (reply instanceof CapabilitiesReport caps) {
+            reportsTemperature = caps.getCapabilities().stream()
+                    .anyMatch(cap -> "AUTOREPORT_TEMP".equals(cap.getCapability()) && cap.getEnabled());
+        } else if (reply instanceof BareTemperatureRs && reportsTemperature) {
+            supervising = true;
+            // One emitter, once: FAIL_NON_SERIALIZED and FAIL_TERMINATED are both unreachable.
+            Sinks.EmitResult result = supervised.tryEmitEmpty();
+            if (result.isFailure()) {
+                log.warn("IN: the silence watchdog did not arm ({})", result);
+                return;
+            }
+            log.info("IN: the printer reports on its own; {} of silence now means the link is lost",
+                    silenceLimit);
+        }
     }
 
     /** Ends the session: both halves cancelled, and the socket actually closed - the third step is
@@ -1636,6 +1737,7 @@ public class HostTerminal {
         @Override
         public void onNext(GRs<?> reply) {
             log.info("IN: onNext({})", reply);
+            superviseFrom(reply);
             MbpTransferDriver driver = binaryDriver;
             if (driver != null) {
                 // Every reply, not only the MbpRs ones: the signal that the mode really changed is

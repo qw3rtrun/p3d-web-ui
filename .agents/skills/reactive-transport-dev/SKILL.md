@@ -455,6 +455,57 @@ afterwards, while the printer carried on answering normally.
 Which errors are fatal is **not** decided here. `:gcode` keeps the machine's own words as text on
 purpose, and the host is the layer that judges them.
 
+One `onError` is the transport's own judgement rather than the socket's: `HostTerminal.LinkSilent`,
+from the silence watchdog below. It means the same thing to a caller - the link is gone - and the
+socket is closed beside it.
+
+### A link that falls silent is closed, once it has proved it talks
+
+Issue #228. A serial-TCP bridge (ESP3D and the like) that loses power or Wi-Fi sends no FIN and no
+RST, so the socket stayed open for ever: the machine read as linked, a job as running, and an
+emergency stop was written into nothing. Nothing else noticed - `ConnectionLifecycle` has only a
+busy timeout, and `SdStatusPoll`'s `M27` every 3 s is written into the dead socket without error
+and simply never answered; no layer times out an unanswered block.
+
+`TerminalManager` now dials with `SO_KEEPALIVE` and `CONNECT_TIMEOUT_MILLIS`
+(`p3d.terminal.connect-timeout`, 5 s - netty's default is 30 s per attempt). Keepalive is the OS
+backstop and not the detector: its first probe waits for the OS idle time, two hours by default.
+
+The detector is `HostTerminal`'s **silence watchdog** (`p3d.terminal.silence-limit`, 15 s; zero
+turns it off). Four things a caller depends on:
+
+- **It is armed only once the link has proved it is self-clocking**: `Cap:AUTOREPORT_TEMP:1` in
+  this session's `M115` answer *and* a `BareTemperatureRs` actually arriving after it - the
+  `M155 S1` heartbeat `PrinterState.onOnline` asks every machine for. Before that, silence proves
+  nothing and nothing is timed. Two alternatives were rejected. *"Something is in flight"*: an `ok`
+  is owed only when the slowest block ends - `G4 P60000`, `M400` behind a long move, an autotune -
+  and nothing at this layer bounds that. *A probe `M105` before dropping*: it is a block, so it
+  waits behind a full planner like any other and needs a window slot a wedged session does not
+  have; unframed, its `ok` is credit this host never spent (the emergency lane's narrowness, below,
+  is the same argument). The `Cap:` half is what keeps an `M109`'s progress lines - bare
+  temperatures from a firmware with no auto-report - from arming it and then firing when the
+  heating ends.
+- **Every chunk the socket delivers restarts the timer**, before framing: a partial line or one no
+  decoder claims is the printer talking. It is `Flux.timeout` on the raw inbound, each timer
+  `supervised.asMono().then(Mono.delay(limit))`, so there is no hand-written subscriber and no timer
+  at all until the arm.
+- **On firing, the socket is closed and `messageFlux()` errors with `LinkSilent`.** The close runs
+  on `boundedElastic`, because `closeAfterFlush` may wait its `CLOSE_BUDGET` and the timer's thread
+  is a non-blocking one. Cancelling a reactor-netty receive does not close the channel, so without
+  the close a session whose redial kept failing would hold the dead socket until the process ended.
+  `PrinterReactor`'s retry chain then sees an ordinary dropped link: `CONNECTING`, backoff, redial.
+- **A stop takes its timer with it.** `stop()` cancels the inbound, which cancels the timeout
+  operator and its pending delay - one close, the stop's own.
+
+The accepted cost: an operator who sends `M155 S0` mid-session on a supervised link is dropped after
+the limit, and the redial's handshake turns the report back on. Fifteen seconds is **chosen, not
+measured** - fifteen missed reports at 1 Hz, against Wi-Fi hiccups TCP would have ridden out, each
+of which would otherwise cost a host-streamed print. `HostTerminalSilenceTest` pins all of it on a
+`VirtualTimeScheduler`; `SilentLinkIntegrationTest` in `:app` is the end-to-end case against a
+`MockPrinter` that freezes with its socket open. The `:app` test context runs the limit at 3 s and
+it costs nothing there: the mock has no clock and never auto-reports unless a test pushes a line,
+so nothing else in the suite ever arms it.
+
 ### A reply reaches the subscriber whenever it subscribed, and whatever thread published it
 
 Two things a caller may rely on, and neither used to hold:
@@ -1188,9 +1239,9 @@ Live examples of what this skill rules out, so nobody copies them as precedent:
   `ReplyFluxMultilineTest` (#35) and `ReplyFluxCapabilitiesTest` (#144) still pass unchanged, so the
   rewrite did not disturb the accumulation stage sitting on top of it.
 - **There is no written spec for this module.** `:gcode` has `doc/specs/GCODE_spec.md` and its
-  Appendix B; the transport has this skill and nothing else. Six contracts are written down now -
+  Appendix B; the transport has this skill and nothing else. Seven contracts are written down now -
   the send window, the emergency lane that is exempt from it, what a terminal signal on
-  `messageFlux()` means, the binary transfer, what
+  `messageFlux()` means, the silence watchdog, the binary transfer, what
   closing the socket may not throw away, and the traffic observer, all
   under *The contracts callers depend on* above - and anything else callers come to rely on goes in
   the same place, in the change that establishes it.

@@ -20,7 +20,8 @@ import PreviousSession from './PreviousSession.vue'
  * Whether a card is actually in the reader is a different question nothing asks directly, so this
  * mounts one (`M21`) and reads the answer: `SdCardOk` means yes, silence means no (the failure text
  * is unmatched, since the simulator always has a card and has never produced one) - a timeout is the
- * honest version of a question the protocol cannot answer directly.
+ * honest version of a question the protocol cannot answer directly. A refused `M21` or `M20` is not
+ * silence: the server answers 404/409/400 with a reason, which is shown, and nothing is waited for.
  *
  * Two stores, two kinds of "empty": a null listing is a listing that never arrived (an interrupted
  * one produces nothing, not a short list), distinct from an empty array, which is a card with
@@ -102,6 +103,8 @@ const ANSWER_MS = 4000
 type Card = 'unknown' | 'mounted' | 'absent'
 
 const card = ref<Card>('unknown')
+// An `M21` is out and unanswered; a refused one leaves `card` 'unknown' without anything being asked.
+const asking = ref(false)
 
 // The card's contents, or null for "no answer" - see the class doc above.
 const listed = ref<SdFile[] | null>(null)
@@ -312,10 +315,19 @@ async function guarded(work: () => Promise<unknown>) {
 
 // The timeout is the mechanism, not a safety net: no reply means no card (see the class doc above).
 function mount() {
+    const before = card.value
     card.value = 'unknown'
+    asking.value = true
     void guarded(async () => {
-        await api.mountCard()
+        try {
+            await api.mountCard()
+        } catch (error) {
+            card.value = before
+            asking.value = false
+            throw error
+        }
         window.setTimeout(() => {
+            asking.value = false
             if (card.value === 'unknown') {
                 card.value = 'absent'
             }
@@ -328,7 +340,12 @@ function mount() {
 function refresh() {
     waitingForList.value = true
     void guarded(async () => {
-        await api.listFiles()
+        try {
+            await api.listFiles()
+        } catch (error) {
+            waitingForList.value = false
+            throw error
+        }
         window.setTimeout(() => {
             if (waitingForList.value) {
                 waitingForList.value = false
@@ -510,7 +527,8 @@ onUnmounted(() => {
           SD card
           <span v-if="card === 'mounted'" class="badge bg-success ms-2">mounted</span>
           <span v-else-if="card === 'absent'" class="badge bg-secondary ms-2">not mounted</span>
-          <span v-else class="badge bg-light text-dark ms-2">asking…</span>
+          <span v-else-if="asking" class="badge bg-light text-dark ms-2">asking…</span>
+          <span v-else class="badge bg-light text-dark ms-2">not known</span>
         </h4>
         <p class="card-subtitle mb-0">Files the machine can print on its own.</p>
       </div>

@@ -18,6 +18,9 @@ import type {EventMessage} from './types'
  * server before either half existed, including the rule that a whole number travels as `5` and not
  * `5.0` (`Z5.0` is what the second one would reach Marlin as). Everything else on `printer(uuid)`
  * is a plain `send` whose body is its argument; this one has a body worth pinning.
+ *
+ * A command's refusal (#226) is the last: 404/409/400 carry `{machineId, refusal, reason}`, and the
+ * `reason` is what a component's alert shows.
  */
 
 class MockEventSource {
@@ -189,5 +192,22 @@ describe('printer(uuid).connection()', () => {
         await api.connection()
 
         expect(fetchMock).toHaveBeenCalledTimes(2)
+    })
+})
+
+describe('a refused command', () => {
+    it('rejects with RequestFailed carrying the status and the reason', async () => {
+        const reason = 'printer-1 has no hotend 3'
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(
+            JSON.stringify({machineId: 'printer-1', refusal: 'MALFORMED', reason}),
+            {status: 400, headers: {'Content-Type': 'application/json'}})))
+        vi.stubGlobal('document', {cookie: 'XSRF-TOKEN=tok'})
+
+        const {printer, RequestFailed} = await import('./client')
+
+        const refusal = await printer('printer-1').setHotendTarget(3, 200).catch((error: unknown) => error)
+
+        expect(refusal).toBeInstanceOf(RequestFailed)
+        expect(refusal).toMatchObject({status: 400, message: reason})
     })
 })

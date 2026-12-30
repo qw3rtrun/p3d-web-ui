@@ -386,6 +386,22 @@ public final class MockPrinter implements AutoCloseable {
                 true, true, true, true, true);
     }
 
+    /**
+     * A firmware with a probe and automatic bed leveling: {@code Cap:Z_PROBE:1} and
+     * {@code Cap:AUTOLEVEL:1}, which together are {@code MachineProfile.hasAutoBedLeveling()} - so a
+     * {@code G29} is decided by the machine's state rather than refused for the capability (#227).
+     *
+     * <p><strong>UNMEASURED</strong>: there is no probe in this repository and the simulator reports
+     * neither line, so it answers {@code G29} with {@code echo:Unknown command} ({@code BedLevelingProbe})
+     * and this profile does the same. Assert on {@code G29} reaching the wire, never on a mesh coming back.
+     */
+    public static Profile withAutoBedLeveling() {
+        var caps = new LinkedHashMap<>(simCapabilities(true));
+        caps.put("Z_PROBE", true);
+        caps.put("AUTOLEVEL", true);
+        return new Profile("marlin-abl", MARLIN_SIM_M115, caps, true, true, true, true, true);
+    }
+
     // ------------------------------------------------------------------ state
 
     private final Profile profile;

@@ -103,8 +103,9 @@ import java.util.function.Consumer;
  * on the {@code boundedElastic} worker serving a {@code PUT}, so this paragraph was half true and
  * nothing said which half). So {@link #spec} and {@link #g} are plain fields, and
  * {@code connect()}'s "is an attempt already in flight" is serialised rather than merely visible.
- * Three things are still read off another thread and each is published behind one {@code volatile}
- * reference, never read-modify-written: {@link #blocksInFlight} (a progress poll),
+ * Four things are still read off another thread and each is published behind one {@code volatile}
+ * reference, never read-modify-written off this thread: {@link #blocksInFlight} (a progress poll),
+ * {@code hostFeed} (the job this host is streaming, read by {@link #busyWith()} - #227),
  * {@link ConnectionLifecycle}'s transition fields ({@code PrinterReactor.linked()} and
  * {@code busyWith()}), and the one immutable value apiece in the six controls that
  * {@link #snapshot()} reads, which a subscriber attaching does on its own thread -
@@ -192,6 +193,12 @@ public class PrinterState implements PrinterAggregate {
     // see on(CapabilitiesReport)'s javadoc (#154).
     private boolean handshakeTailStarted;
 
+    // the job this host is streaming here, or null (#227). Written only by onHostFeed on this
+    // machine's thread; volatile because busyWith() is read off it, like the controls' values.
+    // Deliberately not reset by onOnline: a link drop ends the feed through JobFeeder's own
+    // watcher, which sends the End, and the feeder is the one owner of when a feed is live.
+    private volatile HostFeed.Begin hostFeed;
+
     private final ConnectionLifecycle connection;
 
     // confined to this machine's aggregate thread: PrinterReactor.declared queues the edit there
@@ -276,13 +283,21 @@ public class PrinterState implements PrinterAggregate {
      * single block of ({@code ONLINE}), where a transfer could hold the wire without ever reaching
      * it.
      *
-     * <p>Asked by two callers for the same reason and deliberately not two questions:
-     * {@code SdUploader} in front of a card write, and {@link #handle(PIDAutotune)} in front of a run
-     * that blocks the send window for 59 s at three cycles and minutes per cycle on real hardware.
+     * <p>A job this host is streaming comes first (#227): the firmware rarely says {@code busy:}
+     * while a print streams, so without it a {@code G29} or an {@code M303} could start mid-print.
+     *
+     * <p>Asked for the same reason by three callers and deliberately not three questions:
+     * {@code SdUploader} in front of a card write, {@link #handle(PIDAutotune)} in front of a run
+     * that blocks the send window for 59 s at three cycles and minutes per cycle on real hardware,
+     * and {@link #handle(BedLeveling)}.
      * Volatile reads throughout, so {@code PrinterReactor.busyWith()} can answer it from the caller's
      * thread.
      */
     public String busyWith() {
+        var printing = hostPrint();
+        if (printing != null) {
+            return printing;
+        }
         if (isSdPrinting()) {
             return "it is printing from its card";
         }
@@ -294,6 +309,47 @@ public class PrinterState implements PrinterAggregate {
             return "it has not acknowledged anything this session yet";
         }
         return null;
+    }
+
+    /** Why this machine is printing a job from this host, or null when no feed is live. */
+    private String hostPrint() {
+        var feed = hostFeed;
+        return feed == null ? null
+                : "job " + feed.jobId() + " (" + feed.fileName() + ") is printing on it from this host";
+    }
+
+    /** What {@link JobFeeder} says about a feed - see {@link HostFeed}. Always accepted. */
+    public ControlOutcome onHostFeed(HostFeed change) {
+        return switch (change) {
+            case HostFeed.Begin c -> handle(c);
+            case HostFeed.End c -> handle(c);
+        };
+    }
+
+    public ControlOutcome handle(HostFeed.Begin begin) {
+        log.info("{} is feeding job {} ({})", id, begin.jobId(), begin.fileName());
+        hostFeed = begin;
+        return ControlOutcome.accepted(id);
+    }
+
+    public ControlOutcome handle(HostFeed.End end) {
+        var feed = hostFeed;
+        if (feed != null && feed.jobId().equals(end.jobId())) {
+            log.info("{} is no longer feeding job {}", id, end.jobId());
+            hostFeed = null;
+        }
+        return ControlOutcome.accepted(id);
+    }
+
+    /**
+     * Refuses a command that would move the head, or change how the print's own blocks are read,
+     * under a job this host is streaming; null when no feed is live. The feed's own blocks and
+     * {@code JobFeeder}'s cool-down go out through {@code PrinterReactor.feed}/{@code interject},
+     * never through {@link #onCommand}, so this gate cannot stop the print itself.
+     */
+    private ControlOutcome refusedMidPrint(GRq<?> command, String why) {
+        var printing = hostPrint();
+        return printing == null ? null : refuse(command, Refusal.WRONG_STATE, why + ", and " + printing);
     }
 
     /** The current connection state as the event that would have announced it. */
@@ -567,22 +623,26 @@ public class PrinterState implements PrinterAggregate {
 
     /** {@code G28} - home the axes the command names, or all of them. */
     public ControlOutcome handle(AutoHome home) {
-        return passThrough(home);
+        var midPrint = refusedMidPrint(home, "homing drags the nozzle across the part");
+        return midPrint != null ? midPrint : passThrough(home);
     }
 
     /** {@code G1}. Not validated against the bed - see the skill's known-debt list. */
     public ControlOutcome handle(LinearMoveG1 move) {
-        return passThrough(move);
+        var midPrint = refusedMidPrint(move, "a move interjected into a print takes the head out from under it");
+        return midPrint != null ? midPrint : passThrough(move);
     }
 
     /** {@code G91} - relative mode, modal; returned together with the move and the {@code G90} back. */
     public ControlOutcome handle(RelativePositioning relative) {
-        return passThrough(relative);
+        var midPrint = refusedMidPrint(relative, "G91 is modal and would change how every later block of the print is read");
+        return midPrint != null ? midPrint : passThrough(relative);
     }
 
     /** {@code G90} - absolute mode. The other half of the modal pair above. */
     public ControlOutcome handle(AbsolutePositioning absolute) {
-        return passThrough(absolute);
+        var midPrint = refusedMidPrint(absolute, "G90 is modal and would change how every later block of the print is read");
+        return midPrint != null ? midPrint : passThrough(absolute);
     }
 
     /** {@code M106} - fan speed, on Marlin's 0..255 PWM scale with the fan index in {@code P}. */
@@ -897,7 +957,8 @@ public class PrinterState implements PrinterAggregate {
      * is the price of the pair (#109).
      */
     public ControlOutcome handle(StartOrResumeSDPrint start) {
-        return passThrough(start);
+        var midPrint = refusedMidPrint(start, "a card print started now would interleave with the host's");
+        return midPrint != null ? midPrint : passThrough(start);
     }
 
     /** {@code M25} - pause a print running from the card; the firmware holds it, not the host. */

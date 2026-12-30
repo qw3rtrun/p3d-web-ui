@@ -389,7 +389,7 @@ class EepromSettingsIntegrationTest extends FarmIntegrationTest {
         command(id, "/settings/read").expectStatus().isOk();
         events.await("UnknownCommand");
 
-        command(id, "/settings/read").expectStatus().isOk();
+        command(id, "/settings/read").expectStatus().isEqualTo(409);
         quiet();
 
         assertEquals(1, printer.commands().stream().filter("M503"::equals).count(),

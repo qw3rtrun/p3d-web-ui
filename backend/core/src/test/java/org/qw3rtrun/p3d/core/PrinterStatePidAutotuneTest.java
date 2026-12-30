@@ -1,6 +1,8 @@
 package org.qw3rtrun.p3d.core;
 
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.control.ControlOutcome;
+import org.qw3rtrun.p3d.api.control.ControlOutcome.Refusal;
 import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.msg.BlockAcknowledged;
 import org.qw3rtrun.p3d.api.msg.ConnectionStateChanged;
@@ -30,6 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.qw3rtrun.p3d.core.OutcomeAssertions.assertAccepted;
+import static org.qw3rtrun.p3d.core.OutcomeAssertions.assertRefused;
 
 /**
  * What the Calibration tab's PID autotune row puts on the wire, and what {@code M303}'s answers
@@ -51,6 +55,9 @@ class PrinterStatePidAutotuneTest {
 
     private final List<String> sent = new ArrayList<>();
     private final List<Object> emitted = new ArrayList<>();
+
+    // what the aggregate answered for each command wire() handed it, in order (#226).
+    private final List<ControlOutcome> decided = new ArrayList<>();
 
     /** A method reference, not a lambda - {@link GSender} has two single-argument constructors. */
     private void capture(String gcode) {
@@ -81,8 +88,9 @@ class PrinterStatePidAutotuneTest {
     /** What the aggregate wrote, given the commands {@code PrinterControl.send} handed it. */
     private List<String> wire(PrinterState printer, GRq<?>... commands) {
         sent.clear();
+        decided.clear();
         for (var command : commands) {
-            printer.onCommand(command);
+            decided.add(printer.onCommand(command));
         }
         return List.copyOf(sent);
     }
@@ -133,6 +141,7 @@ class PrinterStatePidAutotuneTest {
     void anAutotuneIsSentAsOneM303() {
         assertEquals(List.of("M303 E0 C3 S200"),
                 wire(idle(), new PIDAutotune(0, 3, new BigDecimal("200"), null, false)));
+        assertAccepted(decided.getFirst());
     }
 
     /** No {@code C} word is Marlin's own default of five, and must not become {@code C0}. */
@@ -168,12 +177,15 @@ class PrinterStatePidAutotuneTest {
         assertEquals(List.of(), wire(printer,
                         new PIDAutotune(-1, 3, new BigDecimal("60"), null, false)),
                 "E-1 is the bed: PID Autotune failed! Bad heater id, measured");
+        assertRefused(Refusal.MALFORMED, decided.getFirst());
         assertEquals(List.of(), wire(printer,
                         new PIDAutotune(-2, 3, new BigDecimal("50"), null, false)),
                 "E-2 is the chamber, same wording");
+        assertRefused(Refusal.MALFORMED, decided.getFirst());
         assertEquals(List.of(), wire(printer,
                         new PIDAutotune(5, 3, new BigDecimal("200"), null, false)),
                 "and a sixth hotend on a single-extruder machine");
+        assertRefused(Refusal.MALFORMED, decided.getFirst());
         assertNull(printer.busyWith(), "none of that left the machine marked busy");
     }
 
@@ -202,6 +214,7 @@ class PrinterStatePidAutotuneTest {
         assertEquals(List.of(), wire(printer,
                         new PIDAutotune(0, 10, new BigDecimal("200"), null, false)),
                 "the first run is still outstanding");
+        assertRefused(Refusal.WRONG_STATE, decided.getFirst());
         assertTrue(printer.isAutotuning());
     }
 
@@ -239,6 +252,7 @@ class PrinterStatePidAutotuneTest {
 
         assertEquals(List.of(), wire(printer,
                 new PIDAutotune(0, 3, new BigDecimal("200"), null, false)));
+        assertRefused(Refusal.WRONG_STATE, decided.getFirst());
         assertFalse(printer.isAutotuning());
     }
 
@@ -250,6 +264,7 @@ class PrinterStatePidAutotuneTest {
 
         assertEquals(List.of(), wire(printer,
                 new PIDAutotune(0, 3, new BigDecimal("200"), null, false)));
+        assertRefused(Refusal.WRONG_STATE, decided.getFirst());
     }
 
     /**
@@ -266,6 +281,7 @@ class PrinterStatePidAutotuneTest {
 
         assertEquals(List.of(), wire(printer,
                 new PIDAutotune(0, 3, new BigDecimal("200"), null, false)));
+        assertRefused(Refusal.WRONG_STATE, decided.getFirst());
     }
 
     /**
@@ -282,6 +298,7 @@ class PrinterStatePidAutotuneTest {
         var lines = wire(printer, new PIDAutotune(0, 3, new BigDecimal("200"), true, false));
 
         assertEquals(List.of(), lines, "U1 must not reach a machine under any circumstances");
+        assertRefused(Refusal.MALFORMED, decided.getFirst());
         assertFalse(printer.isAutotuning(), "and the refusal records no run");
     }
 
@@ -362,6 +379,8 @@ class PrinterStatePidAutotuneTest {
         assertEquals(List.of("M301 E0 P33.28 I10.95 D25.29", "M500"),
                 wire(printer, apply(), new SaveSettings()),
                 "the write then the save - without the M500 the constants die at the next power cycle");
+        assertAccepted(decided.get(0));
+        assertAccepted(decided.get(1));
     }
 
     /**
@@ -374,6 +393,8 @@ class PrinterStatePidAutotuneTest {
     void applyingWithNoMeasurementSendsNothingAtAll() {
         assertEquals(List.of(), wire(idle(), apply(), new SaveSettings()),
                 "no run has finished here, so neither half of the apply may go out");
+        assertRefused(Refusal.WRONG_STATE, decided.get(0));
+        assertRefused(Refusal.WRONG_STATE, decided.get(1));
     }
 
     /** A run that has not finished reports converging working values, which are not applicable. */

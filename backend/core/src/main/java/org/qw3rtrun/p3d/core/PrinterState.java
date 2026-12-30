@@ -2,6 +2,8 @@ package org.qw3rtrun.p3d.core;
 
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.qw3rtrun.p3d.api.control.ControlOutcome;
+import org.qw3rtrun.p3d.api.control.ControlOutcome.Refusal;
 import org.qw3rtrun.p3d.api.model.ConnectionStatus;
 import org.qw3rtrun.p3d.api.model.MachineConnectionState;
 import org.qw3rtrun.p3d.api.model.MachineProfile;
@@ -147,6 +149,13 @@ import java.util.function.Consumer;
  * <h3>A command with no link is refused outright</h3>
  * Used to be a {@code NullPointerException} ({@link GSender} is held only while linked), surfacing
  * as a 500 that pointed at this aggregate rather than at the unreachable machine.
+ *
+ * <h3>Every decision is a value the request is answered with</h3>
+ * {@link #onCommand} returns a {@link ControlOutcome} and every handler returns its own (#226): a
+ * refusal used to stop at the WARN {@code refuse} still logs, so the endpoint answered 200 for a
+ * {@code G29} on a machine with no probe. {@code WRONG_STATE} is the machine (no link, no probe,
+ * busy, nothing measured); {@code MALFORMED} is the command (no target, a hotend it lacks, a command
+ * this route does not carry - the same four {@code PrinterControlService} refuses on the console).
  */
 @Slf4j
 public class PrinterState implements PrinterAggregate {
@@ -367,16 +376,17 @@ public class PrinterState implements PrinterAggregate {
         emitter.accept(event);
     }
 
-    public void onCommand(GRq<?> command) {
+    public ControlOutcome onCommand(GRq<?> command) {
         if (!connection.linked()) {
             log.warn("{} is {}, so {} was not sent", id, connection.state(), command);
-            return;
+            return ControlOutcome.wrongState(id, "printer " + id + " is " + connection.state()
+                    + ", so " + command + " was not sent");
         }
         // #178: read and cleared per command, so a refused M301 suppresses exactly the M500 behind
         // it in the same list and nothing further. See the field's own comment.
         var orphanedSave = applyRefused;
         applyRefused = false;
-        switch (command) {
+        return switch (command) {
             // decided: refused if incomplete, checked against extruderCount(), scaled for the wire.
             case SetHotendTemperature c -> handle(c);
             case SetBedTemperature c -> handle(c);
@@ -410,15 +420,11 @@ public class PrinterState implements PrinterAggregate {
             // EEPROM (#88): M503 needs a decision of its own (see handle(ReportSettings)) and M500
             // needs one only as the second half of #178's apply. M200/M145/M149/G21 are deliberately
             // not named here and reach the machine through the default pass-through.
-            case SaveSettings c -> {
-                if (orphanedSave) {
-                    refuse(c, "the M301 this M500 would have stored was refused, so there is "
-                            + "nothing to save and storing what happens to be live is not what "
-                            + "anybody asked for");
-                } else {
-                    handle(c);
-                }
-            }
+            case SaveSettings c -> orphanedSave
+                    ? refuse(c, Refusal.WRONG_STATE, "the M301 this M500 would have stored was "
+                            + "refused, so there is nothing to save and storing what happens to be "
+                            + "live is not what anybody asked for")
+                    : handle(c);
             case RestoreSettings c -> handle(c);
             case FactoryReset c -> handle(c);
             case ReportSettings c -> handle(c);
@@ -442,23 +448,28 @@ public class PrinterState implements PrinterAggregate {
             case AbortSDPrint c -> handle(c);
 
             // refused: not dangerous, just commands this route cannot carry correctly.
-            case StartSDWrite c -> refuse(c, "M28 turns the wire into a file sink until M29, so "
+            case StartSDWrite c -> refuse(c, Refusal.MALFORMED,
+                    "M28 turns the wire into a file sink until M29, so "
                     + "every command queued behind it would be written into the file instead of "
                     + "run - use PrinterControl.uploadToCard, which holds the connection");
-            case StopSDWrite c -> refuse(c, "M29 ends a transfer this route never began");
-            case SetGetLineNumber c -> refuse(c, "the line counter belongs to the send window; an "
+            case StopSDWrite c -> refuse(c, Refusal.MALFORMED,
+                    "M29 ends a transfer this route never began");
+            case SetGetLineNumber c -> refuse(c, Refusal.MALFORMED,
+                    "the line counter belongs to the send window; an "
                     + "M110 sent as a command moves the firmware's and not the host's, and every "
                     + "block after it is rejected for the rest of the session");
-            case FullShutdown c -> refuse(c, "an emergency stop queued behind a print is not one; "
+            case FullShutdown c -> refuse(c, Refusal.MALFORMED,
+                    "an emergency stop queued behind a print is not one; "
                     + "M112 needs Priority.EMERGENCY, and this route is not that");
 
             default -> passThrough(command);
-        }
+        };
     }
 
-    /** Declines a command this route cannot carry, loudly and with the reason - distinct from a silently dropped one. */
-    private void refuse(GRq<?> command, String why) {
+    /** Declines a command, loudly and with the reason, as the answer the request gets back (#226). */
+    private ControlOutcome refuse(GRq<?> command, Refusal kind, String why) {
         log.warn("{} was not sent to {}: {}", command, id, why);
+        return new ControlOutcome.Refused(id, kind, why);
     }
 
     /** The active hotend's last reading, or null when the machine has not reported one. */
@@ -505,80 +516,83 @@ public class PrinterState implements PrinterAggregate {
     }
 
     /** {@code M104} - set a hotend's target. Read from {@code T}, not {@code I} (a material-preset index). */
-    public void handle(SetHotendTemperature temperature) {
+    public ControlOutcome handle(SetHotendTemperature temperature) {
         log.info("{}", temperature);
         if (temperature.getTemp() == null) {
-            log.warn("M104 with no S parameter carries no target temperature: {}", temperature);
-            return;
+            return refuse(temperature, Refusal.MALFORMED,
+                    "M104 with no S parameter carries no target temperature");
         }
         int index = temperature.getT() == null ? 0 : temperature.getT();
-        if (index < extruderCount()) {
-            g.m104(index, wireTemp(temperature.getTemp()));
-        } else {
-            log.warn("This machine has only {} extruders, but the command's hotend index is {}",
-                    extruderCount(), index);
+        if (index >= extruderCount()) {
+            return refuse(temperature, Refusal.MALFORMED, "this machine has only " + extruderCount()
+                    + " extruder(s), but the command's hotend index is " + index);
         }
+        g.m104(index, wireTemp(temperature.getTemp()));
+        return ControlOutcome.accepted(id);
     }
 
-    public void handle(SetBedTemperature temperature) {
+    public ControlOutcome handle(SetBedTemperature temperature) {
         log.info("{}", temperature);
         if (temperature.getTemp() == null) {
-            log.warn("M140 with no S parameter carries no target temperature: {}", temperature);
-            return;
+            return refuse(temperature, Refusal.MALFORMED,
+                    "M140 with no S parameter carries no target temperature");
         }
         g.m140(wireTemp(temperature.getTemp()));
+        return ControlOutcome.accepted(id);
     }
 
-    public void handle(ReportHotendTemperature report) {
+    public ControlOutcome handle(ReportHotendTemperature report) {
         log.info("{}", report);
         g.m105(report.getIndex());
+        return ControlOutcome.accepted(id);
     }
 
-    public void handle(TemperatureAutoReport report) {
+    public ControlOutcome handle(TemperatureAutoReport report) {
         log.info("{}", report);
         g.m155(report.getSeconds());
+        return ControlOutcome.accepted(id);
     }
 
     /** {@code M154} - position auto-report. */
-    public void handle(PositionAutoReport report) {
-        passThrough(report);
+    public ControlOutcome handle(PositionAutoReport report) {
+        return passThrough(report);
     }
 
     /** {@code M27} - print status, bare as a read or with an {@code S} period as a subscription. */
-    public void handle(ReportSDPrintStatus report) {
-        passThrough(report);
+    public ControlOutcome handle(ReportSDPrintStatus report) {
+        return passThrough(report);
     }
 
     // ------------------------------------------------------------------ motion, fans, settings
 
     /** {@code G28} - home the axes the command names, or all of them. */
-    public void handle(AutoHome home) {
-        passThrough(home);
+    public ControlOutcome handle(AutoHome home) {
+        return passThrough(home);
     }
 
     /** {@code G1}. Not validated against the bed - see the skill's known-debt list. */
-    public void handle(LinearMoveG1 move) {
-        passThrough(move);
+    public ControlOutcome handle(LinearMoveG1 move) {
+        return passThrough(move);
     }
 
     /** {@code G91} - relative mode, modal; returned together with the move and the {@code G90} back. */
-    public void handle(RelativePositioning relative) {
-        passThrough(relative);
+    public ControlOutcome handle(RelativePositioning relative) {
+        return passThrough(relative);
     }
 
     /** {@code G90} - absolute mode. The other half of the modal pair above. */
-    public void handle(AbsolutePositioning absolute) {
-        passThrough(absolute);
+    public ControlOutcome handle(AbsolutePositioning absolute) {
+        return passThrough(absolute);
     }
 
     /** {@code M106} - fan speed, on Marlin's 0..255 PWM scale with the fan index in {@code P}. */
-    public void handle(SetFanSpeed fan) {
-        passThrough(fan);
+    public ControlOutcome handle(SetFanSpeed fan) {
+        return passThrough(fan);
     }
 
     /** {@code M107} - fan off. */
-    public void handle(FanOff fan) {
-        passThrough(fan);
+    public ControlOutcome handle(FanOff fan) {
+        return passThrough(fan);
     }
 
     // ------------------------------------------------------------------------- bed leveling
@@ -604,24 +618,24 @@ public class PrinterState implements PrinterAggregate {
      *       and queues behind the first.</li>
      * </ul>
      */
-    public void handle(BedLeveling leveling) {
+    public ControlOutcome handle(BedLeveling leveling) {
         if (!profile.get().hasAutoBedLeveling()) {
-            refuse(leveling, "this machine has not reported both Cap:Z_PROBE and Cap:AUTOLEVEL, "
+            return refuse(leveling, Refusal.WRONG_STATE,
+                    "this machine has not reported both Cap:Z_PROBE and Cap:AUTOLEVEL, "
                     + "so it has no probing G29 to run");
-            return;
         }
         var inFlight = pid.running();
         if (inFlight != null) {
-            refuse(leveling, "an autotune is running on this machine (" + inFlight + ") and holds "
+            return refuse(leveling, Refusal.WRONG_STATE,
+                    "an autotune is running on this machine (" + inFlight + ") and holds "
                     + "its queue, so this G29 would start whenever that ends, unasked");
-            return;
         }
         var busy = busyWith();
         if (busy != null) {
-            refuse(leveling, "a leveling pass moves the probe across the whole bed, and " + busy);
-            return;
+            return refuse(leveling, Refusal.WRONG_STATE,
+                    "a leveling pass moves the probe across the whole bed, and " + busy);
         }
-        passThrough(leveling);
+        return passThrough(leveling);
     }
 
     // ------------------------------------------------------------------------- the PID autotune
@@ -659,35 +673,35 @@ public class PrinterState implements PrinterAggregate {
      * simulator's 38-line roster mentions PID under any spelling, so asking and reading the refusal
      * is the only test there is.
      */
-    public void handle(PIDAutotune autotune) {
+    public ControlOutcome handle(PIDAutotune autotune) {
         if (Boolean.TRUE.equals(autotune.getU())) {
-            refuse(autotune, "M303's U flag asks the firmware to apply what it measures without "
+            return refuse(autotune, Refusal.MALFORMED,
+                    "M303's U flag asks the firmware to apply what it measures without "
                     + "anybody reviewing it; this farm applies constants with an explicit M301, so "
                     + "the run is refused rather than being sent with the flag quietly cleared");
-            return;
         }
         int heater = autotune.getIndex() == null ? 0 : autotune.getIndex();
         if (heater < 0 || heater >= extruderCount()) {
-            refuse(autotune, "this machine has " + extruderCount() + " extruder(s), so heater index "
+            return refuse(autotune, Refusal.MALFORMED,
+                    "this machine has " + extruderCount() + " extruder(s), so heater index "
                     + heater + " is one the firmware would answer 'PID Autotune failed! Bad heater "
                     + "id' to - a bed or chamber autotune is issue #180 and not this route");
-            return;
         }
         var inFlight = pid.running();
         if (inFlight != null) {
-            refuse(autotune, "an autotune is already running on this machine (" + inFlight + ") and "
+            return refuse(autotune, Refusal.WRONG_STATE,
+                    "an autotune is already running on this machine (" + inFlight + ") and "
                     + "a run cannot be interrupted, so a second M303 would not replace it - it "
                     + "would start minutes later, unasked");
-            return;
         }
         var busy = busyWith();
         if (busy != null) {
-            refuse(autotune, "a run holds the send window for its whole duration - minutes per "
+            return refuse(autotune, Refusal.WRONG_STATE,
+                    "a run holds the send window for its whole duration - minutes per "
                     + "cycle on real hardware - and " + busy);
-            return;
         }
         pid.started(heater, autotune.getCount());
-        passThrough(autotune);
+        return passThrough(autotune);
     }
 
     /**
@@ -703,24 +717,25 @@ public class PrinterState implements PrinterAggregate {
      * the machine reported - the gate is that a measurement is outstanding, not that it is being
      * copied faithfully.
      */
-    public void handle(SetHotendPID constants) {
+    public ControlOutcome handle(SetHotendPID constants) {
         var measured = pid.applicable();
         if (measured == null) {
             applyRefused = true;
-            refuse(constants, "no finished autotune is waiting to be applied on this machine - a "
+            return refuse(constants, Refusal.WRONG_STATE,
+                    "no finished autotune is waiting to be applied on this machine - a "
                     + "run that has not finished reports converging working values, a failed one "
                     + "measured nothing, and one already applied must not be written twice");
-            return;
         }
-        passThrough(constants);
+        var sent = passThrough(constants);
         pid.applied();
+        return sent;
     }
 
     // ----------------------------------------------------------------------------- the EEPROM
 
     /** {@code M500} - writes the live settings; does not invalidate the held report, since it now matches. */
-    public void handle(SaveSettings save) {
-        passThrough(save);
+    public ControlOutcome handle(SaveSettings save) {
+        return passThrough(save);
     }
 
     /**
@@ -736,9 +751,10 @@ public class PrinterState implements PrinterAggregate {
      * So this handler forgets the held report and re-asks - see {@link #reread()} - rather than
      * inventing a "stale" event.
      */
-    public void handle(RestoreSettings restore) {
-        passThrough(restore);
+    public ControlOutcome handle(RestoreSettings restore) {
+        var sent = passThrough(restore);
         reread();
+        return sent;
     }
 
     /**
@@ -748,9 +764,10 @@ public class PrinterState implements PrinterAggregate {
      * {@code M501} can undo this and why {@link EEPROMSettingsControl} keeps {@code M504}'s verdict
      * across an invalidation.
      */
-    public void handle(FactoryReset reset) {
-        passThrough(reset);
+    public ControlOutcome handle(FactoryReset reset) {
+        var sent = passThrough(reset);
         reread();
+        return sent;
     }
 
     /** Forgets the held report and re-asks, in that order; skipped if this firmware has no {@code M503}. */
@@ -769,59 +786,59 @@ public class PrinterState implements PrinterAggregate {
      * {@code M503}, {@code M503 S1}, {@code M503 S} and {@code M503 C} were measured
      * byte-identical, and {@code M503 S0} drops the section headings a tab groups by.
      */
-    public void handle(ReportSettings report) {
+    public ControlOutcome handle(ReportSettings report) {
         if (!settings.reportSupported()) {
-            refuse(report, "this firmware answered Unknown command to an M503, which is what a "
+            return refuse(report, Refusal.WRONG_STATE,
+                    "this firmware answered Unknown command to an M503, which is what a "
                     + "build with DISABLE_M503 does - it stores settings and cannot report them, so "
                     + "there is nothing to ask for until the next session");
-            return;
         }
-        passThrough(report);
+        return passThrough(report);
     }
 
     /** {@code M504} - is the EEPROM intact. The failure text is unmeasured; the simulator cannot be asked for a corrupt one. */
-    public void handle(ValidateEEPROMContents validate) {
-        passThrough(validate);
+    public ControlOutcome handle(ValidateEEPROMContents validate) {
+        return passThrough(validate);
     }
 
     // ------------------------------------------------ the six settings this feature may change
 
     /** {@code M92} - steps per unit. Its {@code steps} field writes {@code X}. */
-    public void handle(SetAxisStepsPerUnit steps) {
-        passThrough(steps);
+    public ControlOutcome handle(SetAxisStepsPerUnit steps) {
+        return passThrough(steps);
     }
 
     /** {@code M203} - maximum feedrate per axis. */
-    public void handle(SetMaxFeedrate feedrate) {
-        passThrough(feedrate);
+    public ControlOutcome handle(SetMaxFeedrate feedrate) {
+        return passThrough(feedrate);
     }
 
     /** {@code M201} - maximum acceleration per axis. Its {@code accel} field writes {@code X}. */
-    public void handle(PrintTravelMoveLimits limits) {
-        passThrough(limits);
+    public ControlOutcome handle(PrintTravelMoveLimits limits) {
+        return passThrough(limits);
     }
 
     /** {@code M204} - print, retract and travel acceleration. Its {@code accel} writes {@code P}. */
-    public void handle(SetStartingAcceleration acceleration) {
-        passThrough(acceleration);
+    public ControlOutcome handle(SetStartingAcceleration acceleration) {
+        return passThrough(acceleration);
     }
 
     /**
      * {@code M205} - jerk and junction deviation. {@code jerk} writes {@code X} and
      * {@code deviation} writes {@code J}.
      */
-    public void handle(SetAdvancedSettings advanced) {
-        passThrough(advanced);
+    public ControlOutcome handle(SetAdvancedSettings advanced) {
+        return passThrough(advanced);
     }
 
     /** {@code M206} - home offsets. Its {@code offset} field writes {@code P}. */
-    public void handle(SetHomeOffsets offsets) {
-        passThrough(offsets);
+    public ControlOutcome handle(SetHomeOffsets offsets) {
+        return passThrough(offsets);
     }
 
     /** {@code M114} - where is the toolhead. Answered by a {@code PositionRs} into {@link #on}. */
-    public void handle(GetCurrentPosition position) {
-        passThrough(position);
+    public ControlOutcome handle(GetCurrentPosition position) {
+        return passThrough(position);
     }
 
     /**
@@ -829,15 +846,15 @@ public class PrinterState implements PrinterAggregate {
      * {@link #on(EndstopRs)}, folded from the firmware's several lines by {@code :backend:terminal}
      * (#35); no capability gates it and nothing here refuses it.
      */
-    public void handle(EndstopStates report) {
-        passThrough(report);
+    public ControlOutcome handle(EndstopStates report) {
+        return passThrough(report);
     }
 
     // ------------------------------------------------------------------------------- the card
 
     /** {@code M21} - mount the card. Answered by {@code echo:SD card ok}, or silence if there is none - see {@link #on(SdCardRs)}. */
-    public void handle(InitSDCard mount) {
-        passThrough(mount);
+    public ControlOutcome handle(InitSDCard mount) {
+        return passThrough(mount);
     }
 
     /**
@@ -846,19 +863,20 @@ public class PrinterState implements PrinterAggregate {
      * would need, left for its own issue. Forgets the card as a command, not a reply - see
      * {@link SdCardControl#released()}.
      */
-    public void handle(ReleaseSDCard release) {
-        passThrough(release);
+    public ControlOutcome handle(ReleaseSDCard release) {
+        var sent = passThrough(release);
         card.released();
+        return sent;
     }
 
     /** {@code M20} - list the card, sent bare; the long form changes what {@code SdFileListReader} expects. */
-    public void handle(ListSDCard list) {
-        passThrough(list);
+    public ControlOutcome handle(ListSDCard list) {
+        return passThrough(list);
     }
 
     /** {@code M30 <name>} - delete a file from the card. */
-    public void handle(DeleteSDFile delete) {
-        passThrough(delete);
+    public ControlOutcome handle(DeleteSDFile delete) {
+        return passThrough(delete);
     }
 
     /**
@@ -868,8 +886,8 @@ public class PrinterState implements PrinterAggregate {
      * anywhere in a filename reaches it as {@code P} and turns the print into a subroutine call
      * that runs a second file afterwards.
      */
-    public void handle(SelectSDFile select) {
-        passThrough(select);
+    public ControlOutcome handle(SelectSDFile select) {
+        return passThrough(select);
     }
 
     /**
@@ -878,24 +896,25 @@ public class PrinterState implements PrinterAggregate {
      * {@code //action:prompt_begin Resuming SD} prompt sequence - which is cosmetically wrong and
      * is the price of the pair (#109).
      */
-    public void handle(StartOrResumeSDPrint start) {
-        passThrough(start);
+    public ControlOutcome handle(StartOrResumeSDPrint start) {
+        return passThrough(start);
     }
 
     /** {@code M25} - pause a print running from the card; the firmware holds it, not the host. */
-    public void handle(PauseSDPrint pause) {
-        passThrough(pause);
+    public ControlOutcome handle(PauseSDPrint pause) {
+        return passThrough(pause);
     }
 
     /** {@code M524} - abort a print running from the card. */
-    public void handle(AbortSDPrint abort) {
-        passThrough(abort);
+    public ControlOutcome handle(AbortSDPrint abort) {
+        return passThrough(abort);
     }
 
     /** Sends a command as given - the default arm; the inbound counterpart is {@link #republish}. */
-    private void passThrough(GRq<?> command) {
+    private ControlOutcome passThrough(GRq<?> command) {
         log.info("{}", command);
         g.send(command);
+        return ControlOutcome.accepted(id);
     }
 
     /**

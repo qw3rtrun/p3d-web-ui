@@ -1,6 +1,8 @@
 package org.qw3rtrun.p3d.core;
 
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.control.ControlOutcome;
+import org.qw3rtrun.p3d.api.control.ControlOutcome.Refusal;
 import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.msg.BlockAcknowledged;
 import org.qw3rtrun.p3d.g.marlin.command.BedLeveling;
@@ -21,6 +23,8 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.qw3rtrun.p3d.core.OutcomeAssertions.assertAccepted;
+import static org.qw3rtrun.p3d.core.OutcomeAssertions.assertRefused;
 
 /**
  * What the Calibration tab's Bed Leveling row puts on the wire - a bare {@code G29} on a machine
@@ -34,6 +38,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class PrinterStateBedLevelingTest {
 
     private final List<String> sent = new ArrayList<>();
+
+    // what the aggregate answered for each command wire() handed it, in order (#226).
+    private final List<ControlOutcome> decided = new ArrayList<>();
 
     private void capture(String gcode) {
         sent.add(gcode);
@@ -56,8 +63,9 @@ class PrinterStateBedLevelingTest {
 
     private List<String> wire(PrinterState printer, GRq<?>... commands) {
         sent.clear();
+        decided.clear();
         for (var command : commands) {
-            printer.onCommand(command);
+            decided.add(printer.onCommand(command));
         }
         return List.copyOf(sent);
     }
@@ -65,6 +73,7 @@ class PrinterStateBedLevelingTest {
     @Test
     void aProbedIdleMachineIsSentABareG29() {
         assertEquals(List.of("G29"), wire(idle(probed()), new BedLeveling()));
+        assertAccepted(decided.getFirst());
     }
 
     /** The common machine: no probe. The page hides the row; this is the gate behind it. */
@@ -74,6 +83,8 @@ class PrinterStateBedLevelingTest {
                 LocalDateTime.now());
 
         assertEquals(List.of(), wire(idle(noProbe), new BedLeveling()));
+        var refused = assertRefused(Refusal.WRONG_STATE, decided.getFirst());
+        assertTrue(refused.reason().contains("Z_PROBE"), "the reason names the capability: " + refused);
     }
 
     /** A probe with no automatic leveling built has no unattended pass to run. */
@@ -83,12 +94,14 @@ class PrinterStateBedLevelingTest {
                 LocalDateTime.now());
 
         assertEquals(List.of(), wire(idle(probeOnly), new BedLeveling()));
+        assertRefused(Refusal.WRONG_STATE, decided.getFirst());
     }
 
     /** Never reported is not "has a probe" - a stale tab or another caller, not the page. */
     @Test
     void aMachineThatNeverReportedIsRefused() {
         assertEquals(List.of(), wire(idle(MachineProfile.unknown()), new BedLeveling()));
+        assertRefused(Refusal.WRONG_STATE, decided.getFirst());
     }
 
     /** A pass drags the probe across the bed, which is a crash into a print in progress. */
@@ -98,6 +111,7 @@ class PrinterStateBedLevelingTest {
         printer.onEvent(new SdPrinting(1_200_000L, 2_847_561L));
 
         assertEquals(List.of(), wire(printer, new BedLeveling()));
+        assertRefused(Refusal.WRONG_STATE, decided.getFirst());
     }
 
     /** What refuses a second pass once the first is running: its own keepalives. */
@@ -107,6 +121,7 @@ class PrinterStateBedLevelingTest {
         printer.onEvent(new SimpleBusyRs("processing"));
 
         assertEquals(List.of(), wire(printer, new BedLeveling()));
+        assertRefused(Refusal.WRONG_STATE, decided.getFirst());
     }
 
     /** A running autotune holds the queue; a G29 behind it would start minutes later, unasked. */
@@ -116,6 +131,7 @@ class PrinterStateBedLevelingTest {
         printer.onCommand(new PIDAutotune(0, 3, new BigDecimal("200"), null, false));
 
         assertEquals(List.of(), wire(printer, new BedLeveling()));
+        assertRefused(Refusal.WRONG_STATE, decided.getFirst());
     }
 
     // ------------------------------------------------------------------ the mesh

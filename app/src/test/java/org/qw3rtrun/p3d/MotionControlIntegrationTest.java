@@ -293,7 +293,7 @@ class MotionControlIntegrationTest extends FarmIntegrationTest {
         var printer = machine(MockPrinter.marlin());
         var id = register("not dialled", printer);
 
-        command(id, "/home", "{}").expectStatus().isOk();
+        command(id, "/home", "{}").expectStatus().isEqualTo(409);
 
         // Bounded, because the claim is a negative: a dial and handshake on loopback are two orders
         // of magnitude inside this.

@@ -2,6 +2,7 @@ package org.qw3rtrun.p3d.core;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.control.ControlOutcome;
 import org.qw3rtrun.p3d.api.model.ConnectionDetails;
 import org.qw3rtrun.p3d.api.model.ConnectionStatus;
 import org.qw3rtrun.p3d.api.model.MachineConnectionState;
@@ -747,9 +748,9 @@ class PrinterReactorThreadingTest {
         }
 
         @Override
-        public void onCommand(GRq<?> command) {
+        public ControlOutcome onCommand(GRq<?> command) {
             touched("onCommand");
-            super.onCommand(command);
+            return super.onCommand(command);
         }
 
         @Override

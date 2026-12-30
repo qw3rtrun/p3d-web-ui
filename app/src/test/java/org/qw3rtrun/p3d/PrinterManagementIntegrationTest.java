@@ -164,7 +164,7 @@ class PrinterManagementIntegrationTest extends FarmIntegrationTest {
         connectAndSettle(id, printer);
 
         // Before: the firmware says one tool, so a target for the second goes nowhere.
-        command(id, "/set-temp", "{\"index\":1,\"temp\":210}").expectStatus().isOk();
+        command(id, "/set-temp", "{\"index\":1,\"temp\":210}").expectStatus().isBadRequest();
         quiet();
         assertFalse(printer.sent("M104"), "the firmware reports one extruder, so this is refused");
 
@@ -190,7 +190,7 @@ class PrinterManagementIntegrationTest extends FarmIntegrationTest {
         update(id, "cleared", printer.port(), null);
 
         assertNull(spec(describe(id)).get("extruderCount"), "nobody is declaring anything now");
-        command(id, "/set-temp", "{\"index\":1,\"temp\":210}").expectStatus().isOk();
+        command(id, "/set-temp", "{\"index\":1,\"temp\":210}").expectStatus().isBadRequest();
         quiet();
         assertFalse(printer.sent("M104"), "back to what the machine says about itself");
     }

@@ -346,7 +346,7 @@ Four commands are declined **outright**, each because this route cannot carry th
 three more are declined **conditionally** - `M503` on a firmware that has refused one (see
 *the handshake's tail*), and `M303`/`M301`, whose four and one conditions are the PID autotune
 contract under *What the farm can tell a machine to do*. A conditional refusal is the same
-`refuse(command, why)` and the same reading: *this is the wrong way to ask*, with the right route or
+`refuse(command, kind, why)` and the same reading: *this is the wrong way to ask*, with the right route or
 the missing precondition named in the sentence.
 
 The four outright ones:
@@ -385,7 +385,21 @@ demand and a write queue that is full at that instant parks it. Either way this 
 socket costs nothing, and one withheld because the host doubted the link is the failure this route
 exists to prevent. Its only refusal is `ABSENT`, for a machine the farm does not hold.
 
-`refuse(command, why)` is a separate method from the old warn-and-drop on purpose. The two read
+**Every decision is a value the request is answered with (#226).** `PrinterState.onCommand`
+returns a `ControlOutcome` and so does every `handle(<Command>)`: `refuse(command, kind, why)` logs
+the WARN and returns `Refused`, `passThrough` returns `Accepted`. `WRONG_STATE` is the machine (no
+link, no probe, busy, autotuning, nothing measured to apply, `M503` already refused); `MALFORMED` is
+the command (`M104`/`M140` with no `S`, a hotend index `>= extruderCount()`, `M303 U1` or a heater
+outside `0..extruderCount-1`, and the four outright refusals above - the same four
+`PrinterControlService.whyTheHostOwnsIt` answers `MALFORMED` on `/terminal`). `PrinterReactor.handle(List)`
+still applies **every** command in the list in order and answers the **first** refusal, otherwise
+accepted - so a jog's `G90` still goes out and the apply's `M500` still sees its refused `M301`.
+`PrinterControl.send` answers `ABSENT` for an unknown id via `openReactorIfKnown`, and every
+`PrinterController` endpoint behind it maps through `Outcomes`. Before this, all of them answered
+200 and a WARN; `CommandOutcomeIntegrationTest` in `:app` is the specification. A refusal is
+deliberately **not** also an event on the printer stream - the request that asked is the one told.
+
+`refuse(command, kind, why)` is a separate method from the old warn-and-drop on purpose. The two read
 identically in a log and mean opposite things: *"nobody has got round to this yet"*, which was a bug
 every time it fired, against *"this is the wrong way to ask"*, which names the right route.
 
@@ -446,7 +460,8 @@ size.
 Concretely:
 
 - A command is a record in `:backend:core` (`ConnectCmd`) or a `:gcode` command class
-  (`SetHotendTemperature`), handled by exactly one handler, returning `Mono<Void>`.
+  (`SetHotendTemperature`), handled by exactly one handler, answering a `ControlOutcome` - the
+  decision, not data (#226; `ConnectCmd` still answers `Mono<Void>`).
 - A query returns a projection record (`Descriptor`, `TemperatureReport`), never an entity and never
   a mutable aggregate.
 - An event is a record implementing `ManagementEvent` or `GEvent`, published after the state change
@@ -2209,8 +2224,8 @@ that are easy to get wrong and were verified on the wire:
 
 **`POST /api-printer/{id}/bed-corner` is the contract for one stop of the manual levelling wizard**
 (#175): body `{x, y, travelZ, checkZ, xyFeedRate, zFeedRate}`, every field optional and every one a
-`BigDecimal`, answering `Mono<Void>`. `MoveToBedCorner.toMarlin()` returns **three** absolute `G1`s -
-hop to `travelZ`, cross to `(x, y)` at that height, descend to `checkZ` - measured on the wire as
+`BigDecimal`, answering through `Outcomes` like every command endpoint.
+`MoveToBedCorner.toMarlin()` returns **three** absolute `G1`s - hop to `travelZ`, cross to `(x, y)` at that height, descend to `checkZ` - measured on the wire as
 `N11 G1 Z5 F600*7`, `N12 G1 X30 Y30 F3000*127`, `N13 G1 Z0.2 F600*28` against MarlinSim. There is
 **no new aggregate arm and no new event**: every element is a `LinearMoveG1`, so step 3 of the table
 above is satisfied by the existing `handle(LinearMoveG1)`, and the only replies are `AdvancedOkRs`
@@ -2222,7 +2237,8 @@ machine*.
 
 **`POST /api-printer/{id}/pid/autotune` and `POST /api-printer/{id}/pid/apply` are the contract for
 hotend PID autotune** (#178): bodies `{heater, target, cycles}` and `{kp, ki, kd}`, both answering
-`Mono<Void>`, `OPERATOR` like every other `POST` here. `StartPidAutotune.toMarlin()` is **one**
+answering through `Outcomes` (each refusal below a 409 or 400), `OPERATOR` like every other `POST`
+here. `StartPidAutotune.toMarlin()` is **one**
 `PIDAutotune` (`M303 E0 C3 S200`, measured on the wire as `N24 M303 E0 C3 S200*81`) and
 `ApplyPidConstants.toMarlin()` is **two in one list** - `SetHotendPID(0, kp, ki, kd)` then
 `SaveSettings()`, `M301 E0 P33.28 I10.95 D25.29` then `M500`. Five things about it are contracts:
@@ -2267,7 +2283,8 @@ behind them are proved by `PidAutotuneIntegrationTest` against `MockPrinter` rat
 session.
 
 **`POST /api-printer/{id}/endstops/read` is the contract for `M119`**, and it is the plainest read
-on this surface: no body, no capability gate, no refusal branch, `Mono<Void>`, `OPERATOR` like every
+on this surface: no body, no capability gate, no refusal branch of its own (only the shared no-link
+409), `OPERATOR` like every
 other `POST` here. Its answer is **one event and no return value** - one `EndstopReport`, carrying
 every endstop's state, on `/stream` (#35; a previous pass shipped it as a header event plus one
 state event per endstop and that was reopened) - and the report is in the aggregate's snapshot, so a

@@ -262,8 +262,8 @@ class FarmSchedulerTest {
             }
 
             @Override
-            public Publisher<Void> send(UUID id, List<GRq<?>> commands) {
-                return Mono.empty();
+            public Publisher<ControlOutcome> send(UUID id, List<GRq<?>> commands) {
+                return Mono.just(ControlOutcome.accepted(id));
             }
 
             // Typing a line at a console is nothing to do with scheduling either, like the two

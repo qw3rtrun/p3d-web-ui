@@ -244,7 +244,7 @@ class BedCornerLevelingIntegrationTest extends FarmIntegrationTest {
         var printer = machine(MockPrinter.marlin());
         var id = register("not dialled", printer, BED_220);
 
-        command(id, "/bed-corner", FRONT_LEFT).expectStatus().isOk();
+        command(id, "/bed-corner", FRONT_LEFT).expectStatus().isEqualTo(409);
 
         // Bounded, because the claim is a negative: a dial and handshake on loopback are two orders
         // of magnitude inside this.

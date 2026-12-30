@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d.core;
 
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.control.ControlOutcome;
 import org.qw3rtrun.p3d.api.model.MachineConnectionState;
 import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.model.MachineSpec;
@@ -111,8 +112,12 @@ class SdStatusPollTest {
         }
 
         @Override
-        public Mono<Void> handle(List<GRq<?>> commands) {
-            return Mono.fromRunnable(() -> asked.addAll(commands));
+        public Mono<ControlOutcome> handle(List<GRq<?>> commands) {
+            // lazy, like the real one: nothing is asked unless the poll subscribes.
+            return Mono.fromCallable(() -> {
+                asked.addAll(commands);
+                return ControlOutcome.accepted(aggregate.getId());
+            });
         }
     }
 

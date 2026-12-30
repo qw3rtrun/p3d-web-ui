@@ -1,9 +1,12 @@
 package org.qw3rtrun.p3d.core;
 
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.control.ControlOutcome.Refusal;
 import org.qw3rtrun.p3d.api.model.MachineSpec;
 import org.qw3rtrun.p3d.api.msg.ConnectCmd;
 import org.qw3rtrun.p3d.g.marlin.MarlinG;
+import org.qw3rtrun.p3d.g.marlin.command.SetBedTemperature;
+import org.qw3rtrun.p3d.g.marlin.command.SetHotendTemperature;
 import org.qw3rtrun.p3d.g.marlin.event.FirmwareInfoRs;
 import org.qw3rtrun.p3d.terminal.GSender;
 
@@ -16,6 +19,9 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.qw3rtrun.p3d.core.OutcomeAssertions.assertAccepted;
+import static org.qw3rtrun.p3d.core.OutcomeAssertions.assertRefused;
 
 /**
  * The bytes {@link PrinterState} puts on the wire, pinned across the move from the old {@code G}
@@ -72,8 +78,8 @@ class PrinterStateGcodeTest {
     void aHotendTemperatureIsSentAsM104WithTheToolIndex() {
         PrinterState printer = onlineWithExtruders(2);
 
-        printer.handle(MarlinG.INSTANCE.m104(new BigDecimal("60.0"), 0));
-        printer.handle(MarlinG.INSTANCE.m104(new BigDecimal("210.5"), 1));
+        assertAccepted(printer.handle(MarlinG.INSTANCE.m104(new BigDecimal("60.0"), 0)));
+        assertAccepted(printer.handle(MarlinG.INSTANCE.m104(new BigDecimal("210.5"), 1)));
 
         assertEquals(List.of("M104 S60.00 T0", "M104 S210.50 T1"), sent);
     }
@@ -82,9 +88,33 @@ class PrinterStateGcodeTest {
     void aHotendIndexTheFirmwareDoesNotHaveSendsNothing() {
         PrinterState printer = onlineWithExtruders(2);
 
-        printer.handle(MarlinG.INSTANCE.m104(new BigDecimal("60.0"), 5));
+        var outcome = printer.onCommand(MarlinG.INSTANCE.m104(new BigDecimal("60.0"), 5));
 
         assertEquals(List.of(), sent);
+        var refused = assertRefused(Refusal.MALFORMED, outcome);
+        assertTrue(refused.reason().contains("2") && refused.reason().contains("5"),
+                "the reason names the count and the index: " + refused);
+    }
+
+    // #226: a target that is not there is a request that cannot be sent, not a WARN and a 200.
+    @Test
+    void aHotendTargetWithNoTemperatureIsMalformedAndSendsNothing() {
+        PrinterState printer = onlineWithExtruders(1);
+
+        var outcome = printer.onCommand(new SetHotendTemperature(null, null, null, null, 0));
+
+        assertEquals(List.of(), sent);
+        assertRefused(Refusal.MALFORMED, outcome);
+    }
+
+    @Test
+    void aBedTargetWithNoTemperatureIsMalformedAndSendsNothing() {
+        PrinterState printer = onlineWithExtruders(1);
+
+        var outcome = printer.onCommand(new SetBedTemperature(null, null));
+
+        assertEquals(List.of(), sent);
+        assertRefused(Refusal.MALFORMED, outcome);
     }
 
     /**

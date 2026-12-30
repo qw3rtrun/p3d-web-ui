@@ -59,9 +59,15 @@ public class PrinterControlService implements PrinterControl {
         return reactor(id).flatMapMany(PrinterReactor::traffic);
     }
 
+    /** {@code openReactorIfKnown}, so an unknown machine is {@code ABSENT} and not {@code openReactor}'s 500 (#226). */
     @Override
-    public Mono<Void> send(UUID id, List<GRq<?>> commands) {
-        return reactor(id).flatMap(r -> r.handle(commands));
+    public Mono<ControlOutcome> send(UUID id, List<GRq<?>> commands) {
+        return Mono.fromSupplier(() -> manager.openReactorIfKnown(id))
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMap(found -> found
+                        .map(reactor -> reactor.handle(commands))
+                        .orElseGet(() -> Mono.just(ControlOutcome.absent(id,
+                                "the farm has no machine " + id))));
     }
 
     /**

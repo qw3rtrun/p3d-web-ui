@@ -347,9 +347,11 @@ class SdUploaderTest {
         }
 
         @Override
-        public Mono<Void> handle(List<GRq<?>> commandList) {
-            return Mono.fromRunnable(() -> commandList.forEach(
-                    command -> commands.add(GEncoder.INSTANCE.encode(command.encode()))));
+        public Mono<ControlOutcome> handle(List<GRq<?>> commandList) {
+            return Mono.fromCallable(() -> {
+                commandList.forEach(command -> commands.add(GEncoder.INSTANCE.encode(command.encode())));
+                return ControlOutcome.accepted(UUID.randomUUID());
+            });
         }
 
         @Override

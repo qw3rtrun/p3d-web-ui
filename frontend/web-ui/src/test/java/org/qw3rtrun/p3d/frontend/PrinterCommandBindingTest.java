@@ -75,6 +75,9 @@ class PrinterCommandBindingTest {
     // Jackson encoding, asserting only the status and body bytes a browser can see.
     private final AtomicReference<ControlOutcome> uploadAnswers = new AtomicReference<>();
 
+    /** What the stubbed runtime answers a command with (#226); accepted unless a test says otherwise. */
+    private final AtomicReference<ControlOutcome> sendAnswers = new AtomicReference<>();
+
     private WebTestClient client() {
         PrinterControl control = new PrinterControl() {
             @Override
@@ -93,11 +96,12 @@ class PrinterCommandBindingTest {
             }
 
             @Override
-            public Publisher<Void> send(UUID id, List<GRq<?>> commands) {
+            public Publisher<ControlOutcome> send(UUID id, List<GRq<?>> commands) {
                 received.set(commands.stream()
                         .map(c -> GEncoder.INSTANCE.encode(c.encode()))
                         .toList());
-                return Mono.empty();
+                var answer = sendAnswers.get();
+                return Mono.just(answer == null ? ControlOutcome.accepted(id) : answer);
             }
 
             @Override
@@ -762,5 +766,62 @@ class PrinterCommandBindingTest {
                 .jsonPath("$.machineId").isEqualTo(id.toString())
                 .jsonPath("$.refusal").isEqualTo("WRONG_STATE")
                 .jsonPath("$.reason").isEqualTo("printer " + id + " is not connected");
+    }
+
+    // ------------------------------------------- what a command is answered with (issue #226)
+
+    /** Posts {@code json} to {@code path}, with the runtime answering the command with {@code outcome}. */
+    private WebTestClient.ResponseSpec commandAnswering(String path, String json, ControlOutcome outcome) {
+        sendAnswers.set(outcome);
+        return client().post().uri("/api-printer/" + id + path)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(json)
+                .exchange();
+    }
+
+    // The browser contract every command endpoint held before #226 and still holds when accepted:
+    // 200 and nothing at all in the body.
+    @Test
+    void anAcceptedCommandIsOkWithAnEmptyBody() {
+        commandAnswering("/set-temp", "{\"index\":0,\"temp\":200}", ControlOutcome.accepted(id))
+                .expectStatus().isOk()
+                .expectBody().isEmpty();
+    }
+
+    // Used to be a 200 and a WARN: the aggregate refused the G29 and the browser was told it went.
+    @Test
+    void aCommandTheMachineCannotTakeNowIsAConflictWithItsReasonInTheBody() {
+        commandAnswering("/bed-leveling", "{}", ControlOutcome.wrongState(id,
+                "this machine has not reported both Cap:Z_PROBE and Cap:AUTOLEVEL"))
+                .expectStatus().isEqualTo(HttpStatus.CONFLICT)
+                .expectBody()
+                .jsonPath("$.machineId").isEqualTo(id.toString())
+                .jsonPath("$.refusal").isEqualTo("WRONG_STATE")
+                .jsonPath("$.reason").isEqualTo(
+                        "this machine has not reported both Cap:Z_PROBE and Cap:AUTOLEVEL");
+    }
+
+    @Test
+    void aCommandThatCannotBeSentAsGivenIsABadRequestWithItsReasonInTheBody() {
+        commandAnswering("/set-temp", "{\"index\":1,\"temp\":210}", ControlOutcome.malformed(id,
+                "this machine has only 1 extruder(s), but the command's hotend index is 1"))
+                .expectStatus().isBadRequest()
+                .expectBody()
+                .jsonPath("$.machineId").isEqualTo(id.toString())
+                .jsonPath("$.refusal").isEqualTo("MALFORMED")
+                .jsonPath("$.reason").isEqualTo(
+                        "this machine has only 1 extruder(s), but the command's hotend index is 1");
+    }
+
+    // Used to be a 500 out of openReactor's IllegalArgumentException.
+    @Test
+    void aCommandToAMachineTheFarmDoesNotHoldIsNotFoundWithItsReasonInTheBody() {
+        commandAnswering("/pid/apply", "{\"kp\":22.2,\"ki\":1.08,\"kd\":114}",
+                ControlOutcome.absent(id, "the farm has no machine " + id))
+                .expectStatus().isNotFound()
+                .expectBody()
+                .jsonPath("$.machineId").isEqualTo(id.toString())
+                .jsonPath("$.refusal").isEqualTo("ABSENT")
+                .jsonPath("$.reason").isEqualTo("the farm has no machine " + id);
     }
 }

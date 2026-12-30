@@ -37,8 +37,8 @@ import {useSessionScope} from '../session'
  *   nothing about which command a state answers, so - exactly as `LevelBedCorners` attributes a
  *   `PositionRs` to its own `G28` - this is a heuristic, bounded by the pass being the only thing in
  *   the queue. A machine that never goes `BUSY` within `NO_START_MS` is reported rather than left
- *   "Probing…": the POST answers 200 even when the aggregate refuses (busy, printing, autotuning),
- *   and a refusal is otherwise invisible here.
+ *   "Probing…". A refusal (no probe, offline, busy, printing, autotuning) is not that case: the POST
+ *   answers 409 with a reason, which is shown, and nothing is waited for.
  * - **There is no cancel**, as with an autotune: the pass runs to its `ok`. The emergency stop
  *   (`M112`) is the only way out and it halts the whole machine.
  * - **A failed probe halts the firmware** (`Error:Probing Failed`, then `!!`), which faults the
@@ -217,8 +217,7 @@ function probe() {
             if (probing.value && !startedBusy.value) {
                 probing.value = false
                 notice.value = 'The machine never reported being busy, so no pass is known to have '
-                    + 'run. The server refuses one while the machine is printing, autotuning or '
-                    + 'already busy - the Terminal tab shows what it answered.'
+                    + 'run - the Terminal tab shows what it answered.'
             }
         }, NO_START_MS)
     })

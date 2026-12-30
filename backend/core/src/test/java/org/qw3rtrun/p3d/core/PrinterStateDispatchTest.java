@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d.core;
 
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.control.ControlOutcome.Refusal;
 import org.qw3rtrun.p3d.api.model.MachineConnectionState;
 import org.qw3rtrun.p3d.api.msg.BlockAcknowledged;
 import org.qw3rtrun.p3d.api.msg.BlocksAbandoned;
@@ -53,6 +54,8 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.qw3rtrun.p3d.core.OutcomeAssertions.assertAccepted;
+import static org.qw3rtrun.p3d.core.OutcomeAssertions.assertRefused;
 
 /**
  * The aggregate's own dispatch: which messages it acts on, and what happens to the rest. Used to be
@@ -237,10 +240,13 @@ class PrinterStateDispatchTest {
         var printer = new PrinterState(UUID.randomUUID());
         printer.setEmitter(emitted::add);
 
-        printer.onCommand(MarlinG.INSTANCE.m140(new BigDecimal("60.0")));
+        var outcome = printer.onCommand(MarlinG.INSTANCE.m140(new BigDecimal("60.0")));
 
         assertEquals(List.of(), sent);
         assertEquals(MachineConnectionState.OFFLINE, printer.getConnection().state());
+        // #226: the decision travels back to the request rather than stopping at a WARN.
+        var refused = assertRefused(Refusal.WRONG_STATE, outcome);
+        assertTrue(refused.reason().contains("OFFLINE"), "the reason names the state: " + refused);
     }
 
     // the command direction, which the reflective version never had a test for: routed through
@@ -249,8 +255,8 @@ class PrinterStateDispatchTest {
     void aCommandRoutedThroughTheDispatchStillReachesTheWire() {
         var printer = online();
 
-        printer.onCommand(MarlinG.INSTANCE.m140(new BigDecimal("60.0")));
-        printer.onCommand(MarlinG.INSTANCE.m155(1));
+        assertAccepted(printer.onCommand(MarlinG.INSTANCE.m140(new BigDecimal("60.0"))));
+        assertAccepted(printer.onCommand(MarlinG.INSTANCE.m155(1)));
 
         assertEquals(List.of("M140 S60.00", "M155 S1"), sent);
     }
@@ -266,7 +272,7 @@ class PrinterStateDispatchTest {
     void aCommandWithNoArmIsSentAsItWasGiven() {
         var printer = online();
 
-        printer.onCommand(MarlinG.INSTANCE.firmwareInfo());
+        assertAccepted(printer.onCommand(MarlinG.INSTANCE.firmwareInfo()));
 
         assertEquals(List.of("M115"), sent);
     }
@@ -283,10 +289,11 @@ class PrinterStateDispatchTest {
     void theCommandsThisRouteCannotCarryAreRefusedRatherThanWritten() {
         var printer = online();
 
-        printer.onCommand(new StartSDWrite("JOB.GCO"));
-        printer.onCommand(new StopSDWrite());
-        printer.onCommand(new SetGetLineNumber());
-        printer.onCommand(new FullShutdown());
+        // MALFORMED, as PrinterControlService.whyTheHostOwnsIt answers the same four on /terminal.
+        assertRefused(Refusal.MALFORMED, printer.onCommand(new StartSDWrite("JOB.GCO")));
+        assertRefused(Refusal.MALFORMED, printer.onCommand(new StopSDWrite()));
+        assertRefused(Refusal.MALFORMED, printer.onCommand(new SetGetLineNumber()));
+        assertRefused(Refusal.MALFORMED, printer.onCommand(new FullShutdown()));
 
         assertEquals(List.of(), sent, "none of these may reach the wire through onCommand");
     }
@@ -347,6 +354,7 @@ class PrinterStateDispatchTest {
 
         assertEquals(List.of(), wire(printer, new ReportSettings()),
                 "a command this machine has already refused must not be sent again");
+        assertRefused(Refusal.WRONG_STATE, printer.onCommand(new ReportSettings()));
 
         sent.clear();
         assertEquals(List.of("M501"), wire(printer, new RestoreSettings()),

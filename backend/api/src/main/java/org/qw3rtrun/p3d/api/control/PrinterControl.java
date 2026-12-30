@@ -62,13 +62,25 @@ public interface PrinterControl {
     Publisher<EventMessage> traffic(UUID id);
 
     /**
-     * Sends commands, completing when they are handed over - not when the machine is done.
+     * Sends commands, answering the printer aggregate's decision about them once it has applied
+     * them - not once the machine is done, and not once anything has reached the wire.
      *
      * <p>A list because one user action is not always one command: a relative jog is
      * {@code G91}, the move, then {@code G90} back, applied as one task on the aggregate's thread
-     * so nothing else can land between them and be read in the wrong mode.
+     * so nothing else can land between them and be read in the wrong mode. Every command in the
+     * list is applied whatever the ones before it were answered, and the list answers with the
+     * first refusal among them.
+     *
+     * <p>Refuses rather than throwing, three ways:
+     * {@link ControlOutcome.Refusal#ABSENT} for a machine the farm does not hold,
+     * {@link ControlOutcome.Refusal#WRONG_STATE} for one that cannot take this now (no link, no
+     * probe, busy, nothing measured to apply), and {@link ControlOutcome.Refusal#MALFORMED} for a
+     * command that cannot be sent as given (no target temperature, a hotend the machine lacks, a
+     * command this route does not carry). {@link ControlOutcome.Accepted} means the aggregate
+     * handed every command to the send queue; the proof that one went out is
+     * {@link #traffic(UUID)}.
      */
-    Publisher<Void> send(UUID id, List<GRq<?>> commands);
+    Publisher<ControlOutcome> send(UUID id, List<GRq<?>> commands);
 
     /**
      * Sends one raw line exactly as given, completing when the line has been <strong>accepted into

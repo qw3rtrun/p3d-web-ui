@@ -59,6 +59,12 @@ import java.util.UUID;
  * would make the HTTP contract follow the Marlin command set - so each record translates itself via
  * {@code toMarlin()}. See {@link PrinterCommand}.
  *
+ * <p><strong>Every command endpoint answers the aggregate's decision through {@link Outcomes}</strong>
+ * (#226): 404 for a machine the farm does not hold, 409 for one that cannot take it now, 400 for a
+ * command that cannot be sent as given - each with the {@code Refused} record as its body - and 200
+ * with an empty body when accepted, which means applied by the aggregate, not reached the wire.
+ * Before #226 they answered {@code Mono<Void>}, so a refusal was a 200 and a WARN.
+ *
  * <p><strong>Every reply is an event, never a return value.</strong> {@code /stream} is the one
  * channel for state the machine reports asynchronously - temperature, position, settings dumps, file
  * listings, upload progress - because a reply can also arrive unasked and a caller waiting only for
@@ -83,9 +89,7 @@ import java.util.UUID;
  * than an omission: a completed autotune <strong>stores nothing</strong> - {@code M503} reported the
  * same {@code M301 P22.20 I1.08 D114.00} before and after a finished run - so an operator reviews the
  * constants and applies them explicitly, and Marlin's {@code U1} auto-apply flag is never sent.
- * Bodies are {@code {heater, target, cycles}} and {@code {kp, ki, kd}}; both answer
- * {@code Mono<Void>}, so a run that the aggregate refuses (a heater this machine does not have, a run
- * already going, a busy machine) is a 200 and a WARN, like every other command on this surface.
+ * Bodies are {@code {heater, target, cycles}} and {@code {kp, ki, kd}}.
  * <strong>Hotend only, permanently</strong> - {@code M303 E-1} answers
  * {@code PID Autotune failed! Bad heater id} and {@code M304} answers {@code echo:Unknown command:},
  * so the bed is issue #180. There is no cancel: a run cannot be interrupted and blocks the send
@@ -176,60 +180,67 @@ public class PrinterController {
     }
 
     @PostMapping("/set-temp")
-    public Mono<Void> setTemp(@PathVariable UUID id, @RequestBody Mono<SetHotendTarget> command) {
+    public Mono<ResponseEntity<?>> setTemp(@PathVariable UUID id,
+                                           @RequestBody Mono<SetHotendTarget> command) {
         return send(id, command);
     }
 
     @PostMapping("/set-bed-temp")
-    public Mono<Void> setBedTemp(@PathVariable UUID id, @RequestBody Mono<SetBedTarget> command) {
+    public Mono<ResponseEntity<?>> setBedTemp(@PathVariable UUID id,
+                                              @RequestBody Mono<SetBedTarget> command) {
         return send(id, command);
     }
 
     @PostMapping("/auto-report-temp")
-    public Mono<Void> autoReportTemp(@PathVariable UUID id, @RequestBody Mono<SetTemperatureAutoReport> command) {
+    public Mono<ResponseEntity<?>> autoReportTemp(@PathVariable UUID id,
+                                                  @RequestBody Mono<SetTemperatureAutoReport> command) {
         return send(id, command);
     }
 
     @PostMapping("/report-temp")
-    public Mono<Void> reportTemp(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> reportTemp(@PathVariable UUID id) {
         return send(id, new RequestTemperatureReport(null));
     }
 
     // G28: naming no axis homes everything, Marlin's own default.
     @PostMapping("/home")
-    public Mono<Void> home(@PathVariable UUID id, @RequestBody Mono<HomeAxes> command) {
+    public Mono<ResponseEntity<?>> home(@PathVariable UUID id,
+                                        @RequestBody Mono<HomeAxes> command) {
         return send(id, command);
     }
 
     // A relative move reaches the machine as G91, the move, G90 - sent as one unit (see MoveAxes)
     // so nothing can land between them and be read in the wrong mode.
     @PostMapping("/move")
-    public Mono<Void> move(@PathVariable UUID id, @RequestBody Mono<MoveAxes> command) {
+    public Mono<ResponseEntity<?>> move(@PathVariable UUID id,
+                                        @RequestBody Mono<MoveAxes> command) {
         return send(id, command);
     }
 
     // One corner of the manual levelling wizard (#175): hop, travel, descend, as one request so
     // nothing can interleave a descend between the hop and the travel - see MoveToBedCorner.
     @PostMapping("/bed-corner")
-    public Mono<Void> moveToBedCorner(@PathVariable UUID id,
-                                      @RequestBody Mono<MoveToBedCorner> command) {
+    public Mono<ResponseEntity<?>> moveToBedCorner(@PathVariable UUID id,
+                                                   @RequestBody Mono<MoveToBedCorner> command) {
         return send(id, command);
     }
 
     // G29, bare - the configured probing pass of whichever leveling build the machine has (see
     // LevelBed). 200 means accepted, not finished: a pass holds the command queue for as long as the
     // probe takes, answering echo:busy: processing throughout, so the browser watches the connection
-    // go BUSY and back. Refused by the aggregate on a machine without Cap:Z_PROBE and Cap:AUTOLEVEL,
-    // or one that is busy, printing or autotuning. Nothing is stored; /store-settings is the M500.
+    // go BUSY and back. A 409 on a machine without Cap:Z_PROBE and Cap:AUTOLEVEL, or one that is
+    // busy, printing or autotuning. Nothing is stored; /store-settings is the M500.
     @PostMapping("/bed-leveling")
-    public Mono<Void> levelBed(@PathVariable UUID id, @RequestBody Mono<LevelBed> command) {
+    public Mono<ResponseEntity<?>> levelBed(@PathVariable UUID id,
+                                            @RequestBody Mono<LevelBed> command) {
         return send(id, command);
     }
 
     // M420 V1 - the mesh the firmware holds, printed; it arrives on /stream as one BedMeshReport,
     // as G29's own printout does. A read: no S, Z or L word can ride on it - see ReadBedMesh.
     @PostMapping("/bed-leveling/mesh")
-    public Mono<Void> readBedMesh(@PathVariable UUID id, @RequestBody Mono<ReadBedMesh> command) {
+    public Mono<ResponseEntity<?>> readBedMesh(@PathVariable UUID id,
+                                               @RequestBody Mono<ReadBedMesh> command) {
         return send(id, command);
     }
 
@@ -242,8 +253,8 @@ public class PrinterController {
     // and neither aborted it (both were queued and answered after it ended), so /emergency-stop is
     // the only way out and it halts the whole machine.
     @PostMapping("/pid/autotune")
-    public Mono<Void> startPidAutotune(@PathVariable UUID id,
-                                       @RequestBody Mono<StartPidAutotune> command) {
+    public Mono<ResponseEntity<?>> startPidAutotune(@PathVariable UUID id,
+                                                    @RequestBody Mono<StartPidAutotune> command) {
         return send(id, command);
     }
 
@@ -253,28 +264,29 @@ public class PrinterController {
     // effect. Refused by the aggregate when no finished run is waiting, or when its result has
     // already been written; the browser's disabled button is advice, not the gate.
     @PostMapping("/pid/apply")
-    public Mono<Void> applyPidConstants(@PathVariable UUID id,
-                                        @RequestBody Mono<ApplyPidConstants> command) {
+    public Mono<ResponseEntity<?>> applyPidConstants(@PathVariable UUID id,
+                                                     @RequestBody Mono<ApplyPidConstants> command) {
         return send(id, command);
     }
 
     // Marlin's 0..255 scale; zero is sent as M107, not M106 S0.
     @PostMapping("/fan")
-    public Mono<Void> fan(@PathVariable UUID id, @RequestBody Mono<SetFanSpeed> command) {
+    public Mono<ResponseEntity<?>> fan(@PathVariable UUID id,
+                                       @RequestBody Mono<SetFanSpeed> command) {
         return send(id, command);
     }
 
     // A POST with a body, not a link a stray GET could trigger - this write outlives the connection.
     @PostMapping("/store-settings")
-    public Mono<Void> storeSettings(@PathVariable UUID id,
-                                    @RequestBody Mono<StoreSettings> command) {
+    public Mono<ResponseEntity<?>> storeSettings(@PathVariable UUID id,
+                                                 @RequestBody Mono<StoreSettings> command) {
         return send(id, command);
     }
 
     // M503's dump arrives as one SettingsReport, kept by the aggregate so a tab opened late still
     // gets the report rather than an empty table.
     @PostMapping("/settings/read")
-    public Mono<Void> readSettings(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> readSettings(@PathVariable UUID id) {
         return send(id, new ReadSettings());
     }
 
@@ -282,126 +294,129 @@ public class PrinterController {
     // the aggregate's kept run, same as /settings/read. Nothing gates it - no capability names it
     // and no refusal of it has been measured.
     @PostMapping("/endstops/read")
-    public Mono<Void> readEndstops(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> readEndstops(@PathVariable UUID id) {
         return send(id, new ReadEndstops());
     }
 
     @PostMapping("/settings/revert")
-    public Mono<Void> revertSettings(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> revertSettings(@PathVariable UUID id) {
         return send(id, new RevertSettings());
     }
 
     @PostMapping("/settings/defaults")
-    public Mono<Void> resetSettingsToDefaults(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> resetSettingsToDefaults(@PathVariable UUID id) {
         return send(id, new ResetSettingsToDefaults());
     }
 
     // The verdict arrives on the stream as an EepromReport carrying the firmware's words verbatim.
     @PostMapping("/settings/validate")
-    public Mono<Void> validateSettings(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> validateSettings(@PathVariable UUID id) {
         return send(id, new ValidateSettings());
     }
 
     // M92, steps per millimetre: live memory only, so an operator can try a value and print before
     // committing it with /store-settings. A null axis is left alone - it is not the same as zero.
     @PostMapping("/settings/steps-per-unit")
-    public Mono<Void> setStepsPerUnit(@PathVariable UUID id,
-                                      @RequestBody Mono<SetStepsPerUnit> command) {
+    public Mono<ResponseEntity<?>> setStepsPerUnit(@PathVariable UUID id,
+                                                   @RequestBody Mono<SetStepsPerUnit> command) {
         return send(id, command);
     }
 
     // M203, mm/second - not the same unit as a move's F, which is mm/minute.
     @PostMapping("/settings/max-feedrate")
-    public Mono<Void> setMaxFeedrates(@PathVariable UUID id,
-                                      @RequestBody Mono<SetMaxFeedrates> command) {
+    public Mono<ResponseEntity<?>> setMaxFeedrates(@PathVariable UUID id,
+                                                   @RequestBody Mono<SetMaxFeedrates> command) {
         return send(id, command);
     }
 
     // M201, mm/s^2 - the hardware ceiling; Marlin applies the lower of this and /settings/acceleration.
     @PostMapping("/settings/max-acceleration")
-    public Mono<Void> setMaxAccelerations(@PathVariable UUID id,
-                                          @RequestBody Mono<SetMaxAccelerations> command) {
+    public Mono<ResponseEntity<?>> setMaxAccelerations(@PathVariable UUID id,
+                                                       @RequestBody Mono<SetMaxAccelerations> command) {
         return send(id, command);
     }
 
     // M204 P R T - clamped by /settings/max-acceleration, so a value above that ceiling changes nothing.
     @PostMapping("/settings/acceleration")
-    public Mono<Void> setAccelerations(@PathVariable UUID id,
-                                       @RequestBody Mono<SetAccelerations> command) {
+    public Mono<ResponseEntity<?>> setAccelerations(@PathVariable UUID id,
+                                                    @RequestBody Mono<SetAccelerations> command) {
         return send(id, command);
     }
 
     // M205 B S T J - the jerk words it also carries are deliberately not exposed: a build using
     // junction deviation ignores them while appearing to accept them.
     @PostMapping("/settings/advanced")
-    public Mono<Void> setAdvancedMotion(@PathVariable UUID id,
-                                        @RequestBody Mono<SetAdvancedMotion> command) {
+    public Mono<ResponseEntity<?>> setAdvancedMotion(@PathVariable UUID id,
+                                                     @RequestBody Mono<SetAdvancedMotion> command) {
         return send(id, command);
     }
 
     // M206 X Y Z, added to every position after homing - a null axis is left alone, not zeroed.
     @PostMapping("/settings/home-offset")
-    public Mono<Void> setHomeOffset(@PathVariable UUID id,
-                                    @RequestBody Mono<SetHomeOffset> command) {
+    public Mono<ResponseEntity<?>> setHomeOffset(@PathVariable UUID id,
+                                                 @RequestBody Mono<SetHomeOffset> command) {
         return send(id, command);
     }
 
     // M114's answer arrives on the stream as PositionReported, not from this call.
     @PostMapping("/position")
-    public Mono<Void> position(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> position(@PathVariable UUID id) {
         return send(id, new RequestPosition());
     }
 
     // M21 is also the only way to tell whether a card is present: success shows up as SdCardOk on
     // the stream (the machine's own "echo:SD card ok"), anything else reads as no card.
     @PostMapping("/sd/mount")
-    public Mono<Void> mountCard(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> mountCard(@PathVariable UUID id) {
         return send(id, new MountCard());
     }
 
     @PostMapping("/sd/release")
-    public Mono<Void> releaseCard(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> releaseCard(@PathVariable UUID id) {
         return send(id, new ReleaseCard());
     }
 
     // M20's listing arrives on the stream as one SdFileList, assembled from the several lines the
     // firmware writes.
     @PostMapping("/sd/list")
-    public Mono<Void> listFiles(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> listFiles(@PathVariable UUID id) {
         return send(id, new ListFiles());
     }
 
     @PostMapping("/sd/delete")
-    public Mono<Void> deleteFile(@PathVariable UUID id, @RequestBody Mono<DeleteFile> command) {
+    public Mono<ResponseEntity<?>> deleteFile(@PathVariable UUID id,
+                                              @RequestBody Mono<DeleteFile> command) {
         return send(id, command);
     }
 
     @PostMapping("/sd/print")
-    public Mono<Void> printFile(@PathVariable UUID id, @RequestBody Mono<PrintFile> command) {
+    public Mono<ResponseEntity<?>> printFile(@PathVariable UUID id,
+                                             @RequestBody Mono<PrintFile> command) {
         return send(id, command);
     }
 
     // The three that act on whatever is already printing, so none takes a body. M24 here is a
     // resume, which is the same command /sd/print ends with - see ResumeSdPrint.
     @PostMapping("/sd/pause")
-    public Mono<Void> pauseSdPrint(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> pauseSdPrint(@PathVariable UUID id) {
         return send(id, new PauseSdPrint());
     }
 
     @PostMapping("/sd/resume")
-    public Mono<Void> resumeSdPrint(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> resumeSdPrint(@PathVariable UUID id) {
         return send(id, new ResumeSdPrint());
     }
 
     @PostMapping("/sd/stop")
-    public Mono<Void> stopSdPrint(@PathVariable UUID id) {
+    public Mono<ResponseEntity<?>> stopSdPrint(@PathVariable UUID id) {
         return send(id, new StopSdPrint());
     }
 
     // Progress and completion both arrive on the stream as SdUploadProgressed; the bytes themselves
     // are posted to /api-files first and only named here (see UploadToCard).
     @PostMapping("/sd/upload")
-    public Mono<ResponseEntity<?>> uploadToCard(@PathVariable UUID id, @RequestBody Mono<UploadToCard> command) {
+    public Mono<ResponseEntity<?>> uploadToCard(@PathVariable UUID id,
+                                                @RequestBody Mono<UploadToCard> command) {
         return command.flatMap(c -> Mono.from(
                         printers.uploadToCard(id, c.fileId(), c.binary(), c.trim(), c.preheat())))
                 .map(Outcomes::of);
@@ -445,13 +460,13 @@ public class PrinterController {
         return Flux.from(printers.traffic(id));
     }
 
-    private Mono<Void> send(UUID id, Mono<? extends PrinterCommand> command) {
+    private Mono<ResponseEntity<?>> send(UUID id, Mono<? extends PrinterCommand> command) {
         return command.flatMap(c -> send(id, c));
     }
 
     // The only place a request body becomes G-code; PrinterControl.send takes the resulting list
     // as a unit, which is what lets MoveAxes#toMarlin() answer with G91/move/G90 safely.
-    private Mono<Void> send(UUID id, PrinterCommand command) {
-        return Mono.from(printers.send(id, command.toMarlin()));
+    private Mono<ResponseEntity<?>> send(UUID id, PrinterCommand command) {
+        return Mono.from(printers.send(id, command.toMarlin())).map(Outcomes::of);
     }
 }

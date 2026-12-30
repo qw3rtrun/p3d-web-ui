@@ -333,9 +333,9 @@ class PidAutotuneIntegrationTest extends FarmIntegrationTest {
         connectAndSettle(id, printer);
 
         command(id, "/pid/autotune", "{\"heater\":-1,\"target\":60,\"cycles\":3}")
-                .expectStatus().isOk();
+                .expectStatus().isBadRequest();
         command(id, "/pid/autotune", "{\"heater\":5,\"target\":200,\"cycles\":3}")
-                .expectStatus().isOk();
+                .expectStatus().isBadRequest();
 
         // Bounded, because the claim is a negative.
         quiet();
@@ -386,7 +386,7 @@ class PidAutotuneIntegrationTest extends FarmIntegrationTest {
         command(id, "/pid/autotune", RUN_3).expectStatus().isOk();
         awaitCommand(printer, M303_3);
 
-        command(id, "/pid/autotune", RUN_3).expectStatus().isOk();
+        command(id, "/pid/autotune", RUN_3).expectStatus().isEqualTo(409);
 
         quiet();
         assertEquals(List.of(M303_3), withoutSdStatusPoll(printer),
@@ -409,7 +409,7 @@ class PidAutotuneIntegrationTest extends FarmIntegrationTest {
         var id = register("no result", printer);
         connectAndSettle(id, printer);
 
-        command(id, "/pid/apply", APPLY).expectStatus().isOk();
+        command(id, "/pid/apply", APPLY).expectStatus().isEqualTo(409);
 
         quiet();
         assertTrue(withoutSdStatusPoll(printer).isEmpty(),
@@ -429,8 +429,8 @@ class PidAutotuneIntegrationTest extends FarmIntegrationTest {
         var printer = machine(MockPrinter.marlin());
         var id = register("not dialled", printer);
 
-        command(id, "/pid/autotune", RUN_3).expectStatus().isOk();
-        command(id, "/pid/apply", APPLY).expectStatus().isOk();
+        command(id, "/pid/autotune", RUN_3).expectStatus().isEqualTo(409);
+        command(id, "/pid/apply", APPLY).expectStatus().isEqualTo(409);
 
         quiet();
         assertEquals(0, printer.sessions(),

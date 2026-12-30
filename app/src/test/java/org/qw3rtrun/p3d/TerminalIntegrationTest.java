@@ -307,10 +307,10 @@ class TerminalIntegrationTest extends FarmIntegrationTest {
         connectAndSettle(id, printer);
         awaitCapability(id, "EEPROM");
 
-        // The aggregate's route: refused for a tool this machine does not have, and silently.
+        // The aggregate's route: refused for a tool this machine does not have - a 400 since #226, and nothing sent.
         // M27 is filtered throughout this file: SdStatusPoll (#147) asks this connected,
         // SD-capable machine on its own three-second clock, regardless of what a test is about.
-        command(id, "/set-temp", "{\"index\":1,\"temp\":200}").expectStatus().isOk();
+        command(id, "/set-temp", "{\"index\":1,\"temp\":200}").expectStatus().isBadRequest();
         quiet();
         assertTrue(withoutSdStatusPoll(printer).isEmpty(),
                 "the aggregate checks the tool index and drops this one; it reached " + id

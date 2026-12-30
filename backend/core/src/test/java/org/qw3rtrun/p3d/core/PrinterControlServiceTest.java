@@ -9,6 +9,7 @@ import org.qw3rtrun.p3d.api.model.MachineConnectionState;
 import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.model.MachineSpec;
 import org.qw3rtrun.p3d.api.msg.MRegisteredEvent;
+import org.qw3rtrun.p3d.g.marlin.command.ReportHotendTemperature;
 import org.reactivestreams.Publisher;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
@@ -146,6 +147,27 @@ class PrinterControlServiceTest {
                 .assertNext(outcome -> {
                     var refused = refusalOf(outcome);
                     assertEquals(ControlOutcome.Refusal.ABSENT, refused.refusal());
+                    assertEquals(nobody, refused.machineId(), "the refusal names the machine asked");
+                })
+                .verifyComplete();
+
+        assertNull(manager.runtimeOf(nobody), "a machine that does not exist got a runtime anyway");
+    }
+
+    /**
+     * A command to an id the farm does not hold is {@code ABSENT} (#226) - it used to be
+     * {@code openReactor}'s {@code IllegalArgumentException}, a 500 at the web edge - and opens no
+     * runtime, for the reason the upload above gives.
+     */
+    @Test
+    void aCommandToAMachineTheFarmDoesNotHaveIsAbsentAndOpensNoRuntime() {
+        var manager = managerFor(directoryHolding(UUID.randomUUID()));
+        var control = new PrinterControlService(manager, new SdUploader(manager, storeThatMustNotBeAsked()));
+        var nobody = UUID.randomUUID();
+
+        StepVerifier.create(control.send(nobody, List.of(new ReportHotendTemperature())))
+                .assertNext(outcome -> {
+                    var refused = OutcomeAssertions.assertRefused(ControlOutcome.Refusal.ABSENT, outcome);
                     assertEquals(nobody, refused.machineId(), "the refusal names the machine asked");
                 })
                 .verifyComplete();

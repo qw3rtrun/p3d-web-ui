@@ -75,7 +75,7 @@ class BootVuejsApplicationTests {
                 }
 
                 @Override
-                public Publisher<Void> send(UUID id, List<GRq<?>> commands) {
+                public Publisher<ControlOutcome> send(UUID id, List<GRq<?>> commands) {
                     throw new UnsupportedOperationException("not expected during a context load");
                 }
 

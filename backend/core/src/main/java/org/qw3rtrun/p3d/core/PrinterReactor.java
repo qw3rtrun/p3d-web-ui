@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d.core;
 
 import lombok.extern.slf4j.Slf4j;
+import org.qw3rtrun.p3d.api.control.ControlOutcome;
 import org.qw3rtrun.p3d.api.model.ConnectionStatus;
 import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.model.MachineSpec;
@@ -955,12 +956,29 @@ public class PrinterReactor {
     }
 
 
-    public Mono<Void> handle(List<GRq<?>> commands) {
+    /**
+     * Applies the whole list as one task on the aggregate's thread and answers its decision: every
+     * command is applied in order whatever was answered before it - a jog's trailing {@code G90}
+     * still goes out, an apply's {@code M500} still sees its refused {@code M301} - and the list
+     * answers with the first refusal among them, otherwise accepted.
+     */
+    public Mono<ControlOutcome> handle(List<GRq<?>> commands) {
         return Mono.just(commands)
                 .publishOn(executor)
                 .doOnNext(batch -> batch.forEach(cmd -> log.info("-> {}", cmd)))
-                .doOnNext(batch -> batch.forEach(printer::onCommand))
-                .then();
+                .map(this::apply);
+    }
+
+    // on executor, always.
+    private ControlOutcome apply(List<GRq<?>> batch) {
+        ControlOutcome first = null;
+        for (var command : batch) {
+            var outcome = printer.onCommand(command);
+            if (first == null && outcome instanceof ControlOutcome.Refused) {
+                first = outcome;
+            }
+        }
+        return first != null ? first : ControlOutcome.accepted(printer.getId());
     }
 
     private void onEvent(Object report) {

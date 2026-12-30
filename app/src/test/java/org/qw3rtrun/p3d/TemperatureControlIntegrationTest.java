@@ -167,7 +167,7 @@ class TemperatureControlIntegrationTest extends FarmIntegrationTest {
         // refusal below reads the aggregate's own extruder count.
         connectAndSettle(id, printer);
 
-        command(id, "/set-temp", "{\"index\":1,\"temp\":210}").expectStatus().isOk();
+        command(id, "/set-temp", "{\"index\":1,\"temp\":210}").expectStatus().isBadRequest();
 
         // Give anything that was going to be written its chance, then assert it was not.
         quiet();
@@ -215,7 +215,7 @@ class TemperatureControlIntegrationTest extends FarmIntegrationTest {
         var printer = machine(MockPrinter.marlin());
         var id = register("not dialled", printer);
 
-        command(id, "/set-temp", "{\"temp\":210}").expectStatus().isOk();
+        command(id, "/set-temp", "{\"temp\":210}").expectStatus().isEqualTo(409);
 
         quiet();
         assertEquals(0, printer.sessions(),

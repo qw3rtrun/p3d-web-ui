@@ -334,7 +334,12 @@ async function guarded(work: () => Promise<unknown>) {
 function read() {
     reading.value = true
     void guarded(async () => {
-        await api.readSettings()
+        try {
+            await api.readSettings()
+        } catch (error) {
+            reading.value = false
+            throw error
+        }
         window.setTimeout(() => {
             if (reading.value) {
                 reading.value = false

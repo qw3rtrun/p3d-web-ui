@@ -421,6 +421,27 @@ describe('StorageTab: the preheat tick', () => {
     })
 })
 
+describe('StorageTab: the file name on the way to the server', () => {
+    // #218: a header value is a ByteString, so the browser's fetch throws on a raw `Ёлка.gcode`
+    // before anything is sent. The name travels percent-encoded, marked so the server decodes it.
+    it('sends a Cyrillic name percent-encoded and marked as such', async () => {
+        tab = await mountTab()
+
+        await choose(tab, 'Ёлка 20mm.gcode')
+        await buttonSaying(tab, 'Upload').trigger('click')
+        await flushPromises()
+
+        const call = vi.mocked(fetch).mock.calls.find(([path, init]) =>
+            path === '/api-files' && (init?.method ?? 'GET').toUpperCase() === 'POST')
+        const headers = new Headers(call?.[1]?.headers)
+        const name = headers.get('X-File-Name') ?? ''
+        expect(name).toBe('%D0%81%D0%BB%D0%BA%D0%B0%2020mm.gcode')
+        expect(headers.get('X-File-Name-Encoding')).toBe('uri')
+        expect([...name].every(ch => ch.charCodeAt(0) <= 0x7f)).toBe(true)
+        expect(decodeURIComponent(name)).toBe('Ёлка 20mm.gcode')
+    })
+})
+
 describe('StorageTab: the progress card', () => {
     it('badges the temperatures a progress event says were heated', async () => {
         tab = await mountTab()

@@ -1070,7 +1070,7 @@ public class PrinterReactor {
     }
 
     private static String describe(Throwable cause) {
-        if (cause instanceof ClosedByPeer) {
+        if (cause instanceof ClosedByPeer || cause instanceof HostTerminal.LinkSilent) {
             return cause.getMessage();
         }
         var root = cause.getCause() == null ? cause : cause.getCause();

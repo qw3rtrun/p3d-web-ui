@@ -92,6 +92,17 @@ tasks.named("processResources") {
     dependsOn("copyVueFiles")
 }
 
+// A library: the runnable application is StandaloneApp in :app, so this module has no main class
+// and no boot jar of its own. The Boot plugin stays applied for what it adds to compilation
+// (-parameters, which the controllers' unnamed @PathVariables rely on).
+tasks.named('bootJar') {
+    enabled = false
+}
+
+tasks.named('bootRun') {
+    enabled = false
+}
+
 tasks.named('test') {
     useJUnitPlatform()
 }

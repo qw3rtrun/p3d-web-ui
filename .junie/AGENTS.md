@@ -96,11 +96,11 @@ The project is a multi-module Gradle project composed of:
   ./gradlew :backend:core:test --rerun
   ```
 
-- **Frontend (Vitest) tests**: these are not wired into Gradle's `test` task; run them with npm from
-  `frontend/web-ui/src/frontend`:
+- **Frontend (Vitest) tests**: `check` runs them as `:frontend:web-ui:testFrontend` (`npm run test`
+  on the plugin-managed Node in `frontend/web-ui/.node`), next to `checkFrontend` (`vue-tsc --noEmit`):
   ```bash
-  npm test          # vitest run
-  npm run type-check
+  ./gradlew :frontend:web-ui:testFrontend
+  ./gradlew :frontend:web-ui:check
   ```
 
 ### Guidelines for Adding New Tests

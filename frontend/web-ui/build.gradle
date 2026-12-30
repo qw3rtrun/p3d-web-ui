@@ -67,6 +67,21 @@ frontend {
     checkScript.set("run type-check")
 }
 
+// The Vitest suites, on the plugin's own Node, as a task of their own so a failing test names
+// itself as `:frontend:web-ui:testFrontend` rather than hiding behind checkFrontend's vue-tsc.
+// `vitest run` transforms the sources itself; nothing here needs assembleFrontend's Vite build.
+def testFrontend = tasks.register("testFrontend", org.siouan.frontendgradleplugin.infrastructure.gradle.RunNpmTaskType) {
+    group = "Frontend"
+    description = "Runs the Vitest suites (npm run test)."
+    dependsOn("installFrontend")
+    mustRunAfter("checkFrontend")
+    args.set("run test")
+}
+
+tasks.named("check") {
+    dependsOn(testFrontend)
+}
+
 tasks.register("copyVueFiles", Copy) {
     dependsOn("assembleFrontend")
     from "${buildDir}/dist"

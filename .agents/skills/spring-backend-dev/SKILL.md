@@ -1804,10 +1804,20 @@ The design, and the two places it deliberately differs from its neighbours:
     the bus lags. `FarmEvents` logs `a farm-wide subscriber detached (<signal>)`; `:app`'s
     `SseHeartbeatIntegrationTest` greps for `(cancel)`.
   - **An in-process subscriber of `PrinterReactor.updates()` is ended by the same rule**, and it is
-    not a browser that reconnects: `JobFeeder.watchTheLink`/`watchForAbandonedBlocks` end their
-    watch silently (`.next()` completes empty) if they fall 256+256 (CatchUp plus `publishOn`'s
-    prefetch) behind - possible only if the machine's own thread, which delivers to them, is held
-    for that many emissions. Named, not fixed; before #241 the same overflow cost them one event silently.
+    not a browser that reconnects, so `JobFeeder`'s two watchers **resubscribe** - they fall
+    256+256 (CatchUp plus `publishOn`'s prefetch) behind only if the machine's own thread, which
+    delivers to them, is held for that many emissions. The contract: a watcher whose stream ends
+    while its feed is live and the reactor is not stopped (`PrinterReactor.isStopped()`) listens
+    again, at most `JobFeeder.MAX_GAPS` (16) times per feed, after which the job is **failed**
+    rather than left unwatched; a disposed watcher (every `stop`/`finished`) never resubscribes.
+    **The snapshot is not enough on its own** - a link that dropped and came back inside the gap
+    snapshots as `IDLE`, and `BlocksAbandoned` is never in a snapshot (#85) - so the aggregate
+    counts both (`PrinterState.sessionsStarted()`/`abandonments()`, plain, confined, incremented
+    before the event is emitted), and each resubscription's first element, delivered on the
+    machine's thread after the new subscription is already listening, compares the count with the
+    one the watch opened at; a change fails the job. `JobFeederStreamGapTest` is the specification:
+    a real reactor and `CatchUp`, the aggregate's thread held while 1,200 events overflow both
+    watchers, the event put in the gap; removing the count comparison turns its two gap-hidden cases red.
 
 ## Shutdown - the farm lets go before the web layer waits for it
 

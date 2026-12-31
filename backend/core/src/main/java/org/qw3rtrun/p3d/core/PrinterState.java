@@ -194,6 +194,14 @@ public class PrinterState implements PrinterAggregate {
     // see on(CapabilitiesReport)'s javadoc (#154).
     private boolean handshakeTailStarted;
 
+    // how many sessions have started and how many abandonments have crossed, ever - witnesses, not
+    // state: JobFeeder compares them across a gap in its watch of updates() (#241), since neither
+    // fact is in snapshot(). Confined to this machine's thread, where both are written before the
+    // event they count is emitted, and where JobFeeder reads them (an updates() element, which
+    // publishOn(executor) delivers there).
+    private long sessionsStarted;
+    private long abandonments;
+
     // the job this host is streaming here, or null (#227). Written only by onHostFeed on this
     // machine's thread; volatile because busyWith() is read off it, like the controls' values.
     // Deliberately not reset by onOnline: a link drop ends the feed through JobFeeder's own
@@ -1063,6 +1071,7 @@ public class PrinterState implements PrinterAggregate {
         autoReports.sessionStarted();
         handshakeTailStarted = false;
         applyRefused = false;
+        sessionsStarted++;
         emitter.accept(new SessionStarted());
         var change = connection.linkEstablished();
         if (change == null) {
@@ -1154,7 +1163,18 @@ public class PrinterState implements PrinterAggregate {
         log.warn("{}: {} block(s) this host had framed were abandoned when the session was"
                         + " renumbered after a Resend: for line {} it could not answer",
                 id, abandoned.blocks(), abandoned.lineNumber());
+        abandonments++;
         emitter.accept(abandoned);
+    }
+
+    /** Sessions this aggregate has seen start; read on this machine's thread only. */
+    long sessionsStarted() {
+        return sessionsStarted;
+    }
+
+    /** {@link BlocksAbandoned} that have crossed this aggregate; read on this machine's thread only. */
+    long abandonments() {
+        return abandonments;
     }
 
     /** {@code busy:} - the machine is working and will not answer for a while. */

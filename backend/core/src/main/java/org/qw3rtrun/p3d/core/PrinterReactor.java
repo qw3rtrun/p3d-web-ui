@@ -823,6 +823,24 @@ public class PrinterReactor {
     }
 
     /**
+     * {@link PrinterState#sessionsStarted()} and {@link PrinterState#abandonments()} - <strong>not</strong>
+     * caller-thread reads like the six above: call them only on this machine's own thread, which is
+     * where an {@link #updates()} element is delivered. {@code JobFeeder}'s watchers do exactly that.
+     */
+    long sessionsStarted() {
+        return printer.sessionsStarted();
+    }
+
+    long abandonments() {
+        return printer.abandonments();
+    }
+
+    /** Whether {@link #stop()} has run: an {@link #updates()} that ends after it is ended for good. */
+    boolean isStopped() {
+        return stopped.get();
+    }
+
+    /**
      * Passes an edited spec to the aggregate - see {@code PrinterReactorManager.onSpecDeclared}.
      * Queued on this machine's thread rather than applied on the roster's, so the edit is ordered
      * against this machine's commands instead of racing them; the caller is a listener inside a

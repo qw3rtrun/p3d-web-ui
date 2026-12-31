@@ -395,7 +395,9 @@ public class JobFeeder {
                 "M104 S0",
                 "M140 S0",
                 "M83",
-                "G1 E-2 F2400"));
+                "G1 E-2 F2400"))
+                .subscribe(ignored -> {
+                }, cause -> log.warn("{} was not cooled down: {}", machineId, cause.getMessage()));
     }
 
     /**

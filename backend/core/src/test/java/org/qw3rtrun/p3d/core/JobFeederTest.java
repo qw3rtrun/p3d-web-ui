@@ -3,6 +3,7 @@ package org.qw3rtrun.p3d.core;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.qw3rtrun.p3d.api.control.ControlOutcome;
 import org.qw3rtrun.p3d.api.control.ControlOutcome.Refusal;
 import org.qw3rtrun.p3d.api.msg.BlockAcknowledged;
@@ -21,6 +22,7 @@ import org.qw3rtrun.p3d.api.jobs.JobService;
 import org.qw3rtrun.p3d.api.jobs.JobState;
 import org.qw3rtrun.p3d.api.jobs.JobStateChanged;
 import org.qw3rtrun.p3d.api.model.ConnectionDetails;
+import org.qw3rtrun.p3d.api.model.MachineSpec;
 import org.qw3rtrun.p3d.api.msg.BlocksAbandoned;
 import org.qw3rtrun.p3d.api.msg.EventMessage;
 import org.reactivestreams.Publisher;
@@ -38,6 +40,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
@@ -66,6 +69,9 @@ class JobFeederTest {
 
     /** Everything the feeder told the farm, in order. */
     private final List<Object> published = new ArrayList<>();
+
+    /** Every block the aggregate's own sender wrote - the handshake, then whatever a test cleared it for. */
+    private final List<String> fromTheAggregate = new ArrayList<>();
 
     /** Every block that reached the transport - what {@code feed} would have written. */
     private final List<String> onTheWire = new ArrayList<>();
@@ -105,10 +111,7 @@ class JobFeederTest {
     // a running job's machine is linked; an OFFLINE fixture would hand the link watcher a snapshot
     // saying the link is gone, which only went unnoticed while the feed was registered after it.
     {
-        printer.onOnline(new GSender(this::nothingToTheWire));
-    }
-
-    private void nothingToTheWire(String handshake) {
+        printer.onOnline(new GSender(fromTheAggregate::add));
     }
 
     private final PrinterReactorManager reactors =
@@ -387,41 +390,45 @@ class JobFeederTest {
         assertNull(printer.busyWith(), "stopped as " + to);
     }
 
-    /** The cool-down a cancel sends is the feeder's own interjection and must not be refused by its gate. */
-    @Test
-    void theCoolDownAfterACancelStillReachesTheMachine() {
-        var interjected = new ArrayList<List<String>>();
-        var coolingReactor = new PrinterReactor(
-                new TerminalManager(new ConnectionDetails("localhost", 8099)), printer, event -> {
-                }, ConnectionPolicy.standard(), Schedulers.immediate(), Schedulers.immediate()) {
-            @Override
-            public Mono<Void> feed(Publisher<String> blocks) {
-                return Flux.from(blocks).doOnNext(onTheWire::add).then();
-            }
-
-            @Override
-            public Mono<Void> interject(List<String> blocks) {
-                interjected.add(blocks);
-                return Mono.empty();
-            }
-        };
-        var coolingManager = new PrinterReactorManager(new PrinterDirectory(), uuid -> printer, event -> {
-        }) {
-            @Override
-            public PrinterReactor runtimeOf(UUID uuid) {
-                return machineId.equals(uuid) ? coolingReactor : null;
-            }
-        };
-        var cooling = new JobFeeder(coolingManager, new OneFile(), new NoQueue(), published::add);
+    /**
+     * The cool-down a cancel sends crosses the real reactor and aggregate (#236) and is not refused
+     * by the host-feed gate it is the end of: asserted as the bytes the aggregate wrote after the
+     * cancel, every hotend {@code extruderCount()} names and a {@code G92} retract with no
+     * {@code M83}.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void theCoolDownAfterACancelStillReachesTheMachine(int extruders) {
+        if (extruders > 1) {
+            printer.declared(new MachineSpec(null, extruders, List.of(), Set.of(), Set.of()));
+        }
         printer.onEvent(new BlockAcknowledged(1, 0));
-        cooling.onJobStarted(started());
+        feeder.onJobStarted(started());
         theFileSays("G21\nG90\n");
+        fromTheAggregate.clear();
 
-        cooling.onJobStopped(stoppedAs(JobState.CANCELLED));
+        feeder.onJobStopped(stoppedAs(JobState.CANCELLED));
 
         assertEquals(List.of("G21", "G90"), onTheWire, "the feed's own blocks went out");
-        assertEquals(1, interjected.size(), "the cool-down went out: " + interjected);
-        assertTrue(interjected.getFirst().contains("M104 S0"), "cool-down " + interjected);
+        var expected = new ArrayList<>(List.of("M107"));
+        for (int tool = 0; tool < extruders; tool++) {
+            expected.add("M104 S0.00 T" + tool);
+        }
+        expected.addAll(List.of("M140 S0.00", "G92 E0", "G1 E-2 F2400"));
+        assertEquals(expected, fromTheAggregate, "what the aggregate wrote after the cancel");
+    }
+
+    /** A pause keeps the machine hot and positioned for the resume, so nothing is cooled. */
+    @Test
+    void aPauseIsNotCooledDown() {
+        printer.onEvent(new BlockAcknowledged(1, 0));
+        feeder.onJobStarted(started());
+        theFileSays("G21\n");
+        fromTheAggregate.clear();
+
+        feeder.onJobStopped(stoppedAs(JobState.PAUSED));
+
+        assertEquals(List.of(), fromTheAggregate);
     }
 
     // ------------------------------------------------------------------ the collaborators

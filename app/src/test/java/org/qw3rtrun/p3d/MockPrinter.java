@@ -1818,7 +1818,7 @@ public final class MockPrinter implements AutoCloseable {
             }
 
             case "M110", "M22", "M83", "M84", "M104", "M140", "M155", "M106", "M107",
-                 "G21", "G28", "G1", "G0", "G90", "G91" -> lines.add(ok());
+                 "G21", "G28", "G1", "G0", "G90", "G91", "G92" -> lines.add(ok());
             default -> {
                 lines.add("echo:Unknown command: \"" + command + "\"");
                 lines.add(ok());

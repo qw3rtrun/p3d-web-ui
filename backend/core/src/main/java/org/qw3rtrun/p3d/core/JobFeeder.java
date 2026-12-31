@@ -2,6 +2,7 @@ package org.qw3rtrun.p3d.core;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.qw3rtrun.p3d.api.control.ControlOutcome;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.jobs.JobFeedCompleted;
 import org.qw3rtrun.p3d.api.jobs.JobFeedFailed;
@@ -25,7 +26,6 @@ import reactor.core.publisher.Sinks;
 
 import java.nio.ByteBuffer;
 import java.time.LocalDateTime;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -62,8 +62,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * an immediate refusal (#222), a transport failure, abandoned blocks, a dropped link and every
  * stop the queue decides (pause, cancel, fail) all clear it. That is what makes
  * {@code PrinterState.busyWith()} answer "a job is printing on it", which refuses {@code G29},
- * {@code M303}, a card write, homing and jogs mid-print. This feeder's own blocks and its
- * {@link #coolDown} go out through {@code feed}/{@code interject}, past that gate. A machine
+ * {@code M303}, a card write, homing and jogs mid-print. This feeder's own blocks go out through
+ * {@code feed}, past that gate, and its {@link #coolDown} crosses the aggregate as a
+ * {@link CoolDown} whose retract the gate does not stop (#236). A machine
  * deleted mid-feed takes its aggregate with it, so there is nothing left to clear.
  *
  * <h3>Every way a feed ends takes one exact reading, and who announces it differs (#62, #102)</h3>
@@ -214,7 +215,7 @@ public class JobFeeder {
             events.publishEvent(new JobProgressed(event.jobId(), event.machineId(), reading));
         }
         if (event.to() == JobState.CANCELLED || event.to() == JobState.FAILED) {
-            coolDown(event.machineId());
+            coolDown(event);
         }
     }
 
@@ -378,26 +379,24 @@ public class JobFeeder {
     }
 
     /**
-     * Stops, cools and retracts - what a cancelled or failed print leaves behind. Queued at
-     * {@code REGULAR} so it preempts whatever is left of the file, rather than cooling the machine
-     * down hours after it was asked for. Does not home, park or disable the steppers - each needs a
-     * machine fact the farm does not have, and getting either wrong breaks a part or a printer; left
-     * as debt rather than guessed at.
+     * Asks the machine's aggregate to cool a cancelled or failed print's machine down -
+     * {@code PrinterState.handle(CoolDown)} decides the blocks (#236). They are enqueued at
+     * {@code REGULAR}, so they preempt whatever is left of the file rather than cooling the machine
+     * hours after it was asked for. A refusal (no link) is logged; nothing retries it. It does not
+     * home, park or disable the steppers - each needs a machine fact the farm does not have, and
+     * getting either wrong breaks a part or a printer; left as debt rather than guessed at.
      */
-    private void coolDown(UUID machineId) {
+    private void coolDown(JobStateChanged event) {
+        var machineId = event.machineId();
         var reactor = machineId == null ? null : reactors.runtimeOf(machineId);
         if (reactor == null) {
             return;
         }
-        log.info("cooling {} down after a stopped print", machineId);
-        reactor.interject(List.of(
-                "M107",
-                "M104 S0",
-                "M140 S0",
-                "M83",
-                "G1 E-2 F2400"))
-                .subscribe(ignored -> {
-                }, cause -> log.warn("{} was not cooled down: {}", machineId, cause.getMessage()));
+        reactor.handle(new CoolDown(event.jobId())).subscribe(outcome -> {
+            if (outcome instanceof ControlOutcome.Refused refused) {
+                log.warn("{} was not cooled down: {}", machineId, refused.reason());
+            }
+        }, cause -> log.warn("{} was not cooled down: {}", machineId, cause.toString()));
     }
 
     /**

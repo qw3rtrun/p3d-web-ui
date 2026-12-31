@@ -268,24 +268,6 @@ class SdUploaderTest {
                 .verify(TIMEOUT);
     }
 
-    /**
-     * The lines a preheat means: {@code M104} for tool 0 and {@code M140}, at the two decimals
-     * {@link PrinterState#wireTemp} puts on every temperature this farm sends - which is the one
-     * thing {@code handle(SetHotendTemperature)} contributed before the preheat stopped crossing the
-     * aggregate, and the reason these are built rather than concatenated.
-     */
-    @Test
-    void aPreheatIsTwoSetAndContinueLinesForToolZero() {
-        assertEquals(List.of("M104 S240.00 T0", "M140 S75.00"),
-                SdUploader.preheatLinesFor(new Preheat(new BigDecimal("240"), new BigDecimal("75"))));
-    }
-
-    /** No preheat is no lines at all, so a transfer that was not asked to heat is byte-identical. */
-    @Test
-    void aTransferWithNoPreheatHasNoLinesToSend() {
-        assertEquals(List.of(), SdUploader.preheatLinesFor(null));
-    }
-
     // ------------------------------------------------- a transfer, end to end, without a printer
 
     private static final long DEFAULT_MAX = SdUploader.DEFAULT_BINARY_MAX_BYTES;
@@ -312,10 +294,10 @@ class SdUploaderTest {
         private final TestPublisher<Long> acknowledged = TestPublisher.create();
 
         /**
-         * What the aggregate was handed, encoded as it would go on the wire. Empty for every
-         * transfer: an upload crosses {@code PrinterState} for nothing, the preheat included - see
-         * {@link SdUploader}'s class javadoc for why that is this route's decision and not an
-         * oversight.
+         * What was handed to the aggregate as separately queued commands, encoded as it would go on
+         * the wire. Empty for every transfer: the preheat crosses {@code PrinterState} through
+         * {@code preheatOf}, which this stub deliberately does not override, and is carried in the
+         * transfer's own source - see {@link SdUploader}'s class javadoc.
          */
         private final List<String> commands = new CopyOnWriteArrayList<>();
 

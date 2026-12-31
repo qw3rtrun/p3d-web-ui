@@ -2,6 +2,7 @@ package org.qw3rtrun.p3d.core;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.control.ControlOutcome.Refusal;
 import org.qw3rtrun.p3d.api.model.ConnectionDetails;
 import org.qw3rtrun.p3d.api.msg.ConnectCmd;
 import org.qw3rtrun.p3d.terminal.HostTerminal;
@@ -122,13 +123,20 @@ class PrinterReactorSessionTest {
                 "a block for a dead session reached the next one: " + wire);
     }
 
+    /** A cool-down for a dropped session is refused by the aggregate and never reaches the next wire. */
     @Test
-    void anInterjectionIntoASessionThatHasEndedIsRefused() {
+    void aCoolDownForASessionThatHasEndedIsRefusedAndNotCarriedForward() {
         var printer = droppedMidBackoff();
 
-        StepVerifier.create(printer.interject(List.of("M104 S0")))
-                .expectError(PrinterReactor.SessionEnded.class)
-                .verify(Duration.ofSeconds(5));
+        StepVerifier.create(printer.handle(new CoolDown(UUID.randomUUID())))
+                .assertNext(outcome -> OutcomeAssertions.assertRefused(Refusal.WRONG_STATE, outcome))
+                .verifyComplete();
+
+        backoff.advanceTimeBy(Duration.ofMinutes(1));
+        assertTrue(printer.connection().block().state().isLinked());
+        assertFalse(wire.stream().anyMatch(line -> line.contains("M107") || line.contains("M104")
+                        || line.contains("M140") || line.contains("G92") || line.contains("G1 E")),
+                "a cool-down for a dead session reached the next one: " + wire);
     }
 
     @Test

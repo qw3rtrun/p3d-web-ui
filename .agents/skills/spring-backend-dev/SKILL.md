@@ -365,7 +365,7 @@ stop has two failure modes and neither alone covers both: `PrinterReactor.emerge
 `HostTerminal.emergencyStop()` (`reactive-transport-dev`'s own territory - see *An emergency stop is
 not in the window at all*), which writes `M112` unframed, past the send window, which is what
 actually reaches the wire once a printer has stopped acknowledging - a `Priority.EMERGENCY` item
-queued the way `interject` queues one is never even pulled in that state, measured
+queued as an ordinary source in the session's queue is never even pulled in that state, measured
 (`HostTerminalEmergencyTest.anEmergencyQueuedAsAGCodeSourceNeverReachesAShutWindow`). *And* it still
 queues the raw line at `Priority.EMERGENCY` through the session's queue, unchanged - that is the only
 thing that preempts and fails a flowing exclusive SD transfer's `Mono` with `Preempted`
@@ -433,11 +433,45 @@ refusal is `WRONG_STATE` and its reason names the job and its file):
 
 **Accepted**: `M104`/`M140` (tuning heat mid-print is ordinary), the fan, every read (`M105`,
 `M114`, `M119`, `M27`), the EEPROM commands (not decided by this change). `/terminal`'s `sendRaw`
-is the named exception and is not gated. **The feed's own blocks and its cool-down never cross
-`onCommand`** - they are `PrinterReactor.feed`/`interject` - so this gate cannot stop the print it
-protects. A `PAUSED` job holds no feed, so the aggregate does not know about it:
+is the named exception and is not gated. **The feed's own blocks never cross `onCommand`** - they
+are `PrinterReactor.feed` - and **its cool-down crosses the aggregate as `CoolDown` but never meets
+the gate**: `handle(CoolDown)` sends its `G1` retract through `passThrough`, not
+`handle(LinearMoveG1)`, so this gate stops neither the print it protects nor that print's end (#236,
+`PrinterStateCoolDownTest.theCoolDownIsNotGatedByTheHostFeed`). A `PAUSED` job holds no feed, so the aggregate does not know about it:
 `SdUploader.heldBy` is narrowed to `ASSIGNED` and `PAUSED`, the two holds only the queue knows, and
 G29/M303/jogs during a pause are not refused yet - named debt, not decided.
+
+### A stopped print's cool-down is the aggregate's
+
+Issue #236. `JobFeeder.coolDown` sends `PrinterReactor.handle(CoolDown)` on `CANCELLED`/`FAILED`
+(never on a pause - the resume needs the machine hot and positioned), and
+`PrinterState.handle(CoolDown)` decides the blocks. It used to be raw strings through a
+`PrinterReactor.interject` that bypassed the aggregate - `M107`, `M104 S0`, `M140 S0`, `M83`,
+`G1 E-2 F2400` - and `interject` is deleted with it. What it sends now, in order, and why each part:
+
+- `M107`; then **`M104 S0.00 T<i>` for every `i` in `[0, extruderCount())`** - `M104 S0` alone
+  cools T0 and left tool 1 at print heat on a two-tool machine. Exactly `extruderCount()` and no
+  more: `M104 S0.00 T1` on a one-tool MarlinSim answers `echo:M104 Invalid extruder 1` then `ok`
+  (`CoolDownProbe`, `:backend:terminal`, Marlin bugfix-2.1.x `EXTRUDER_COUNT:1`, 2026-12-31). Declared
+  wins over reported, through `MachineSpec.extruderCountOr`; then `M140 S0.00`.
+- **The retract is `G92 E0` then `G1 E-2 F2400`, never `M83`**, measured by the same probe: the old
+  cool-down from an absolute (`M82`) print left E relative (`G92 E10`, `G1 E1`, `M114` -> `E:11.00`);
+  the `G92` retract is `E:-2.00` from either mode and leaves the mode alone (check `E:1.00` from `M82`,
+  `E:11.00` from `M83`). A `G91`/`G90` pair is no better: `M83` then `G90` checks `E:1.00`, so `G90`
+  clears an `M83` print just the same. The host cannot know which mode the print was in - feed blocks
+  are raw strings that never cross the aggregate - so the retract must be mode-neutral.
+- **It is never gated by the host feed**: the `G1` goes through `passThrough`, not
+  `handle(LinearMoveG1)`, so `refusedMidPrint` cannot refuse the feeder's own end of a print. Every
+  block is enqueued at `REGULAR` by the aggregate's `GSender`, so it still preempts a `BACKGROUND`
+  feed.
+- **Refused `WRONG_STATE` when not linked**, nothing written; `JobFeeder` logs it at WARN. It
+  records no state - the aggregate holds no target, fan or E mode, and the machine's own `M155`
+  reports bring targets back through `on(TemperatureRs)`. It does not home, park or disable
+  steppers (debt, below).
+
+`PrinterStateCoolDownTest` is the specification; `JobFeederTest.theCoolDownAfterACancelStillReachesTheMachine`
+asserts the bytes through the real reactor and aggregate, and `PrintJobIntegrationTest`'s two
+`cancelling*` cases over a socket.
 
 ### Route on the family interface
 
@@ -1068,7 +1102,7 @@ Issues #54 and #80. Three properties, three mechanisms, and they are separate on
   read-modify-write anywhere, so `volatile` is the whole edge and a lock would buy nothing.
   **A session's terminal and queue are one immutable `PrinterReactor.Session` behind one
   `volatile` reference** (#234). Written on the executor by `onConnected` and `disconnect()`, read
-  by `feed`, `uploadToCard`, `binaryTransfer`, `interject`, `sendRaw` and `emergencyStop` from
+  by `feed`, `uploadToCard`, `binaryTransfer`, `sendRaw` and `emergencyStop` from
   whatever thread asks. One reference rather than two `volatile` fields, so no reader can pair one
   session's terminal with another's queue, and the aggregate's `GSender` is bound to the session it
   went online in. The read can still be stale - a link that has just gone - and that is closed by
@@ -1080,7 +1114,7 @@ Issues #54 and #80. Three properties, three mechanisms, and they are separate on
   `p3d-printer-<uuid>`, which is exactly why that name carries the whole UUID.
 - **IMPORTANT - a block handed to a session that has ended is refused, never carried into the next
   one, and never reported as taken** (#234). `PrinterReactor.offer` is the one path into a queue
-  for `feed`/`uploadToCard`/`interject`/`sendRaw`, and it answers `PrinterReactor.SessionEnded` (an
+  for `feed`/`uploadToCard`/`sendRaw`, and it answers `PrinterReactor.SessionEnded` (an
   `IllegalStateException`) when there is no session *or* when the queue completed the source
   without the source itself having completed - which is only ever a `PublisherQueue` that had
   already terminated, since a terminated queue answers `addPublisher` with `Mono.empty()`. That was
@@ -1090,8 +1124,9 @@ Issues #54 and #80. Three properties, three mechanisms, and they are separate on
   than carry because a reconnected machine has lost the state the next block assumes (the reason
   `JobFeeder.watchTheLink` fails a job on a drop and resume-after-disconnect is not implemented),
   and a cool-down or a typed line meant for the old session is stale in the new one. So: `feed`
-  fails the job through `JobFeeder.finished`, `interject` now returns `Mono<Void>` and
-  `JobFeeder.coolDown` logs the refusal at WARN, and `sendRaw` answers `false` (a 409 from
+  fails the job through `JobFeeder.finished`, a cool-down for a session that has gone is refused
+  by the aggregate itself (no link, `WRONG_STATE` - it used to be a raw `interject` that got
+  `SessionEnded`; #236) and `JobFeeder.coolDown` logs the refusal at WARN, and `sendRaw` answers `false` (a 409 from
   `PrinterControlService`) because the refusal arrives synchronously inside its `subscribe`.
   `PrinterReactorSessionTest` is the specification; its fake outbound cancels on close the way
   reactor-netty does, which is what terminates the queue - `PrinterReactorRetryTest`'s fake keeps
@@ -1344,7 +1379,8 @@ because three of them are asymmetries a reader would otherwise take for bugs:
 
 Issue #186's second half. `PrinterControl.uploadToCard(UUID, UUID, String, boolean binary,
 boolean trim, boolean preheat)` and `SdUploadProgressed.preheat()` are the contract;
-`SdUploader.preheatLinesFor`/`transferOf`/`binaryTransferOf` are the implementation and
+`PrinterState.handle(CardPreheat, GSender)`, `PrinterReactor.preheatOf` and
+`SdUploader.transferOf`/`binaryTransferOf` are the implementation and
 `SdCardIntegrationTest`'s seven `preheat*` cases are the specification. Writing a file to a card
 takes minutes and so does heating a nozzle, so the option overlaps them. Six parts, and the first is
 the whole feature:
@@ -1382,19 +1418,22 @@ the whole feature:
   which is routed to `onBusy` and **zeroes `sentWithoutAck` in the send window** repeatedly while they
   run. The two `:gcode` classes exist and must stay unreachable from this path; do not add a
   `PrinterState.handle(WaitForHotendTemperature)`.
-- **It does NOT cross the aggregate, and that is the deliberate exception.** The lines are built by
-  the DSL - `MarlinG.INSTANCE.m104(hotend, 0)` and `MarlinG.INSTANCE.m140(bed)`, rendered by
-  `GEncoder` through the same construction `openingLineFor` uses for `M28`, so `:gcode` needed no
-  change - and emitted from the transfer's own source rather than handed to
-  `PrinterState.onCommand`. Two reasons it is right here, and neither generalises beyond an exclusive
-  transfer: this route is **already** the exception `PrinterState.onCommand` names when it refuses
-  `StartSDWrite`/`StopSDWrite`, and `handle(SetHotendTemperature)`/`handle(SetBedTemperature)` record
-  **no state** - they validate the tool index, log, and send. The one thing they own that matters is
-  the wire format, so `PrinterState.wireTemp` (two decimals, `BigDecimal` not locale-sensitive
-  `String.format`) went package-private and is *reused* rather than copied - one scale rule, not two
-  that drift. **Tool 0 only in v1**, which is what `FileMetadata.preheat()` hands over.
+- **It crosses the aggregate, and is carried in the transfer's own source** (#236; it was the one
+  deliberate outbound exception until then). `PrinterState.handle(CardPreheat, GSender into)` makes
+  the same decision `handle(SetHotendTemperature)`/`handle(SetBedTemperature)` make - one private
+  `setHotend`/`setBed` per command, taking the `GSender` to write to, so the tool-index check and the
+  two-decimal `wireTemp` scale (`BigDecimal`, not locale-sensitive `String.format`) exist once - and
+  writes into `into`, never into the session's queue. `PrinterReactor.preheatOf(Preheat)` runs it on
+  the machine's thread (`fromCallable` + `subscribeOn`, as `state()` does), collecting the blocks;
+  `SdUploader.begin` asks for them after every refusal, `publishOn(boundedElastic())`s off the
+  aggregate's thread, and hands them to the unchanged `transferOf`/`binaryTransferOf`. No link check
+  on it - the transfer's own `offer` answers `SessionEnded` - and a preheat that cannot be decided
+  gives the `running` slot back. The bytes did not move: `M104 S240.00 T0`, `M140 S75.00`.
+  **Tool 0 only in v1**, which is what `FileMetadata.preheat()` hands over.
   **The rule to carry away: crossing the aggregate orders a command against other commands, not
-  against an exclusive source.**
+  against an exclusive source** - so a block that must precede an exclusive transfer is *decided*
+  by the aggregate and *carried* by the transfer, and never just handed to `PrinterState.onCommand`
+  in front of it.
 - **The temperatures are the server's to resolve and the caller cannot name one.** The request carries
   a boolean; `FileMetadata.preheat()` owns the whole rule (both keys present, both numeric, at least
   one above zero, tool 0 out of a per-extruder comma list, PrusaSlicer's `nil` declined) and the two
@@ -2846,7 +2885,8 @@ the source, not suspected.
   bed volume, so an operator can drive the toolhead into a frame. An absolute move could be checked
   against `MachineSpec.bedVolume`; a relative one could not without tracking position, and the
   declared volume is often absent anyway. Left undone rather than half-done.
-- **A cancel does not home, park or disable the steppers.** It cools and retracts. Homing drags the
+- **A cancel does not home, park or disable the steppers.** It cools and retracts - see
+  *A stopped print's cool-down is the aggregate's* for what exactly it sends. Homing drags the
   nozzle across the part; disabling the steppers drops Z on a machine without a brake. Both need a
   machine profile richer than B4's, and getting either wrong breaks a part or a printer.
 - **A pause does not park either**, so the nozzle sits over the part and will ooze onto it. Real
@@ -3113,8 +3153,8 @@ the source, not suspected.
   *after* the aggregate has applied the command, so nothing was given up. **Both objections were to
   blocking, and neither hop blocks.** What remained was two fields with no edge at all,
   `PrinterReactor.terminal` and `commandQueue`, read off the executor by `feed`, `uploadToCard` and
-  `interject` - correctly not confined, since a 96,000-block feed handing a publisher to a queue has
-  no business queueing behind replies. **Closed by #234**, and the estimate here was half right:
+  `interject` (deleted in #236) - correctly not confined, since a 96,000-block feed handing a
+  publisher to a queue has no business queueing behind replies. **Closed by #234**, and the estimate here was half right:
   `volatile` alone would not have closed it, because the answer can be stale whatever the edge. What
   closed it was one `volatile` `Session` record for the pairing plus a *contract* for the staleness -
   a block a dead session cannot take is refused with `SessionEnded` - not asking the lifecycle,

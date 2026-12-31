@@ -47,6 +47,7 @@ import org.qw3rtrun.p3d.g.marlin.command.SetHomeOffsets;
 import org.qw3rtrun.p3d.g.marlin.command.SetHotendPID;
 import org.qw3rtrun.p3d.g.marlin.command.SetHotendTemperature;
 import org.qw3rtrun.p3d.g.marlin.command.SetMaxFeedrate;
+import org.qw3rtrun.p3d.g.marlin.command.SetPosition;
 import org.qw3rtrun.p3d.g.marlin.command.SetStartingAcceleration;
 import org.qw3rtrun.p3d.g.marlin.command.StartOrResumeSDPrint;
 import org.qw3rtrun.p3d.g.marlin.command.StartSDWrite;
@@ -343,13 +344,62 @@ public class PrinterState implements PrinterAggregate {
 
     /**
      * Refuses a command that would move the head, or change how the print's own blocks are read,
-     * under a job this host is streaming; null when no feed is live. The feed's own blocks and
-     * {@code JobFeeder}'s cool-down go out through {@code PrinterReactor.feed}/{@code interject},
-     * never through {@link #onCommand}, so this gate cannot stop the print itself.
+     * under a job this host is streaming; null when no feed is live. The feed's own blocks go out
+     * through {@code PrinterReactor.feed} and never cross {@link #onCommand}, and
+     * {@link #handle(CoolDown)} sends its retract through {@link #passThrough} rather than
+     * {@link #handle(LinearMoveG1)}, so this gate stops neither the print nor its end.
      */
     private ControlOutcome refusedMidPrint(GRq<?> command, String why) {
         var printing = hostPrint();
         return printing == null ? null : refuse(command, Refusal.WRONG_STATE, why + ", and " + printing);
+    }
+
+    /**
+     * What a cancelled or failed print leaves behind (#236): fan off, every hotend
+     * {@link #extruderCount()} says this machine has to 0 (cooling a tool it lacks is
+     * {@code echo:M104 Invalid extruder 1}, measured), the bed to 0, then a 2 mm retract as
+     * {@code G92 E0} and {@code G1 E-2}. Never {@code M83}: the host cannot know which E mode the
+     * print was in, since its blocks never cross this aggregate, and {@code CoolDownProbe} measured
+     * the G92 retract as 2 mm from either mode and a change to neither, where the old {@code M83}
+     * left E relative for whatever ran next and a {@code G91}/{@code G90} pair would clear an
+     * {@code M83} print just the same. The {@code G1} goes out through {@link #passThrough}, not
+     * {@link #handle(LinearMoveG1)}, so {@link #refusedMidPrint} never refuses the feeder's own end
+     * of a print. Does not home, park or disable the steppers - each needs a machine fact the farm
+     * does not have. Records nothing: no target, fan or E mode is held here, and the machine's own
+     * {@code M155} reports bring the targets back through {@link #on(TemperatureRs)}.
+     */
+    public ControlOutcome handle(CoolDown coolDown) {
+        if (!connection.linked() || g == null) {
+            log.warn("{} is {}, so job {}'s cool-down was not sent", id, connection.state(), coolDown.jobId());
+            return ControlOutcome.wrongState(id, "printer " + id + " is " + connection.state()
+                    + ", so the cool-down after job " + coolDown.jobId() + " was not sent");
+        }
+        log.info("{} cools down after job {}", id, coolDown.jobId());
+        var outcomes = new ArrayList<ControlOutcome>();
+        outcomes.add(handle(new FanOff(null)));
+        for (int tool = 0; tool < extruderCount(); tool++) {
+            outcomes.add(setHotend(new SetHotendTemperature(null, BigDecimal.ZERO, null, null, tool), g));
+        }
+        outcomes.add(setBed(new SetBedTemperature(null, BigDecimal.ZERO), g));
+        outcomes.add(passThrough(new SetPosition(null, null, null, null, null, null, null, null, null,
+                BigDecimal.ZERO)));
+        outcomes.add(passThrough(new LinearMoveG1(null, null, null, null, null, null, null, null, null,
+                new BigDecimal("-2"), new BigDecimal("2400"), null)));
+        return outcomes.stream().filter(ControlOutcome.Refused.class::isInstance).findFirst()
+                .orElse(ControlOutcome.accepted(id));
+    }
+
+    /**
+     * The preheat a card transfer leads with: the same decision {@link #handle(SetHotendTemperature)}
+     * and {@link #handle(SetBedTemperature)} make, for tool 0, written to {@code into} - the
+     * transfer's own source - and never to this session's queue, which would order nothing against
+     * the exclusive {@code M28} (see {@link SdUploader}). No link check: the transfer's own offer
+     * answers a dead session. {@code M104}/{@code M140} only, never the waiting forms.
+     */
+    public ControlOutcome handle(CardPreheat preheat, GSender into) {
+        var hotend = setHotend(new SetHotendTemperature(null, preheat.preheat().hotend(), null, null, 0), into);
+        var bed = setBed(new SetBedTemperature(null, preheat.preheat().bed()), into);
+        return hotend instanceof ControlOutcome.Refused ? hotend : bed;
     }
 
     /** The current connection state as the event that would have announced it. */
@@ -562,17 +612,22 @@ public class PrinterState implements PrinterAggregate {
      * Two decimals, via {@code BigDecimal} rather than {@code String.format}'s locale-sensitive
      * default - which once put {@code M140 S60,00} on the wire under a comma-decimal locale, not a
      * number at all by the spec's sect. 3.1.
-     *
-     * <p>Package-private because {@link SdUploader} builds its preheat lines outside this aggregate
-     * (see that class's javadoc) and has to put the same scale on them - one copy of the rule, not
-     * two that drift.
      */
-    static BigDecimal wireTemp(BigDecimal celsius) {
+    private static BigDecimal wireTemp(BigDecimal celsius) {
         return celsius.setScale(2, RoundingMode.HALF_UP);
     }
 
     /** {@code M104} - set a hotend's target. Read from {@code T}, not {@code I} (a material-preset index). */
     public ControlOutcome handle(SetHotendTemperature temperature) {
+        return setHotend(temperature, g);
+    }
+
+    public ControlOutcome handle(SetBedTemperature temperature) {
+        return setBed(temperature, g);
+    }
+
+    // one decision, two destinations: the session's queue, or a card transfer's own source (#236).
+    private ControlOutcome setHotend(SetHotendTemperature temperature, GSender out) {
         log.info("{}", temperature);
         if (temperature.getTemp() == null) {
             return refuse(temperature, Refusal.MALFORMED,
@@ -583,17 +638,17 @@ public class PrinterState implements PrinterAggregate {
             return refuse(temperature, Refusal.MALFORMED, "this machine has only " + extruderCount()
                     + " extruder(s), but the command's hotend index is " + index);
         }
-        g.m104(index, wireTemp(temperature.getTemp()));
+        out.m104(index, wireTemp(temperature.getTemp()));
         return ControlOutcome.accepted(id);
     }
 
-    public ControlOutcome handle(SetBedTemperature temperature) {
+    private ControlOutcome setBed(SetBedTemperature temperature, GSender out) {
         log.info("{}", temperature);
         if (temperature.getTemp() == null) {
             return refuse(temperature, Refusal.MALFORMED,
                     "M140 with no S parameter carries no target temperature");
         }
-        g.m140(wireTemp(temperature.getTemp()));
+        out.m140(wireTemp(temperature.getTemp()));
         return ControlOutcome.accepted(id);
     }
 

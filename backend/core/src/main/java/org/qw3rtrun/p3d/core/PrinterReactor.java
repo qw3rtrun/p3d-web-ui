@@ -2,6 +2,7 @@ package org.qw3rtrun.p3d.core;
 
 import lombok.extern.slf4j.Slf4j;
 import org.qw3rtrun.p3d.api.control.ControlOutcome;
+import org.qw3rtrun.p3d.api.files.Preheat;
 import org.qw3rtrun.p3d.api.model.ConnectionStatus;
 import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.model.MachineSpec;
@@ -33,6 +34,7 @@ import reactor.util.retry.Retry;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -58,11 +60,12 @@ import java.util.function.Consumer;
  * directions</strong> (#80), and so does every query of it bar the seven named below (#138, #187,
  * #201).
  * Replies take {@code publishOn(executor)} in {@link #gEvent()};
- * commands take it in {@link #handle(List)}, {@link #handleConnectCmd(Mono)} and - as a scheduled
+ * commands take it in {@link #handle(List)}, {@link #handle(CoolDown)},
+ * {@link #handleConnectCmd(Mono)} and - as a scheduled
  * task, since their callers are listeners that must not wait - {@link #handleConnectCmd(ConnectCmd)},
  * {@link #declared}, and {@link #stop()}'s own disconnect. {@link #state()} and
- * {@link #connection()} take {@code subscribeOn(executor)}, which is not interchangeable with
- * {@code publishOn}: they were {@code Mono.defer(...).publishOn(executor)} and a deferred supplier
+ * {@link #connection()} take {@code subscribeOn(executor)}, as does {@link #preheatOf}, which is
+ * not interchangeable with {@code publishOn}: they were {@code Mono.defer(...).publishOn(executor)} and a deferred supplier
  * runs on whichever thread <em>subscribes</em>, so both read the aggregate from the caller's thread
  * while this paragraph's own structure claimed otherwise. {@code connect()} and
  * {@code disconnect()} are private so that stays true. The retry chain's two <em>writing</em> hooks
@@ -89,7 +92,7 @@ import java.util.function.Consumer;
  * <strong>The session's terminal and queue are one immutable {@link Session} behind one
  * {@code volatile} reference (#234)</strong>: written on {@code executor} by {@code onConnected} and
  * {@code disconnect()}, read by {@link #feed}, {@link #uploadToCard}, {@link #binaryTransfer},
- * {@link #interject}, {@link #sendRaw} and {@link #emergencyStop} from whatever thread is feeding a
+ * {@link #sendRaw} and {@link #emergencyStop} from whatever thread is feeding a
  * job, an upload or a request. One reference rather than two {@code volatile} fields so a reader
  * can never pair one session's terminal with another's queue. It can still be stale - a link that
  * has just gone - which is what {@link #offer} is for: a block handed to a session that has ended
@@ -226,10 +229,10 @@ import java.util.function.Consumer;
  *
  * <h3>The command queue</h3>
  * Four priorities share one {@link PublisherQueue}: a job feeds at {@code BACKGROUND} (preemptible
- * by anything else); a cancellation interjects at {@code REGULAR} so it does not queue behind the
- * rest of a file; an SD upload takes the queue exclusively at {@code REALTIME}, because {@code M28}
- * turns the wire into a file sink until {@code M29} and anything interleaved is silently written
- * into the file rather than run; only {@code EMERGENCY} can take the wire from an upload, aborting
+ * by anything else); a cancellation's cool-down is the aggregate's, enqueued at {@code REGULAR} like
+ * every command, so it does not queue behind the rest of a file; an SD upload takes the queue
+ * exclusively at {@code REALTIME}, because {@code M28} turns the wire into a file sink until
+ * {@code M29} and anything interleaved is silently written into the file rather than run; only {@code EMERGENCY} can take the wire from an upload, aborting
  * it (a half-written file cannot resume). {@link #handle(List)} applies one command's whole Marlin
  * translation as a single task, because a relative move is {@code G91}/move/{@code G90} and
  * splitting it across three tasks would let another request interleave in relative mode.
@@ -358,7 +361,7 @@ public class PrinterReactor {
     //
     // Plain, and confined to executor: enqueue() is reached only from the aggregate's GSender and
     // the aggregate is only ever touched on this machine's own thread (#80).
-    // feed/uploadToCard/interject/sendRaw go through offer() and never pass through here.
+    // feed/uploadToCard/sendRaw go through offer() and never pass through here.
     private Mono<Void> lastEnqueued;
 
     public PrinterReactor(TerminalManager manager, PrinterState printer) {
@@ -753,11 +756,6 @@ public class PrinterReactor {
         onEvent(event);
     }
 
-    /** Queued at once, at {@code REGULAR}; the {@code Mono} is only the completion, or {@link SessionEnded}. */
-    public Mono<Void> interject(List<String> blocks) {
-        return offer(Priority.REGULAR, Flux.fromIterable(blocks), false, blocks.toString());
-    }
-
     /**
      * {@code M112}, over <strong>two routes, because a stop has two failure modes and neither route
      * covers both</strong>. Both are past {@code PrinterState.onCommand}'s switch, which refuses a
@@ -790,7 +788,7 @@ public class PrinterReactor {
      * emergency lane spends a unit of the socket's own demand, so a write queue full at that instant
      * parks the stop until demand arrives.
      *
-     * <p>There is <strong>no link check</strong>, unlike {@link #interject} and {@link #sendRaw}: a
+     * <p>There is <strong>no link check</strong>, unlike {@link #sendRaw} and the aggregate's commands: a
      * stop at a socket that has just died costs nothing, and one withheld because the host doubted
      * the link is the failure this exists to prevent. A machine with no session has nothing to stop,
      * which is not an error, and queues nothing. Both copies go to the one session read once, so the
@@ -1015,6 +1013,34 @@ public class PrinterReactor {
                 .publishOn(executor)
                 .doOnNext(batch -> batch.forEach(cmd -> log.info("-> {}", cmd)))
                 .map(this::apply);
+    }
+
+    /**
+     * A stopped print's cool-down, decided by {@link PrinterState#handle(CoolDown)} on this machine's
+     * thread like {@link #handle(List)}. Each block is enqueued at {@code REGULAR}, so it still
+     * preempts what is left of a {@code BACKGROUND} feed.
+     */
+    public Mono<ControlOutcome> handle(CoolDown coolDown) {
+        return Mono.just(coolDown).publishOn(executor).map(printer::handle);
+    }
+
+    /**
+     * The blocks a card transfer's preheat means, as {@link PrinterState#handle(CardPreheat, GSender)}
+     * decides them - collected, not sent, because only the transfer's own exclusive source orders
+     * them ahead of its {@code M28} (see {@link SdUploader}). Read on this machine's thread with
+     * {@code fromCallable} + {@code subscribeOn}, for the reason {@link #state()} gives. Empty for no
+     * preheat, and for a refused one, whose refusal the aggregate has already logged.
+     */
+    public Mono<List<String>> preheatOf(Preheat preheat) {
+        if (preheat == null) {
+            return Mono.just(List.of());
+        }
+        return Mono.fromCallable(() -> {
+            var lines = new ArrayList<String>();
+            Consumer<String> into = lines::add;
+            var outcome = printer.handle(new CardPreheat(preheat), new GSender(into));
+            return outcome instanceof ControlOutcome.Refused ? List.<String>of() : List.copyOf(lines);
+        }).subscribeOn(executor);
     }
 
     // on executor, always.

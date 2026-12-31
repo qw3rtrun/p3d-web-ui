@@ -63,7 +63,10 @@ import java.util.UUID;
  * (#226): 404 for a machine the farm does not hold, 409 for one that cannot take it now, 400 for a
  * command that cannot be sent as given - each with the {@code Refused} record as its body - and 200
  * with an empty body when accepted, which means applied by the aggregate, not reached the wire.
- * Before #226 they answered {@code Mono<Void>}, so a refusal was a 200 and a WARN.
+ * Before #226 they answered {@code Mono<Void>}, so a refusal was a 200 and a WARN. Since #230
+ * {@code /connect} does too, and the reads and both streams answer 404 for an unknown machine - a
+ * stream's decided before a byte of it is written - where all five were a 500; a read never builds
+ * a runtime.
  *
  * <p><strong>Every reply is an event, never a return value.</strong> {@code /stream} is the one
  * channel for state the machine reports asynchronously - temperature, position, settings dumps, file
@@ -164,19 +167,22 @@ public class PrinterController {
 
     private final PrinterControl printers;
 
+    // A known machine that has reported nothing is 200 with an empty body, as it always was.
     @GetMapping(produces = MediaType.APPLICATION_JSON_VALUE)
-    public Mono<HeaterReading> getState(@PathVariable UUID id) {
-        return Mono.from(printers.state(id));
+    public Mono<ResponseEntity<HeaterReading>> getState(@PathVariable UUID id) {
+        return Outcomes.found(printers.state(id), reading -> reading
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.ok().build()));
     }
 
     @GetMapping(value = "/connection", produces = MediaType.APPLICATION_JSON_VALUE)
-    public Mono<ConnectionStatus> getConnection(@PathVariable UUID id) {
-        return Mono.from(printers.connection(id));
+    public Mono<ResponseEntity<ConnectionStatus>> getConnection(@PathVariable UUID id) {
+        return Outcomes.found(printers.connection(id), ResponseEntity::ok);
     }
 
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<EventMessage> getUpdates(@PathVariable UUID id) {
-        return Flux.from(printers.updates(id));
+    public Mono<ResponseEntity<Flux<EventMessage>>> getUpdates(@PathVariable UUID id) {
+        return Outcomes.stream(printers.updates(id));
     }
 
     @PostMapping("/set-temp")
@@ -428,8 +434,8 @@ public class PrinterController {
     }
 
     @PostMapping("/connect")
-    public Mono<Void> connect(@PathVariable UUID id, @RequestBody Mono<ConnectCmd> cmd) {
-        return cmd.flatMap(c -> Mono.from(printers.connect(id, c)));
+    public Mono<ResponseEntity<?>> connect(@PathVariable UUID id, @RequestBody Mono<ConnectCmd> cmd) {
+        return cmd.flatMap(c -> Mono.from(printers.connect(id, c))).map(Outcomes::of);
     }
 
     // Not a PrinterCommand, and deliberately so: M112 has to go out ahead of everything already
@@ -456,8 +462,8 @@ public class PrinterController {
     // no decoder claimed and the acknowledgements the monitor stream withholds as flow control.
     // Unlike /stream it replays a bounded scrollback, because a console's content is its scrollback.
     @GetMapping(value = "/terminal/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<EventMessage> terminal(@PathVariable UUID id) {
-        return Flux.from(printers.traffic(id));
+    public Mono<ResponseEntity<Flux<EventMessage>>> terminal(@PathVariable UUID id) {
+        return Outcomes.stream(printers.traffic(id));
     }
 
     private Mono<ResponseEntity<?>> send(UUID id, Mono<? extends PrinterCommand> command) {

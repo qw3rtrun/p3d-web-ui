@@ -8,6 +8,7 @@ import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.model.MachineConnectionState;
 import org.qw3rtrun.p3d.api.model.MachineProfile;
 import org.qw3rtrun.p3d.api.model.MachineSpec;
+import org.qw3rtrun.p3d.api.msg.ConnectCmd;
 import org.qw3rtrun.p3d.api.msg.MRegisteredEvent;
 import org.qw3rtrun.p3d.g.marlin.command.ReportHotendTemperature;
 import org.reactivestreams.Publisher;
@@ -63,7 +64,8 @@ class PrinterControlServiceTest {
         // the uploader is reached only by the two card methods, and this test calls neither.
         var control = new PrinterControlService(manager, new SdUploader(manager, null));
 
-        control.state(id).block();
+        // updates() and not state(): since #230 a read builds nothing, so the stream is what opens one.
+        control.updates(id).block();
 
         var thread = calledOn.get();
         assertNotNull(thread, "the directory was never consulted, so the test proved nothing");
@@ -512,5 +514,118 @@ class PrinterControlServiceTest {
                 .verifyComplete();
 
         assertNull(manager.runtimeOf(nobody), "a cancel built a runtime to answer a question");
+    }
+
+    // ------------------------------------------------- reads and streams (issue #230)
+
+    /**
+     * An id the farm does not hold is a value on every route, never {@code openReactor}'s
+     * {@code IllegalArgumentException} - which was a 500 on all five at the web edge. A command
+     * answers {@code ABSENT}; a read or a stream completes with no element, so the controller can
+     * decide 404 before an SSE stream opens. And nothing is built to say so.
+     */
+    @Test
+    void everyReadStreamAndConnectAnswersAnUnknownMachineWithoutThrowingOrBuilding() {
+        var manager = managerFor(directoryHolding(UUID.randomUUID()));
+        var control = new PrinterControlService(manager, new SdUploader(manager, storeThatMustNotBeAsked()));
+        var nobody = UUID.randomUUID();
+
+        StepVerifier.create(control.connect(nobody, new ConnectCmd(true)))
+                .assertNext(outcome -> {
+                    var refused = OutcomeAssertions.assertRefused(ControlOutcome.Refusal.ABSENT, outcome);
+                    assertEquals(nobody, refused.machineId());
+                    assertEquals("the farm has no machine " + nobody, refused.reason());
+                })
+                .verifyComplete();
+        StepVerifier.create(control.state(nobody)).expectComplete().verify();
+        StepVerifier.create(control.connection(nobody)).expectComplete().verify();
+        StepVerifier.create(control.updates(nobody)).expectComplete().verify();
+        StepVerifier.create(control.traffic(nobody)).expectComplete().verify();
+
+        assertNull(manager.runtimeOf(nobody), "a machine that does not exist got a runtime anyway");
+    }
+
+    /**
+     * Review item #11, and the observable is the manager: a page reading a machine nobody connected,
+     * or the scheduler's sweep asking every machine where it is, builds no reactor and no threads.
+     * The answer is the one a fresh aggregate would give - OFFLINE, attempt 0, no reading.
+     */
+    @Test
+    void readingAKnownMachineNobodyOpenedBuildsNoRuntime() {
+        var id = UUID.randomUUID();
+        var manager = managerFor(directoryHolding(id));
+        var control = new PrinterControlService(manager, new SdUploader(manager, storeThatMustNotBeAsked()));
+
+        StepVerifier.create(control.connection(id))
+                .assertNext(status -> {
+                    assertEquals(MachineConnectionState.OFFLINE, status.state());
+                    assertEquals(0, status.attempt());
+                    assertNotNull(status.since(), "offline since when");
+                })
+                .verifyComplete();
+        StepVerifier.create(control.state(id))
+                .expectNext(Optional.empty())
+                .verifyComplete();
+
+        assertNull(manager.runtimeOf(id), "a read built a PrinterReactor for a machine nobody opened");
+    }
+
+    /**
+     * The other half of the rule: a stream does build the runtime, because a page watching before
+     * Connect must be on the sink that connect will use - and it is handed back as one element,
+     * the stream itself, so its absence can be told apart from its being empty.
+     */
+    @Test
+    void watchingAKnownMachineBuildsItsRuntimeAndAnswersOneStream() {
+        var id = UUID.randomUUID();
+        var manager = managerFor(directoryHolding(id));
+        var control = new PrinterControlService(manager, new SdUploader(manager, storeThatMustNotBeAsked()));
+        try {
+            StepVerifier.create(control.updates(id))
+                    .assertNext(stream -> assertNotNull(stream))
+                    .verifyComplete();
+            assertNotNull(manager.runtimeOf(id), "a stream must be on the runtime a connect will use");
+
+            StepVerifier.create(control.traffic(id)).expectNextCount(1).verifyComplete();
+        } finally {
+            manager.release(id);
+        }
+    }
+
+    /** A disconnect, so nothing dials: the point is that a known machine's intent is Accepted. */
+    @Test
+    void connectingAKnownMachineIsAcceptedOnceTheAggregateAppliedIt() {
+        var id = UUID.randomUUID();
+        var manager = managerFor(directoryHolding(id));
+        var control = new PrinterControlService(manager, new SdUploader(manager, storeThatMustNotBeAsked()));
+        try {
+            StepVerifier.create(control.connect(id, new ConnectCmd(false)))
+                    .assertNext(outcome -> assertTrue(outcome instanceof ControlOutcome.Accepted,
+                            "a disconnect of a known machine was " + outcome))
+                    .verifyComplete();
+        } finally {
+            manager.release(id);
+        }
+    }
+
+    /** With a runtime already open, both reads answer from it rather than from the stand-in values. */
+    @Test
+    void readingAMachineWithARuntimeAnswersFromItsAggregate() {
+        var id = UUID.randomUUID();
+        var manager = managerFor(directoryHolding(id));
+        var control = new PrinterControlService(manager, new SdUploader(manager, storeThatMustNotBeAsked()));
+        var reactor = manager.openReactor(id);
+        try {
+            var fromAggregate = reactor.connection().block();
+            StepVerifier.create(control.connection(id))
+                    .expectNext(fromAggregate)
+                    .verifyComplete();
+            StepVerifier.create(control.state(id))
+                    .expectNext(Optional.empty())
+                    .verifyComplete();
+            assertTrue(manager.runtimeOf(id) == reactor, "the read replaced the runtime it read");
+        } finally {
+            manager.release(id);
+        }
     }
 }

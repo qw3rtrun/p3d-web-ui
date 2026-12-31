@@ -184,7 +184,8 @@ public class FarmScheduler {
      * The machine's state now, not the roster's record of it - the roster's column is accurate at a
      * restart and stale the moment anything connects, so asking it would hand jobs to printers that
      * went offline minutes ago. A machine the runtime knows nothing about reads as {@code OFFLINE},
-     * correctly: nothing has dialled it, so nothing can print on it.
+     * correctly: nothing has dialled it, so nothing can print on it - and since #230 asking builds
+     * nothing, so a sweep no longer stands a runtime up for every machine in the farm.
      *
      * <p>Bounded, because the answer is a task on that machine's own thread and an unbounded wait
      * would hold {@link #schedule()}'s monitor against every later sweep. A second is well inside

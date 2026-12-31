@@ -60,17 +60,17 @@ class BootVuejsApplicationTests {
         PrinterControl printers() {
             return new PrinterControl() {
                 @Override
-                public Publisher<HeaterReading> state(UUID id) {
+                public Publisher<Optional<HeaterReading>> state(UUID id) {
                     throw new UnsupportedOperationException("not expected during a context load");
                 }
 
                 @Override
-                public Publisher<EventMessage> updates(UUID id) {
+                public Publisher<Publisher<EventMessage>> updates(UUID id) {
                     throw new UnsupportedOperationException("not expected during a context load");
                 }
 
                 @Override
-                public Publisher<EventMessage> traffic(UUID id) {
+                public Publisher<Publisher<EventMessage>> traffic(UUID id) {
                     throw new UnsupportedOperationException("not expected during a context load");
                 }
 
@@ -85,7 +85,7 @@ class BootVuejsApplicationTests {
                 }
 
                 @Override
-                public Publisher<Void> connect(UUID id, ConnectCmd command) {
+                public Publisher<ControlOutcome> connect(UUID id, ConnectCmd command) {
                     throw new UnsupportedOperationException("not expected during a context load");
                 }
 

@@ -13,9 +13,13 @@ import org.reactivestreams.Publisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.reactive.server.WebTestClient;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.test.StepVerifier;
 
+import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -41,6 +45,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class PrinterCommandBindingTest {
 
     private final UUID id = UUID.randomUUID();
+
+    /** A machine the farm does not hold - the double answers nothing about it (#230). */
+    private final UUID nobody = UUID.randomUUID();
     private final AtomicReference<List<String>> received = new AtomicReference<>(List.of());
     private final AtomicReference<ConnectCmd> connected = new AtomicReference<>();
 
@@ -80,19 +87,22 @@ class PrinterCommandBindingTest {
 
     private WebTestClient client() {
         PrinterControl control = new PrinterControl() {
+            // nobody is the machine the farm does not hold: every read and stream answers no
+            // element, every command ABSENT - PrinterControl's absence rule (#230).
             @Override
-            public Publisher<HeaterReading> state(UUID id) {
-                return Mono.empty();
+            public Publisher<Optional<HeaterReading>> state(UUID id) {
+                return id.equals(nobody) ? Mono.empty() : Mono.just(Optional.empty());
             }
 
             @Override
-            public Publisher<EventMessage> updates(UUID id) {
-                return Mono.empty();
+            public Publisher<Publisher<EventMessage>> updates(UUID id) {
+                return id.equals(nobody) ? Mono.empty()
+                        : Mono.just(Flux.just(new EventMessage(id, "Hello", "a snapshot")));
             }
 
             @Override
-            public Publisher<EventMessage> traffic(UUID id) {
-                return Mono.empty();
+            public Publisher<Publisher<EventMessage>> traffic(UUID id) {
+                return id.equals(nobody) ? Mono.empty() : Mono.just(Flux.empty());
             }
 
             @Override
@@ -112,14 +122,18 @@ class PrinterCommandBindingTest {
             }
 
             @Override
-            public Publisher<Void> connect(UUID id, ConnectCmd command) {
+            public Publisher<ControlOutcome> connect(UUID id, ConnectCmd command) {
+                if (id.equals(nobody)) {
+                    return Mono.just(ControlOutcome.absent(id, "the farm has no machine " + id));
+                }
                 connected.set(command);
-                return Mono.empty();
+                return Mono.just(ControlOutcome.accepted(id));
             }
 
             @Override
             public Publisher<ConnectionStatus> connection(UUID id) {
-                return Mono.empty();
+                return id.equals(nobody) ? Mono.empty()
+                        : Mono.just(ConnectionStatus.offline(LocalDateTime.of(2026, 12, 31, 12, 0)));
             }
 
             @Override
@@ -197,14 +211,88 @@ class PrinterCommandBindingTest {
         assertEquals("M155 S2", sent());
     }
 
-    /** {@code client.api(uuid).connect()} and {@code disconnect()}. */
+    /** {@code client.api(uuid).connect()} and {@code disconnect()} - 200 with an empty body, like every accepted command. */
     @Test
     void theConnectPayloadBinds() {
-        post("/connect", "{\"connect\":true}");
+        client().post().uri("/api-printer/" + id + "/connect")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue("{\"connect\":true}")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().isEmpty();
         assertEquals(new ConnectCmd(true), connected.get());
 
         post("/connect", "{\"connect\":false}");
         assertEquals(new ConnectCmd(false), connected.get());
+    }
+
+    // ------------------------------------------------- a machine the farm does not hold (#230)
+
+    /** {@code /connect} answers like every other command: 404 and the {@code ABSENT} refusal. */
+    @Test
+    void connectingAnUnknownMachineIsNotFoundWithTheRefusal() {
+        client().post().uri("/api-printer/" + nobody + "/connect")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue("{\"connect\":true}")
+                .exchange()
+                .expectStatus().isNotFound()
+                .expectBody().jsonPath("$.refusal").isEqualTo("ABSENT");
+    }
+
+    /** The two JSON reads 404 with an empty body, as {@code Outcomes.found} answers every lookup. */
+    @Test
+    void readingAnUnknownMachineIsNotFound() {
+        client().get().uri("/api-printer/" + nobody).accept(MediaType.APPLICATION_JSON)
+                .exchange().expectStatus().isNotFound().expectBody().isEmpty();
+        client().get().uri("/api-printer/" + nobody + "/connection").accept(MediaType.APPLICATION_JSON)
+                .exchange().expectStatus().isNotFound().expectBody().isEmpty();
+    }
+
+    // Decided before the stream opens: an EventSource fails for good on a 404, and reconnects for
+    // ever to a 200 stream that ends at once.
+    @Test
+    void watchingAnUnknownMachineIsNotFoundOnBothStreams() {
+        client().get().uri("/api-printer/" + nobody + "/stream").accept(MediaType.TEXT_EVENT_STREAM)
+                .exchange().expectStatus().isNotFound();
+        client().get().uri("/api-printer/" + nobody + "/terminal/stream").accept(MediaType.TEXT_EVENT_STREAM)
+                .exchange().expectStatus().isNotFound();
+    }
+
+    /** A known machine that has reported nothing: 200 and an empty body, as before #230. */
+    @Test
+    void aKnownMachineWithNoReadingAnswersAnEmptyOk() {
+        client().get().uri("/api-printer/" + id).accept(MediaType.APPLICATION_JSON)
+                .exchange().expectStatus().isOk().expectBody().isEmpty();
+    }
+
+    @Test
+    void aKnownMachinesConnectionIsJson() {
+        client().get().uri("/api-printer/" + id + "/connection").accept(MediaType.APPLICATION_JSON)
+                .exchange()
+                .expectStatus().isOk()
+                .expectHeader().contentTypeCompatibleWith(MediaType.APPLICATION_JSON)
+                .expectBody()
+                .jsonPath("$.state").isEqualTo("OFFLINE")
+                .jsonPath("$.attempt").isEqualTo(0);
+    }
+
+    /** The stream still routes as SSE now that it is a {@code ResponseEntity}, and carries what the runtime emits. */
+    @Test
+    void aKnownMachinesStreamCarriesItsEvents() {
+        var events = client().get().uri("/api-printer/" + id + "/stream")
+                .accept(MediaType.TEXT_EVENT_STREAM)
+                .exchange()
+                .expectStatus().isOk()
+                .expectHeader().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM)
+                .returnResult(EventMessage.class)
+                .getResponseBody();
+
+        StepVerifier.create(events)
+                .assertNext(event -> {
+                    assertEquals(id, event.id());
+                    assertEquals("Hello", event.type());
+                })
+                .verifyComplete();
     }
 
     // ------------------------------------------------- the Marlin-screen controls

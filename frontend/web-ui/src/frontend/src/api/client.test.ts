@@ -211,3 +211,21 @@ describe('a refused command', () => {
         expect(refusal).toMatchObject({status: 400, message: reason})
     })
 })
+
+describe('a refused file delete', () => {
+    // #240: a file a job that has not finished still holds is 409 with {fileId, heldBy, reason}.
+    it('rejects with RequestFailed carrying the 409 and the reason naming the job', async () => {
+        const reason = 'job job-1 is QUEUED on this file; cancel it or let it finish before deleting the file'
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(
+            JSON.stringify({fileId: 'file-1', heldBy: 'job-1', reason}),
+            {status: 409, headers: {'Content-Type': 'application/json'}})))
+        vi.stubGlobal('document', {cookie: 'XSRF-TOKEN=tok'})
+
+        const {files, RequestFailed} = await import('./client')
+
+        const refusal = await files.remove('file-1').catch((error: unknown) => error)
+
+        expect(refusal).toBeInstanceOf(RequestFailed)
+        expect(refusal).toMatchObject({status: 409, message: reason})
+    })
+})

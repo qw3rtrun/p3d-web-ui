@@ -1,6 +1,8 @@
 package org.qw3rtrun.p3d.files;
 
+import org.qw3rtrun.p3d.api.files.FileReferences;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
+import org.springframework.beans.factory.ObjectProvider;
 import org.qw3rtrun.p3d.files.service.FileMetadataRepository;
 import org.qw3rtrun.p3d.files.service.GcodeBlobStore;
 import org.qw3rtrun.p3d.files.service.GcodeFileRepository;
@@ -37,10 +39,17 @@ public class GcodeFilesModule {
         return new GcodeBlobStore(root, maxBytes);
     }
 
+    /**
+     * {@link FileReferences} is another module's bean - {@code jobs}' - so it is optional here: this
+     * module boots alone in its own tests, where nothing holds a file. In the assembled farm it is
+     * there, and a delete of a file a live job holds is refused.
+     */
     @Bean
     public GcodeFileService gcodeFileService(GcodeFileRepository repo, GcodeBlobStore blobs,
                                              GcodeThumbnailRepository thumbnails,
-                                             FileMetadataRepository metadata) {
-        return new GcodeFileServiceImpl(repo, blobs, thumbnails, metadata);
+                                             FileMetadataRepository metadata,
+                                             ObjectProvider<FileReferences> references) {
+        return new GcodeFileServiceImpl(repo, blobs, thumbnails, metadata,
+                references.getIfAvailable(() -> FileReferences.NONE));
     }
 }

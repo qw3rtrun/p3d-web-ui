@@ -3,6 +3,8 @@ package org.qw3rtrun.p3d.files.service;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.qw3rtrun.p3d.api.files.FileMetadata;
+import org.qw3rtrun.p3d.api.files.FileOutcome;
+import org.qw3rtrun.p3d.api.files.FileReferences;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.files.Preheat;
@@ -30,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
@@ -40,6 +43,14 @@ import java.util.stream.Stream;
  * them agreeing - the blob is written first and the row second, so the worst a crash between them
  * can do is leave bytes nothing refers to. The other order would leave a row pointing at content
  * that is not there, which is a file that appears in a list and fails when a print starts.
+ *
+ * <p><strong>Ordering alone does not keep them agreeing under dedupe</strong> (#240): a re-upload
+ * that skips its write because the blob is there, and a delete that removes the blob because no row
+ * is on it, each act on a fact the other is about to change. So {@link #store}'s record is committed
+ * inside {@link GcodeBlobStore}'s per-hash lock and {@link #delete}'s check-and-remove runs under the
+ * same one; {@code GcodeFileDeleteRaceTest} forces both interleavings. Above that, {@link #delete}
+ * and {@link #withFile} share a per-id lock, so a job queued on a file and that file's delete cannot
+ * both succeed.
  *
  * <p>The slicer's preview picture and its settings fence are read on the way in too, for every
  * upload whichever door it came through - the Storage tab and the OctoPrint emulation both end in
@@ -65,6 +76,16 @@ public class GcodeFileServiceImpl implements GcodeFileService {
     private final GcodeBlobStore blobs;
     private final GcodeThumbnailRepository thumbnails;
     private final FileMetadataRepository meta;
+    private final FileReferences references;
+
+    /** Per-file-id; always taken before {@link GcodeBlobStore}'s per-hash one, never after. */
+    private final StripedLocks ids = new StripedLocks(64);
+
+    /** A store nothing holds references into - for a context with no {@code jobs} module. */
+    public GcodeFileServiceImpl(GcodeFileRepository repo, GcodeBlobStore blobs,
+                                GcodeThumbnailRepository thumbnails, FileMetadataRepository meta) {
+        this(repo, blobs, thumbnails, meta, FileReferences.NONE);
+    }
 
     /**
      * Streams the upload to disk, then records it - or finds it was already held. The content is
@@ -76,9 +97,7 @@ public class GcodeFileServiceImpl implements GcodeFileService {
      */
     @Override
     public Publisher<GcodeFile> store(String name, Publisher<ByteBuffer> content) {
-        return blobs.write(content)
-                .flatMap(stored -> Mono.fromCallable(() -> record(name, stored))
-                        .subscribeOn(Schedulers.boundedElastic()));
+        return blobs.write(content, stored -> record(name, stored));
     }
 
     @Override
@@ -332,23 +351,41 @@ public class GcodeFileServiceImpl implements GcodeFileService {
     }
 
     /**
-     * Removes the row, and the bytes if nothing else refers to them - checked after the row is gone,
-     * the order that cannot delete content out from under a surviving reference. Nothing creates a
-     * second row on the same hash today ({@link #store} returns the existing one), so this guards a
-     * future in which something does.
+     * Refused while {@link FileReferences} names a holder; otherwise the row goes, then the bytes if
+     * no row is on them any more. Under the id's lock, so a {@link #withFile} reference - a job being
+     * queued - is either committed before the check or finds no file; the bytes' check-and-remove is
+     * under the hash's lock in {@link GcodeBlobStore#removeUnlessReferenced}, so a re-upload of the
+     * same bytes in flight is either counted or re-publishes them. Each repository call commits on its
+     * own, which is what makes the row's absence visible to that re-upload - this must not be called
+     * inside a transaction.
      */
     @Override
-    public void delete(UUID id) {
-        repo.findById(id).ifPresent(entity -> {
+    public FileOutcome delete(UUID id) {
+        return ids.get(id, () -> {
+            var found = repo.findById(id);
+            if (found.isEmpty()) {
+                return FileOutcome.deleted(id);
+            }
+            var hold = references.holdOn(id);
+            if (hold.isPresent()) {
+                log.info("{} was not deleted: {}", found.get().getName(), hold.get().reason());
+                return new FileOutcome.Refused(id, hold.get().holder(), hold.get().reason());
+            }
+            var entity = found.get();
+            var hash = entity.getContentHash();
             repo.delete(entity);
             repo.flush();
-            if (repo.existsByContentHash(entity.getContentHash())) {
-                log.info("{} still refers to {}, so the content stays", entity.getName(),
-                        entity.getContentHash());
-                return;
+            if (!blobs.removeUnlessReferenced(hash, () -> repo.existsByContentHash(hash))) {
+                log.info("{} is still stored under another record, so the content stays", hash);
             }
-            blobs.remove(entity.getContentHash());
+            return FileOutcome.deleted(id);
         });
+    }
+
+    /** Holds {@link #delete} of this id off until {@code use} returns - see the interface. */
+    @Override
+    public <T> Optional<T> withFile(UUID id, Function<GcodeFile, T> use) {
+        return ids.get(id, () -> fetch(id).map(use));
     }
 
     @Override

@@ -3,6 +3,7 @@ package org.qw3rtrun.p3d.core;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.qw3rtrun.p3d.api.control.ControlOutcome;
+import org.qw3rtrun.p3d.api.files.FileOutcome;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.model.MachineConnectionState;
@@ -117,8 +118,8 @@ class PrinterControlServiceTest {
             }
 
             @Override
-            public void delete(UUID id) {
-                fail("the file store was deleted from");
+            public FileOutcome delete(UUID id) {
+                return fail("the file store was deleted from");
             }
         };
     }

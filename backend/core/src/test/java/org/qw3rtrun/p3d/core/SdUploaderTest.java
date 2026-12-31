@@ -6,6 +6,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.qw3rtrun.p3d.api.control.ControlOutcome;
 import org.qw3rtrun.p3d.api.files.FileMetadata;
+import org.qw3rtrun.p3d.api.files.FileOutcome;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.files.Preheat;
@@ -404,8 +405,8 @@ class SdUploaderTest {
         }
 
         @Override
-        public void delete(UUID id) {
-            fail("the file store was deleted from");
+        public FileOutcome delete(UUID id) {
+            return fail("the file store was deleted from");
         }
     }
 
@@ -447,8 +448,8 @@ class SdUploaderTest {
         }
 
         @Override
-        public void delete(UUID id) {
-            delegate.delete(id);
+        public FileOutcome delete(UUID id) {
+            return delegate.delete(id);
         }
 
         @Override
@@ -481,8 +482,8 @@ class SdUploaderTest {
             }
 
             @Override
-            public void delete(UUID id) {
-                fail("the file store was deleted from");
+            public FileOutcome delete(UUID id) {
+                return fail("the file store was deleted from");
             }
         };
     }
@@ -984,8 +985,8 @@ class SdUploaderTest {
             }
 
             @Override
-            public void delete(UUID id) {
-                files.delete(id);
+            public FileOutcome delete(UUID id) {
+                return files.delete(id);
             }
 
             @Override

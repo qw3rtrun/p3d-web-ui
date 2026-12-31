@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.qw3rtrun.p3d.api.control.FarmView;
 import org.qw3rtrun.p3d.api.control.ControlOutcome;
 import org.qw3rtrun.p3d.api.control.PrinterControl;
+import org.qw3rtrun.p3d.api.files.FileOutcome;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.identity.FarmUserDirectory;
@@ -238,7 +239,7 @@ class BootVuejsApplicationTests {
                 }
 
                 @Override
-                public void delete(UUID id) {
+                public FileOutcome delete(UUID id) {
                     throw new UnsupportedOperationException("not expected during a context load");
                 }
             };

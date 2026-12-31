@@ -19,6 +19,8 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 /**
  * Where the bytes actually live: a content-addressed directory of files, and nothing else.
@@ -42,6 +44,15 @@ import java.util.Arrays;
  * upload with no length is cut off at that chunk rather than read to its end. The failure takes
  * the same path as any other: the channel is closed, {@code usingWhen} deletes the temp file, and
  * {@link #publish} is never reached, so no blob exists under any hash and the service writes no row.
+ *
+ * <p><strong>A blob is published and removed under its hash's lock, and the caller's decision rides
+ * inside it</strong> (#240). Dedupe makes "is the blob there" and "does a row point at it" two facts
+ * owned by two stores, so an upload deciding to skip its write and record a row, and a delete deciding
+ * nothing points at the blob and removing it, have to be one step each against the other - unlocked,
+ * either order of interleaving left a row with no content. {@link #write(Publisher, Function)} runs
+ * the publish <em>and</em> the caller's commit in one section; {@link #removeUnlessReferenced} runs the
+ * caller's check and the removal in one. Streaming the body happens before the lock, so it is held for
+ * a move and a few row writes, never for minutes of upload. Blocking, on {@code boundedElastic}.
  */
 @Slf4j
 public class GcodeBlobStore {
@@ -66,6 +77,8 @@ public class GcodeBlobStore {
 
     /** {@code p3d.files.max-bytes}: the largest blob {@link #write} will take, inclusive. */
     private final long maxBytes;
+
+    private final StripedLocks hashes = new StripedLocks(64);
 
     /** Unbounded - for tests that are not about the ceiling. */
     public GcodeBlobStore(Path root) {
@@ -92,9 +105,24 @@ public class GcodeBlobStore {
      * the thread is parked either way.
      */
     public Mono<Stored> write(Publisher<ByteBuffer> content) {
+        return write(content, stored -> stored);
+    }
+
+    /**
+     * {@link #write(Publisher)}, then {@code commit} with what was stored, under the hash's lock and
+     * on {@code boundedElastic} - the last chunk may complete on an event loop, and a commit is JPA.
+     * A {@code commit} that fails after the publish leaves the blob with nothing pointing at it, the
+     * harmless direction (see the service).
+     */
+    public <T> Mono<T> write(Publisher<ByteBuffer> content, Function<Stored, T> commit) {
         return Mono.usingWhen(
                         Mono.fromCallable(this::newTempFile),
-                        temp -> digestInto(temp, content).flatMap(stored -> publish(temp, stored)),
+                        temp -> digestInto(temp, content).flatMap(stored -> Mono
+                                .fromCallable(() -> hashes.call(stored.contentHash(), () -> {
+                                    publish(temp, stored);
+                                    return commit.apply(stored);
+                                }))
+                                .subscribeOn(Schedulers.boundedElastic())),
                         this::deleteQuietly)
                 .subscribeOn(Schedulers.boundedElastic());
     }
@@ -182,23 +210,20 @@ public class GcodeBlobStore {
      * which is what makes an atomic move available at all. The temp file is left for
      * {@code usingWhen}'s cleanup to remove.
      */
-    private Mono<Stored> publish(Path temp, Stored stored) {
-        return Mono.fromCallable(() -> {
-            var target = pathFor(stored.contentHash());
-            if (Files.exists(target)) {
-                log.info("{} is already held ({} bytes), so the upload was not stored again",
-                        stored.contentHash(), stored.sizeBytes());
-                return stored;
-            }
-            Files.createDirectories(target.getParent());
-            try {
-                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
-            } catch (FileAlreadyExistsException raced) {
-                log.info("{} was stored by somebody else while this upload was in flight",
-                        stored.contentHash());
-            }
-            return stored;
-        });
+    private void publish(Path temp, Stored stored) throws IOException {
+        var target = pathFor(stored.contentHash());
+        if (Files.exists(target)) {
+            log.info("{} is already held ({} bytes), so the upload was not stored again",
+                    stored.contentHash(), stored.sizeBytes());
+            return;
+        }
+        Files.createDirectories(target.getParent());
+        try {
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+        } catch (FileAlreadyExistsException raced) {
+            log.info("{} was stored by somebody else while this upload was in flight",
+                    stored.contentHash());
+        }
     }
 
     /** {@code generate} rather than reading the whole file: the channel opens once, each request reads one chunk, so a slow consumer holds one chunk and not a file. */
@@ -259,8 +284,22 @@ public class GcodeBlobStore {
         return Files.exists(pathFor(contentHash));
     }
 
-    /** Removes the bytes. The caller owns deciding that nothing refers to them any more. */
-    public void remove(String contentHash) {
+    /**
+     * Removes the bytes unless {@code referenced} says something still points at them, the two as one
+     * step under the hash's lock - so no {@link #write(Publisher, Function)} of the same bytes can
+     * skip its write and commit a row in between. Answers whether the bytes were removed.
+     */
+    public boolean removeUnlessReferenced(String contentHash, BooleanSupplier referenced) {
+        return hashes.get(contentHash, () -> {
+            if (referenced.getAsBoolean()) {
+                return false;
+            }
+            remove(contentHash);
+            return true;
+        });
+    }
+
+    private void remove(String contentHash) {
         try {
             Files.deleteIfExists(pathFor(contentHash));
         } catch (IOException e) {

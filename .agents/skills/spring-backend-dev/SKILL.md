@@ -1330,6 +1330,40 @@ show.
 - **Bulk bytes go on a filesystem, not in a column.** Content-addressed by SHA-256, two levels of
   fan-out, which also makes storing idempotent: the same bytes produce the same path, so the dedupe
   is the naming rather than a check.
+- **IMPORTANT - a delete is atomic against an upload of the same bytes, and refused while a live job
+  holds the file** (#240). Dedupe splits one fact across two stores - the blob on disk, the row in
+  the database - so an upload that *skips* its write because the blob is there and then records a
+  row, and a delete that removes the blob because no row is on it, each act on what the other is
+  about to change. Unlocked, both interleavings left a row whose content was gone (a file that lists
+  and fails at print start); `GcodeFileDeleteRaceTest` parks each side at the step through a
+  repository proxy and was red 2 of 2 before the fix. **The mechanism is a per-hash lock in
+  `GcodeBlobStore`, with the caller's decision carried inside it**: `write(content, commit)` runs the
+  publish *and* the service's row commit as one section, `removeUnlessReferenced(hash, check)` runs
+  the "is any row still on it" check and the removal as one. Chosen over reference counting (a
+  counter column is a second copy of "how many rows have this hash", which the rows already answer)
+  and over deferred GC (an unreferenced-blob sweep still needs the same exclusion against an upload
+  that has published but not yet committed, so it moves the lock rather than removing it). The lock
+  is taken **after** the body has streamed to its temp file, so it is held for a move and a few row
+  writes, never for minutes of upload, and the section runs on `boundedElastic` - the last chunk can
+  complete on an event loop and the commit is JPA. Every repository call commits on its own, which
+  is load-bearing: the row's absence or presence must be visible to the other side before the lock
+  is released, so `delete` must not be called inside a transaction. `StripedLocks` (64 stripes, a
+  `ReentrantLock` each, JVM-local because one process owns the store) is the primitive.
+  **A file a job that has not finished holds is refused** with `FileOutcome.Refused(fileId, heldBy,
+  reason)`, row and blob left alone, and `DELETE /api-files/{id}` answers 409 through `Outcomes`;
+  the reason names the job and its state, and `client.ts` shows it. Holding states are every
+  non-terminal one - `QUEUED`, `ASSIGNED`, `RUNNING`, `PAUSED` - because each will still read the
+  bytes; a terminal job holds nothing, since its record keeps the file name and re-running it is a new
+  job the queue refuses for a missing file. The question is asked through `api.files.FileReferences`,
+  implemented in `jobs` by `JobFileReferences` over `JobRepository` and optional in
+  `GcodeFilesModule` (the files tests boot without `jobs`), so `files` names no other module. **The
+  check and a concurrent queue are serialised too**: `delete` and `GcodeFileService.withFile(id,
+  use)` share a per-id lock (always taken before the per-hash one, never after), and
+  `JobServiceImpl.queue` commits its job through the `TransactionTemplate` *inside* `withFile` - an
+  `@Transactional` would commit after the hold was let go, and `JobServiceTest.aQueuedJobIsCommittedBeforeTheFileIsLetGo`
+  fails under exactly that mutation. A caller of `queue` already inside a transaction would join it
+  and lose the guarantee; none does. There is no OctoPrint delete endpoint, so `/api-files` is the
+  only door.
 - **IMPORTANT - every stored file is capped by `p3d.files.max-bytes`, counted while it streams**
   (#239; default `GcodeBlobStore.DEFAULT_MAX_BYTES`, 1 GiB - several times the largest real sliced
   part, small enough that one request cannot fill a disk). The contract callers depend on:
@@ -1686,10 +1720,13 @@ The design, and the two places it deliberately differs from its neighbours:
   act on - the only way to see it is to lose a race with yourself. The distinction to apply to a
   new verb is whether it answers *with* the record (404, so the caller knows why it was handed
   nothing) or merely *about* it (200, because the outcome is the same either way).
+  `DELETE /api-files/{id}` follows the same rule for an unknown id (`FileOutcome.Deleted`, 200, no
+  body) and adds one refusal, 409 for a file a live job holds (#240).
 - **The module's status mapping is stated once, in `Outcomes`, and nowhere else.**
   `ABSENT`/absent -> **404**, `WRONG_STATE` -> **409** with a legible body,
   `MALFORMED` -> **400**, a stored file over `p3d.files.max-bytes` -> **413** (`Outcomes.tooLarge`,
   the one status decided from an error signal - see *Large content never touches the heap*),
+  a file delete refused because a live job holds the file (`FileOutcome.Refused`, #240) -> **409**,
   accepted -> 200. 409 and not 400 for the first two because the request was
   well formed and the caller was entitled to make it - the job, the file or the machine simply is not
   where they thought. A refused *command* carries the `Refused` record as its body, because it has a
@@ -3007,10 +3044,13 @@ the source, not suspected.
   registry is wired, its table is there, and it is proven by the queue's own `MDeletedEvent`
   listener - but a job's own events are at-most-once until something listens with
   `@ApplicationModuleListener`. C3 will be the first.
-- **A job holds a file id with no foreign key, by design, and nothing stops the file being
-  deleted.** Deleting a file a queued job points at leaves a job that will fail when it starts. The
-  right fix is for the file store to refuse, or for the queue to listen for a file deletion the way
-  it listens for a machine's - and that needs a file-deleted event, which does not exist yet.
+- ~~**A job holds a file id with no foreign key, by design, and nothing stops the file being
+  deleted.**~~ **Fixed** by #240 - the store refuses; see *A delete is atomic against an upload of
+  the same bytes, and refused while a live job holds the file*. Still no foreign key, still by
+  design: a finished job's record must outlive its file. **What still holds nothing**: an SD-card
+  transfer or a download streaming the bytes. A delete during one removes the blob under an open read
+  - on Linux the read finishes from the unlinked inode, on Windows `deleteIfExists` fails, the WARN
+  says so and the blob stays unreferenced (the sweep below would collect it).
 - **A blob whose row is lost is never collected.** Deleting a file removes both, but a crash
   between writing the bytes and committing the row leaves bytes nothing refers to. That order is
   deliberate - the other one leaves a row pointing at content that is not there, which is a file

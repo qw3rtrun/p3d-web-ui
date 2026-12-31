@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d.frontend;
 
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.files.FileOutcome;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.files.Thumbnail;
@@ -52,7 +53,8 @@ class GcodeFileThumbnailTest {
         }
 
         @Override
-        public void delete(UUID id) {
+        public FileOutcome delete(UUID id) {
+            return FileOutcome.deleted(id);
         }
 
         @Override

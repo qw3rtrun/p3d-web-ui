@@ -9,6 +9,7 @@ import org.qw3rtrun.p3d.api.control.ControlOutcome.Refusal;
 import org.qw3rtrun.p3d.api.msg.BlockAcknowledged;
 import org.qw3rtrun.p3d.g.marlin.command.PIDAutotune;
 import org.qw3rtrun.p3d.g.protocol.GRq;
+import org.qw3rtrun.p3d.api.files.FileOutcome;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.jobs.Job;
@@ -460,7 +461,7 @@ class JobFeederTest {
         }
 
         @Override
-        public void delete(UUID id) {
+        public FileOutcome delete(UUID id) {
             throw new UnsupportedOperationException();
         }
     }

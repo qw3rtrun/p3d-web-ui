@@ -2,7 +2,9 @@ package org.qw3rtrun.p3d.jobs;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.files.FileOutcome;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
+import org.qw3rtrun.p3d.api.files.FileReferences;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.files.SliceInfo;
 import org.qw3rtrun.p3d.api.jobs.Job;
@@ -11,6 +13,7 @@ import org.qw3rtrun.p3d.api.jobs.JobFeedFailed;
 import org.qw3rtrun.p3d.api.jobs.JobOutcome;
 import org.qw3rtrun.p3d.api.jobs.JobProgress;
 import org.qw3rtrun.p3d.api.jobs.JobProgressed;
+import org.qw3rtrun.p3d.api.jobs.JobRequirements;
 import org.qw3rtrun.p3d.api.jobs.JobService;
 import org.qw3rtrun.p3d.api.jobs.JobState;
 import org.qw3rtrun.p3d.api.jobs.JobStateChanged;
@@ -101,8 +104,22 @@ class JobServiceTest {
         }
 
         @Override
-        public void delete(UUID id) {
+        public FileOutcome delete(UUID id) {
             held.remove(id);
+            return FileOutcome.deleted(id);
+        }
+
+        /** Run as the hold is let go - where the real store's delete would get its turn. */
+        volatile Consumer<UUID> onRelease;
+
+        @Override
+        public <T> Optional<T> withFile(UUID id, java.util.function.Function<GcodeFile, T> use) {
+            var answer = fetch(id).map(use);
+            var hook = onRelease;
+            if (hook != null) {
+                hook.accept(id);
+            }
+            return answer;
         }
     }
 
@@ -174,9 +191,54 @@ class JobServiceTest {
     @Autowired
     private CompletedEventPublications completed;
 
+    @Autowired
+    private FileReferences references;
+
     @AfterEach
     void disarmTheHook() {
         announcements.alsoDo = null;
+        files.onRelease = null;
+    }
+
+    /** #240: every job that has not finished holds its file, named in the reason; a finished one holds nothing. */
+    @Test
+    void aFileIsHeldByEveryJobThatHasNotFinishedWithIt() {
+        var job = queued("held.gcode");
+        var hold = references.holdOn(job.fileId()).orElseThrow();
+        assertEquals(job.id(), hold.holder());
+        assertTrue(hold.reason().contains(job.id().toString()) && hold.reason().contains("QUEUED"),
+                hold.reason());
+
+        done(jobs.assign(job.id(), UUID.randomUUID()));
+        assertTrue(references.holdOn(job.fileId()).isPresent(), "ASSIGNED holds it");
+        done(jobs.start(job.id()));
+        assertTrue(references.holdOn(job.fileId()).isPresent(), "RUNNING holds it");
+        done(jobs.pause(job.id()));
+        assertTrue(references.holdOn(job.fileId()).isPresent(), "PAUSED holds it");
+
+        done(jobs.cancel(job.id(), "test"));
+        assertTrue(references.holdOn(job.fileId()).isEmpty(), "a finished job holds nothing");
+    }
+
+    /**
+     * The job is committed before the store lets go of the file, so a delete waiting on that hold
+     * sees it. Read through a new transaction: an annotation's transaction would still be open here,
+     * and joining it would see the uncommitted row.
+     */
+    @Test
+    void aQueuedJobIsCommittedBeforeTheFileIsLetGo() {
+        var file = files.add("committed.gcode");
+        var seen = new java.util.concurrent.atomic.AtomicBoolean();
+        var separately = new TransactionTemplate(transactions.getTransactionManager());
+        separately.setPropagationBehavior(TransactionTemplate.PROPAGATION_REQUIRES_NEW);
+        files.onRelease = id -> seen.set(Boolean.TRUE.equals(
+                separately.execute(tx -> references.holdOn(id).isPresent())));
+
+        // the two-argument verb: the one-argument default calls it on the target, past the proxy, so
+        // it could not tell a template's transaction from an annotation's
+        done(jobs.queue(file.id(), JobRequirements.any()));
+
+        assertTrue(seen.get(), "the job was not committed while the file was still held");
     }
 
     private Job queued(String name) {

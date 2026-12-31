@@ -5,6 +5,7 @@ import org.reactivestreams.Publisher;
 import java.nio.ByteBuffer;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
@@ -68,11 +69,26 @@ public interface GcodeFileService {
     Publisher<ByteBuffer> read(UUID id);
 
     /**
-     * Forgets a file. The record goes; the stored bytes go only when no other record refers to
-     * them - a guard against a future where {@link #store} no longer always returns the existing
-     * record on identical bytes.
+     * Forgets a file, unless something still needs it (#240). Refused, with row and bytes left
+     * alone, while {@link FileReferences} names a holder - a job that has not finished. Otherwise the
+     * record goes, and the bytes go when no other record is on them; that check and the removal are
+     * atomic against a {@link #store} of the same bytes, so a concurrent re-upload can never be left
+     * with a record whose content is gone. An unknown id is {@link FileOutcome.Deleted}. Blocking.
      */
-    void delete(UUID id);
+    FileOutcome delete(UUID id);
+
+    /**
+     * Runs {@code use} on the file's record while no {@link #delete} of it can run, answering empty
+     * for an unknown id. For a caller that records a reference - queueing a job - so "the file is
+     * there" and "a reference to it is written" are one step against a delete. {@code use} must
+     * <em>commit</em> what it writes before returning: a transaction left open past this call is
+     * invisible to the delete's {@link FileReferences} check. Blocking.
+     *
+     * <p>Defaults to {@link #fetch} with no hold at all, for test doubles.
+     */
+    default <T> Optional<T> withFile(UUID id, Function<GcodeFile, T> use) {
+        return fetch(id).map(use);
+    }
 
     /**
      * The DOS-8.3 name this file has on every card - {@link GcodeFile#shortName}, chosen when the file

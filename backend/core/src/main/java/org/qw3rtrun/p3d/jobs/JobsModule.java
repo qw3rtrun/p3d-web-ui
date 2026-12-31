@@ -1,8 +1,10 @@
 package org.qw3rtrun.p3d.jobs;
 
+import org.qw3rtrun.p3d.api.files.FileReferences;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.jobs.JobService;
 import org.qw3rtrun.p3d.jobs.service.FeedOutcomes;
+import org.qw3rtrun.p3d.jobs.service.JobFileReferences;
 import org.qw3rtrun.p3d.jobs.service.JobRepository;
 import org.qw3rtrun.p3d.jobs.service.JobServiceImpl;
 import org.springframework.context.ApplicationEventPublisher;
@@ -46,6 +48,12 @@ public class JobsModule {
                                  ApplicationEventPublisher events, Clock jobClock,
                                  TransactionTemplate transactions) {
         return new JobServiceImpl(repo, files, events, jobClock, transactions);
+    }
+
+    /** What the file store asks before forgetting a file - see {@link JobFileReferences}. */
+    @Bean
+    public FileReferences jobFileReferences(JobRepository repo) {
+        return new JobFileReferences(repo);
     }
 
     /** A bean of its own, not two methods on the service - see {@link FeedOutcomes} for why the proxy boundary is the point. */

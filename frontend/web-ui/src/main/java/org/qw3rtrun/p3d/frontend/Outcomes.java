@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d.frontend;
 
 import org.qw3rtrun.p3d.api.control.ControlOutcome;
+import org.qw3rtrun.p3d.api.files.FileOutcome;
 import org.qw3rtrun.p3d.api.jobs.JobOutcome;
 import org.reactivestreams.Publisher;
 import org.springframework.http.HttpStatus;
@@ -59,7 +60,7 @@ import java.util.function.Function;
  * one refusal travels as an error and each upload controller converts it here, at its own edge -
  * one named type caught where it is read, not a table keyed on exception classes.
  *
- * <p>The two {@code of} methods are exhaustive {@code switch}es over their sealed types with no
+ * <p>The {@code of} methods are exhaustive {@code switch}es over their sealed types with no
  * {@code default}, so a third variant added later fails the build here rather than falling through
  * to whatever the last arm happened to be.
  */
@@ -97,6 +98,15 @@ final class Outcomes {
             case JobOutcome.Refused refused -> ResponseEntity
                     .status(refused.state() == null ? HttpStatus.NOT_FOUND : HttpStatus.CONFLICT)
                     .body(refused);
+        };
+    }
+
+    // A file delete (#240): gone - or never there, the delete is idempotent - is 200 with no body, as
+    // it always was; a file a live job holds is 409 with the refusal, whose reason names the job.
+    static ResponseEntity<?> of(FileOutcome outcome) {
+        return switch (outcome) {
+            case FileOutcome.Deleted ignored -> ResponseEntity.ok().build();
+            case FileOutcome.Refused refused -> ResponseEntity.status(HttpStatus.CONFLICT).body(refused);
         };
     }
 

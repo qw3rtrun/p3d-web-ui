@@ -13,6 +13,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
@@ -256,8 +262,58 @@ class GcodeBlobStoreTest {
         StepVerifier.create(store.write(Flux.just(chunk("G28\n")))).expectNextCount(1).verifyComplete();
         assertTrue(store.holds(hash));
 
-        store.remove(hash);
+        assertTrue(store.removeUnlessReferenced(hash, () -> false));
 
         assertFalse(store.holds(hash));
+    }
+
+    @Test
+    void bytesSomethingStillPointsAtAreKept() {
+        var store = store();
+        var hash = sha256("G29\nG28\n");
+
+        StepVerifier.create(store.write(Flux.just(chunk("G29\nG28\n")))).expectNextCount(1).verifyComplete();
+
+        assertFalse(store.removeUnlessReferenced(hash, () -> true));
+        assertTrue(store.holds(hash));
+    }
+
+    /**
+     * The commit runs under the hash's lock, so a removal of the same bytes - started while the commit
+     * is open - checks only after it has finished. The bounded wait gives an unlocked removal its chance
+     * to run first; it decides nothing for a locked one.
+     */
+    @Test
+    void aRemovalWaitsForACommitOnTheSameBytes() throws Exception {
+        var store = store();
+        var hash = sha256("G30\n");
+        var order = new CopyOnWriteArrayList<String>();
+        var committing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+
+        var write = store.write(Flux.just(chunk("G30\n")), stored -> {
+            committing.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            order.add("committed");
+            return stored;
+        }).toFuture();
+        assertTrue(committing.await(10, TimeUnit.SECONDS));
+
+        var removal = CompletableFuture.supplyAsync(
+                () -> store.removeUnlessReferenced(hash, () -> order.add("checked") && false));
+        try {
+            removal.get(500, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException heldBack) {
+            // the lock holding it
+        }
+        release.countDown();
+        write.get(10, TimeUnit.SECONDS);
+        assertTrue(removal.get(10, TimeUnit.SECONDS));
+
+        assertEquals(List.of("committed", "checked"), order);
     }
 }

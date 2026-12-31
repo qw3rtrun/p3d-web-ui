@@ -2,7 +2,6 @@ package org.qw3rtrun.p3d.jobs.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.jobs.Job;
 import org.qw3rtrun.p3d.api.jobs.JobOutcome;
@@ -91,21 +90,25 @@ public class JobServiceImpl implements JobService {
     private final Clock clock;
     private final TransactionTemplate transactions;
 
-    /** Queues a file. Checked here rather than by a foreign key: the two live in different modules, and a finished job's record must survive deleting the file it printed. */
+    /**
+     * Queues a file. Checked here rather than by a foreign key: the two live in different modules, and
+     * a finished job's record must survive deleting the file it printed. The job is committed inside
+     * {@link GcodeFileService#withFile}, so the file's delete either sees it and refuses (#240) or ran
+     * first and this finds no file - which is why the transaction is the template's and not an
+     * annotation's, whose commit would land after the hold was released. A caller already inside a
+     * transaction joins it and loses that guarantee; none does.
+     */
     @Override
-    @Transactional
     public JobOutcome queue(UUID fileId, JobRequirements requires) {
-        Optional<GcodeFile> found = files.fetch(fileId);
-        if (found.isEmpty()) {
-            return new JobOutcome.Refused(null, null, JobState.QUEUED,
-                    "there is no file " + fileId + " to print");
-        }
-        var file = found.get();
-        var job = repo.save(new JobEntity(UUID.randomUUID(), file.id(), file.name(), now(), requires));
-        log.info("queued {} to print {}", job.getId(), file.name());
-        events.publishEvent(new JobStateChanged(
-                job.getId(), file.id(), null, JobState.QUEUED, null, null, job.getCreatedAt()));
-        return new JobOutcome.Done(job.describe());
+        Optional<JobOutcome> queued = files.<JobOutcome>withFile(fileId, file -> transactions.execute(tx -> {
+            var job = repo.save(new JobEntity(UUID.randomUUID(), file.id(), file.name(), now(), requires));
+            log.info("queued {} to print {}", job.getId(), file.name());
+            events.publishEvent(new JobStateChanged(
+                    job.getId(), file.id(), null, JobState.QUEUED, null, null, job.getCreatedAt()));
+            return new JobOutcome.Done(job.describe());
+        }));
+        return queued.orElseGet(() -> new JobOutcome.Refused(null, null, JobState.QUEUED,
+                "there is no file " + fileId + " to print"));
     }
 
     @Override

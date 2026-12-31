@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d.frontend;
 
 import org.junit.jupiter.api.Test;
+import org.qw3rtrun.p3d.api.files.FileOutcome;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.files.SliceInfo;
@@ -128,7 +129,7 @@ class OctoPrintControllerTest {
             }
 
             @Override
-            public void delete(UUID id) {
+            public FileOutcome delete(UUID id) {
                 throw new UnsupportedOperationException("the OctoPrint surface deletes nothing");
             }
         };

@@ -160,10 +160,9 @@ public class GcodeFileController {
                 .map(Outcomes::found);
     }
 
+    // 200 for gone (or never there), 409 naming the job for a file a live job still holds (#240).
     @DeleteMapping("/{id}")
-    public Mono<Void> delete(@PathVariable UUID id) {
-        return Mono.fromRunnable(() -> files.delete(id))
-                .subscribeOn(Schedulers.boundedElastic())
-                .then();
+    public Mono<ResponseEntity<?>> delete(@PathVariable UUID id) {
+        return offLoop(() -> files.delete(id)).map(Outcomes::of);
     }
 }

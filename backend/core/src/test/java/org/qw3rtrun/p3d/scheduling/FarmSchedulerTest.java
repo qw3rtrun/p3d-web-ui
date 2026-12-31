@@ -247,17 +247,17 @@ class FarmSchedulerTest {
     private PrinterControl printers() {
         return new PrinterControl() {
             @Override
-            public Publisher<HeaterReading> state(UUID id) {
+            public Publisher<Optional<HeaterReading>> state(UUID id) {
                 return Mono.empty();
             }
 
             @Override
-            public Publisher<EventMessage> updates(UUID id) {
+            public Publisher<Publisher<EventMessage>> updates(UUID id) {
                 return Mono.empty();
             }
 
             @Override
-            public Publisher<EventMessage> traffic(UUID id) {
+            public Publisher<Publisher<EventMessage>> traffic(UUID id) {
                 return Mono.empty();
             }
 
@@ -274,8 +274,8 @@ class FarmSchedulerTest {
             }
 
             @Override
-            public Publisher<Void> connect(UUID id, ConnectCmd command) {
-                return Mono.empty();
+            public Publisher<ControlOutcome> connect(UUID id, ConnectCmd command) {
+                return Mono.just(ControlOutcome.accepted(id));
             }
 
             @Override

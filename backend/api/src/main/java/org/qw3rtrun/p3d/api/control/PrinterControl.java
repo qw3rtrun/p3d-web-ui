@@ -8,6 +8,7 @@ import org.qw3rtrun.p3d.g.protocol.GRq;
 import org.reactivestreams.Publisher;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -25,17 +26,28 @@ import java.util.UUID;
  * <p>Methods return {@code Publisher} rather than {@code Mono}/{@code Flux} so Reactor stays off
  * the compile path of every module depending on this one - {@code org.reactivestreams} is the
  * interop SPI those types already implement, not a framework of its own.
+ *
+ * <p><strong>An id the farm does not hold is never an exception</strong> (#226, #230): a command
+ * answers {@link ControlOutcome.Refusal#ABSENT}, and a read or a stream <em>completes with no
+ * element</em> - so a caller tells "no such machine" from "nothing to say yet" by the element, not
+ * by catching anything.
  */
 public interface PrinterControl {
 
-    /** The last hotend reading this machine reported, as the firmware stated it. */
-    Publisher<HeaterReading> state(UUID id);
+    /**
+     * The last hotend reading this machine reported, as the firmware stated it - or
+     * {@link Optional#empty()} for a known machine that has reported nothing (including one with no
+     * runtime). Never builds a runtime.
+     */
+    Publisher<Optional<HeaterReading>> state(UUID id);
 
     /**
-     * Everything the machine says, as it says it. Stays open until the machine is released or the
-     * caller lets go - what the browser's {@code EventSource} is attached to.
+     * Exactly one element, the stream of everything the machine says, as it says it - it stays open
+     * until the machine is released or the caller lets go, and is what the browser's
+     * {@code EventSource} is attached to. Builds the runtime, so a page watching before a connect is
+     * on the sink that connect will use.
      */
-    Publisher<EventMessage> updates(UUID id);
+    Publisher<Publisher<EventMessage>> updates(UUID id);
 
     /**
      * The raw wire lines of the machine's <em>live session</em>, each as a
@@ -58,8 +70,10 @@ public interface PrinterControl {
      * <p>Replays a bounded scrollback where {@code updates()} replays nothing - which is exactly
      * why {@code TerminalTraffic} carries a timestamp: a replayed line has to be legible as
      * history rather than as news.
+     *
+     * <p>Answered as {@link #updates(UUID)} is: one element, the stream itself, and the runtime built.
      */
-    Publisher<EventMessage> traffic(UUID id);
+    Publisher<Publisher<EventMessage>> traffic(UUID id);
 
     /**
      * Sends commands, answering the printer aggregate's decision about them once it has applied
@@ -202,13 +216,17 @@ public interface PrinterControl {
      */
     Publisher<ControlOutcome> emergencyStop(UUID id);
 
-    /** Connects to the machine, or disconnects from it. */
-    Publisher<Void> connect(UUID id, ConnectCmd command);
+    /**
+     * Connects to the machine, or disconnects from it - {@link ControlOutcome.Accepted} once the
+     * aggregate has applied the intent, {@link ControlOutcome.Refusal#ABSENT} for an unknown machine.
+     */
+    Publisher<ControlOutcome> connect(UUID id, ConnectCmd command);
 
     /**
      * Where the machine's connection is right now, answered once - the same facts
      * {@code ConnectionStateChanged} carries on {@link #updates(UUID)}, for a caller that wants
-     * the current answer rather than every change.
+     * the current answer rather than every change. A known machine with no runtime answers
+     * {@link ConnectionStatus#offline} without one being built.
      */
     Publisher<ConnectionStatus> connection(UUID id);
 }

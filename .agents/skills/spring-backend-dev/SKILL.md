@@ -493,7 +493,7 @@ Concretely:
 
 - A command is a record in `:backend:core` (`ConnectCmd`) or a `:gcode` command class
   (`SetHotendTemperature`), handled by exactly one handler, answering a `ControlOutcome` - the
-  decision, not data (#226; `ConnectCmd` still answers `Mono<Void>`).
+  decision, not data (#226; `ConnectCmd` too since #230).
 - A query returns a projection record (`Descriptor`, `TemperatureReport`), never an entity and never
   a mutable aggregate.
 - An event is a record implementing `ManagementEvent` or `GEvent`, published after the state change
@@ -1637,6 +1637,13 @@ The design, and the two places it deliberately differs from its neighbours:
   working live channel and the one to extend. **It opens with the aggregate's snapshot** - the
   connection state, the profile and the last temperature - so a late subscriber learns where a
   machine is without waiting for something to happen to it; `GET /api-printer/{id}/connection` answers the same question without a stream.
+  **An unknown machine is 404 on every printer read and stream (#230), and for a stream that is
+  decided before it opens** - `PrinterControl.updates`/`traffic` answer the stream as one element or
+  none, and `Outcomes.stream` maps none to a 404 before a byte is written: an `EventSource` fails for
+  good on a 404 and reconnects for ever to a 200 that ends at once. **A read never builds a runtime**:
+  `GET /api-printer/{id}`, `/connection` and `FarmScheduler`'s `connection()` answer from
+  `runtimeOf` + `knows`, a known machine with none answering `OFFLINE`/no reading as a fresh aggregate
+  would; only the streams and the commands go through `openReactorIfKnown`.
 - **The farm-wide stream is `GET /api-farm/stream`** (plan item D2), and it is what a dashboard
   should hold instead of one `EventSource` per machine. **It opens nothing**: `FarmEvents` listens
   on the application event bus, where every machine's events already go, rather than subscribing
@@ -2008,9 +2015,10 @@ SPA catch-all here" is a claim about something that is not in this file.
   record for `Outcomes` to say where it is. A part named `file` with **no filename** is the same
   400 - the reader hands that back as a `FormFieldPart` and a cast would be a 500.
 - **The controller holds the file store and the job queue and deliberately not `PrinterControl`.**
-  Every method there goes through `PrinterReactorManager.openReactor`, which *creates* a runtime -
-  two threads, a sink, a dial - so reading a live connection state or a temperature for a poll
-  would stand a printer up for a slicer that is only looking. That is why `Flags.operational` and
+  When this was written every method there went through `PrinterReactorManager.openReactor`, which
+  *creates* a runtime - two threads, a sink, a dial - so reading a live connection state or a
+  temperature for a poll would have stood a printer up for a slicer that is only looking. Since #230
+  the two reads build nothing; the choice is unrevisited rather than reaffirmed. That is why `Flags.operational` and
   `Sd.ready` say what they say, and why `/job` reports `Job.fileName()` rather than looking the file
   row up for `size`/`estimatedPrintTime`: it is one of two endpoints a slicer polls *while watching
   a print*, and forty machines watched is forty queries a second for two numbers the slicer wrote.

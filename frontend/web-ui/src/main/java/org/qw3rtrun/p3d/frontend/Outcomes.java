@@ -2,10 +2,15 @@ package org.qw3rtrun.p3d.frontend;
 
 import org.qw3rtrun.p3d.api.control.ControlOutcome;
 import org.qw3rtrun.p3d.api.jobs.JobOutcome;
+import org.reactivestreams.Publisher;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * What a refusal is worth over HTTP - the whole of this module's status mapping, in one place.
@@ -45,7 +50,8 @@ import java.util.Optional;
  * absence is fully described by its status: there is no record, and there is nothing more to say
  * about one that does not exist. A refusal has a sentence - "there is no file … to upload",
  * "printer … is already writing to its card" - which is worth putting in front of a person, and
- * {@code client.ts} shows it. So {@link #found(Optional)} answers an empty 404 and both
+ * {@code client.ts} shows it. So {@link #found(Optional)} answers an empty 404 - as do its reactive
+ * forms, a read and a stream that answered no element - and both
  * {@code of} methods put the {@code Refused} record itself in the body.
  *
  * <p>The two {@code of} methods are exhaustive {@code switch}es over their sealed types with no
@@ -93,6 +99,24 @@ final class Outcomes {
     // handler would be 200 with a zero-length body, and client.ts's getJson calls response.json()
     // on whatever arrives - a missing id would surface as a parse failure, not a status.
     static <T> ResponseEntity<T> found(Optional<T> value) {
-        return value.map(ResponseEntity::ok).orElseGet(() -> ResponseEntity.notFound().build());
+        return value.map(ResponseEntity::ok).orElseGet(Outcomes::notFound);
+    }
+
+    // The same 404 for a PrinterControl read, whose absence is no element rather than an Optional
+    // (#230); present maps what was found, which is how a reading nobody has reported stays 200.
+    static <T, R> Mono<ResponseEntity<R>> found(Publisher<T> answer, Function<T, ResponseEntity<R>> present) {
+        return Mono.from(answer).map(present).defaultIfEmpty(notFound());
+    }
+
+    // A stream is found or not before any byte of it is written: an EventSource fails for good on a
+    // 404 and reconnects for ever to a 200 stream that ends at once.
+    static <T> Mono<ResponseEntity<Flux<T>>> stream(Publisher<? extends Publisher<T>> answer) {
+        return found(answer, stream -> ResponseEntity.ok()
+                .contentType(MediaType.TEXT_EVENT_STREAM)
+                .body(Flux.from(stream)));
+    }
+
+    private static <T> ResponseEntity<T> notFound() {
+        return ResponseEntity.notFound().build();
     }
 }

@@ -8,12 +8,15 @@ import org.qw3rtrun.p3d.api.msg.ConnectCmd;
 import org.qw3rtrun.p3d.api.msg.EventMessage;
 import org.qw3rtrun.p3d.g.marlin.event.HeaterReading;
 import org.qw3rtrun.p3d.g.protocol.GRq;
-import reactor.core.publisher.Flux;
+import org.reactivestreams.Publisher;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 
 import static org.qw3rtrun.p3d.g.code.dsl.GRawBlockKt.rawBlock;
 
@@ -30,6 +33,18 @@ import static org.qw3rtrun.p3d.g.code.dsl.GRawBlockKt.rawBlock;
  * command arrives as the {@code GRq} it is, and the one place that still turns a browser's words
  * into Marlin's is the controller that received them, because a request body is the web surface's
  * business and not the runtime's.
+ *
+ * <p><strong>How each route reaches a machine, and what it builds to do so</strong> (#226, #230).
+ * An unknown id is never {@code openReactor}'s {@code IllegalArgumentException}, which the web layer
+ * would have to classify and answered 500: commands and streams go through
+ * {@link PrinterReactorManager#openReactorIfKnown}, so a command to an unknown machine is
+ * {@code ABSENT} and a stream answers no element; the two reads ({@link #state}, {@link #connection})
+ * use {@code runtimeOf} and {@code knows} and <strong>never build a runtime</strong> - a page load or
+ * {@code FarmScheduler}'s sweep over every machine with a job queued used to stand a reactor and two
+ * threads up per machine just to answer OFFLINE; and {@link #cancelCardUpload} uses {@code knows}
+ * alone. {@code openReactorIfKnown} and {@code runtimeOf} are {@code synchronized} (and the first
+ * builds a resource), so both run on {@code boundedElastic}, deferred, so a request cancelled before
+ * subscription opens nothing at all.
  */
 @RequiredArgsConstructor
 public class PrinterControlService implements PrinterControl {
@@ -39,27 +54,44 @@ public class PrinterControlService implements PrinterControl {
     /** Held here rather than reached through {@link PrinterReactor} because a transfer outlives the request that started it and must be findable again to be stopped - state about work in progress, not about a printer. */
     private final SdUploader uploads;
 
-    /** Opened off the caller's thread: {@code openReactor} is {@code synchronized}, and a monitor is still not something an event-loop thread should queue on for several requests to one printer. Deferred, so a request cancelled before subscription opens nothing at all. */
-    private Mono<PrinterReactor> reactor(UUID id) {
-        return Mono.fromSupplier(() -> manager.openReactor(id)).subscribeOn(Schedulers.boundedElastic());
+    /** Offline since this farm came up: nothing on it has tried to reach the machine. A fresh {@code PrinterState} answers the same, which is why a read need not build one to say so. */
+    private final LocalDateTime up = LocalDateTime.now();
+
+    @Override
+    public Mono<Optional<HeaterReading>> state(UUID id) {
+        return read(id, reactor -> reactor.state().map(Optional::of).defaultIfEmpty(Optional.empty()),
+                Optional.empty());
     }
 
     @Override
-    public Mono<HeaterReading> state(UUID id) {
-        return reactor(id).flatMap(PrinterReactor::state);
+    public Mono<ConnectionStatus> connection(UUID id) {
+        return read(id, PrinterReactor::connection, ConnectionStatus.offline(up));
+    }
+
+    private <T> Mono<T> read(UUID id, Function<PrinterReactor, Mono<T>> running, T notRunning) {
+        return Mono.fromCallable(() -> Optional.ofNullable(manager.runtimeOf(id)))
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMap(runtime -> runtime.map(running)
+                        // two calls, a benign race: a connect between them answers OFFLINE once, a delete 404.
+                        .orElseGet(() -> manager.knows(id) ? Mono.just(notRunning) : Mono.empty()));
     }
 
     @Override
-    public Flux<EventMessage> updates(UUID id) {
-        return reactor(id).flatMapMany(PrinterReactor::updates);
+    public Mono<Publisher<EventMessage>> updates(UUID id) {
+        return known(id).map(PrinterReactor::updates);
     }
 
     @Override
-    public Flux<EventMessage> traffic(UUID id) {
-        return reactor(id).flatMapMany(PrinterReactor::traffic);
+    public Mono<Publisher<EventMessage>> traffic(UUID id) {
+        return known(id).map(PrinterReactor::traffic);
     }
 
-    /** {@code openReactorIfKnown}, so an unknown machine is {@code ABSENT} and not {@code openReactor}'s 500 (#226). */
+    private Mono<PrinterReactor> known(UUID id) {
+        return Mono.fromCallable(() -> manager.openReactorIfKnown(id))
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMap(Mono::justOrEmpty);
+    }
+
     @Override
     public Mono<ControlOutcome> send(UUID id, List<GRq<?>> commands) {
         return Mono.fromSupplier(() -> manager.openReactorIfKnown(id))
@@ -81,11 +113,6 @@ public class PrinterControlService implements PrinterControl {
      * and {@code NOTGCODE} draws no reply at all. The machine's own refusal is the right answer from
      * the only party that knows what it was compiled with, and a console that second-guessed it
      * could not be used to explore a printer, which is what a console is for.
-     *
-     * <p>{@link PrinterReactorManager#openReactorIfKnown} rather than {@code openReactor}, so an
-     * unknown machine is an {@code ABSENT} outcome rather than an {@code IllegalArgumentException}
-     * the web layer would have to classify - and on {@code boundedElastic}, because that method is
-     * {@code synchronized} and builds a resource.
      *
      * <p><strong>{@code Accepted} means the line is in the send queue, not that it has been
      * written.</strong> A line typed while an SD upload holds the queue exclusively still waits for
@@ -204,11 +231,9 @@ public class PrinterControlService implements PrinterControl {
     }
 
     /**
-     * The reactor is opened first (with {@link PrinterReactorManager#openReactorIfKnown}, so an
-     * unknown machine is an {@code ABSENT} outcome rather than an {@code IllegalArgumentException}
-     * the web layer would have to classify), and handed to the uploader rather than looked up by it
-     * - so "not connected" is a statement about this machine, not about the farm's bookkeeping, the
-     * way the old {@code runtimeOf(id) == null} branch read.
+     * The reactor is opened first and handed to the uploader rather than looked up by it - so "not
+     * connected" is a statement about this machine, not about the farm's bookkeeping, the way the old
+     * {@code runtimeOf(id) == null} branch read.
      */
     @Override
     public Mono<ControlOutcome> uploadToCard(UUID id, UUID fileId, boolean binary, boolean trim,
@@ -237,10 +262,7 @@ public class PrinterControlService implements PrinterControl {
 
     /**
      * Found or not, then one unconditional action - the same shape as {@link #sendRaw} and
-     * {@link #uploadToCard} minus every gate but the first. {@code openReactorIfKnown} on
-     * {@code boundedElastic} because it is {@code synchronized} and builds a resource; an unknown
-     * machine is {@code ABSENT} rather than an {@code IllegalArgumentException} the web layer would
-     * have to classify.
+     * {@link #uploadToCard} minus every gate but the first.
      *
      * <p><strong>No link check on purpose</strong> - see {@code PrinterControl.emergencyStop} and
      * {@code PrinterReactor.emergencyStop}, and note that the {@code M112} refusal in
@@ -260,12 +282,13 @@ public class PrinterControlService implements PrinterControl {
     }
 
     @Override
-    public Mono<Void> connect(UUID id, ConnectCmd command) {
-        return reactor(id).flatMap(r -> r.handleConnectCmd(Mono.just(command)));
-    }
-
-    @Override
-    public Mono<ConnectionStatus> connection(UUID id) {
-        return reactor(id).flatMap(PrinterReactor::connection);
+    public Mono<ControlOutcome> connect(UUID id, ConnectCmd command) {
+        return Mono.fromSupplier(() -> manager.openReactorIfKnown(id))
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMap(found -> found
+                        .map(reactor -> reactor.handleConnectCmd(Mono.just(command))
+                                .thenReturn(ControlOutcome.accepted(id)))
+                        .orElseGet(() -> Mono.just(ControlOutcome.absent(id,
+                                "the farm has no machine " + id))));
     }
 }

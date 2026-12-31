@@ -407,6 +407,38 @@ every time it fired, against *"this is the wrong way to ask"*, which names the r
 also republished as itself, because one fault on the stream twice in two shapes is for a browser to
 reconcile and it should not have to.
 
+### A host print holds the machine, and the aggregate is told so
+
+Issue #227. `busyWith()` used to answer from the card, firmware `busy:` and `ONLINE` only, and a
+Marlin rarely says `busy:` while a print streams - so a `G29` or an `M303` was accepted mid-print.
+`JobFeeder` now tells the aggregate, through `PrinterReactor.hostFeed(HostFeed)` onto the machine's
+own thread: `HostFeed.Begin(jobId, fileName)` the moment a feed is recorded (before the feed is
+subscribed, so #222's immediate refusal lands its `End` behind it), and `HostFeed.End(jobId)` from
+the only two places a feed is removed, `stop` and `finished`. That covers completion, an immediate
+refusal, a transport error, abandoned blocks, a dropped link and every stop the queue decides
+(pause, cancel, fail) - each pinned in `JobFeederTest` and each seen to fail with its `End` removed.
+An `End` for another job clears nothing; a new session does not clear it either - the feeder owns
+when a feed is live. `PrinterState.hostFeed` is one more `volatile` reference, because `busyWith()`
+is read off the thread.
+
+**The contract, while a feed is live** (`PrinterStateHostFeedTest` is the specification; every
+refusal is `WRONG_STATE` and its reason names the job and its file):
+
+| refused | why |
+|---|---|
+| `G29`, `M303`, a card write | through `busyWith()` - the one question, asked by all three |
+| `G28` | homing drags the nozzle across the part |
+| `G1`, `G91`, `G90` (jogs, the bed-corner wizard) | a move takes the head out from under the print; `G91`/`G90` are modal and change how every later block is read |
+| `M24` | a card print started now interleaves with the host's |
+
+**Accepted**: `M104`/`M140` (tuning heat mid-print is ordinary), the fan, every read (`M105`,
+`M114`, `M119`, `M27`), the EEPROM commands (not decided by this change). `/terminal`'s `sendRaw`
+is the named exception and is not gated. **The feed's own blocks and its cool-down never cross
+`onCommand`** - they are `PrinterReactor.feed`/`interject` - so this gate cannot stop the print it
+protects. A `PAUSED` job holds no feed, so the aggregate does not know about it:
+`SdUploader.heldBy` is narrowed to `ASSIGNED` and `PAUSED`, the two holds only the queue knows, and
+G29/M303/jogs during a pause are not refused yet - named debt, not decided.
+
 ### Route on the family interface
 
 `case SdCardRs<?> e -> on(e)` covers `SdCardOk`, `SdFileList`, `SdFileOpened`, `SdFileSelected`,
@@ -2259,8 +2291,8 @@ here. `StartPidAutotune.toMarlin()` is **one**
   written into a live `C10` run and neither aborted it - both were *queued* and acknowledged within
   5 ms of the run's own `ok`, 66 s and 81 s later. `/emergency-stop` is the only way out and it
   halts the machine. The host therefore refuses a *second* run while one is in flight, since it
-  would start minutes later unasked, and refuses one on a machine `busyWith()` says is printing,
-  busy or not yet acknowledging.
+  would start minutes later unasked, and refuses one on a machine `busyWith()` says is printing
+  (from its card or, since #227, from this host), busy or not yet acknowledging.
 - **Nothing gates it on a capability**, because there is none: no `Cap:` line in the simulator's
   38-line roster mentions PID under any spelling. Asking and reading the refusal is the only test.
 - **The apply's `M500` is refused with its `M301`.** The pair travels as one list and each element

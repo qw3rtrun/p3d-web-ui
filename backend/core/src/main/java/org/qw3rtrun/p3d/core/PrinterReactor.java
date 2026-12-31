@@ -801,6 +801,15 @@ public class PrinterReactor {
     }
 
     /**
+     * Tells the aggregate a host feed began or ended (#227) - queued on this machine's thread like
+     * {@link #declared}, so a command posted after {@code JobFeeder} has started a feed is ordered
+     * behind the {@link HostFeed.Begin} and is refused by it.
+     */
+    void hostFeed(HostFeed change) {
+        onExecutor(() -> printer.onHostFeed(change));
+    }
+
+    /**
      * The last hotend reading, or empty if nothing has reported yet - not a sentinel.
      *
      * <p>{@code fromCallable} + {@code subscribeOn}, never {@code defer} + {@code publishOn} (#138):

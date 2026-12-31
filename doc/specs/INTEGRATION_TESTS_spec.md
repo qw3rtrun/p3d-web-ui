@@ -832,6 +832,7 @@ builds. Exclusivity is belt over braces today, and this module tests the braces.
 | `withoutSettingsReport()` | 1 | 1 | 1 | **no** | `ok N<n> P15 B3` | yes | `DISABLE_M503` — a gate that has to be *learned* |
 | `withPositionAutoReport()` | 1 | 1 | 1 | yes | `ok N<n> P15 B3` | yes | `Cap:AUTOREPORT_POS:`**`1`** — `M154 S1` instead of an `M114` |
 | `withSdStatusAutoReport()` | 1 | 1 | 1 | yes | `ok N<n> P15 B3` | yes | `Cap:AUTOREPORT_SD_STATUS:`**`1`** — an `M27 S3` as well as the one-shot |
+| `withAutoBedLeveling()` | 1 | 1 | 1 | yes | `ok N<n> P15 B3` | yes | `Cap:Z_PROBE:`**`1`** and `Cap:AUTOLEVEL:`**`1`** — a `G29` decided by state, not capability (#227). UNMEASURED: answers `G29` as MarlinSim does, `Unknown command` |
 | `mute()` | 1 | 1 | 1 | yes | — | **no** | a terminal server with nothing behind it |
 | `deadPort()` | — | — | — | — | — | — | an address with nothing listening |
 

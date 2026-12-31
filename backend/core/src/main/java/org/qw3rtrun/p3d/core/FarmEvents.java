@@ -33,8 +33,13 @@ import java.util.UUID;
  * unreachable. It carries <strong>no warm-up buffer</strong> - {@code onBackpressureBuffer} looked
  * like the obvious choice and leaks: it buffers everything emitted while nobody is subscribed, so a
  * farm that runs for days with no dashboard open hands the first subscriber every temperature report
- * since boot (caught by a test whose snapshot came back a week deep). It is lossy for the same
- * reason the farm must never wait on a browser: a slow dashboard drops events for itself alone.
+ * since boot (caught by a test whose snapshot came back a week deep). {@code directBestEffort}
+ * never actually drops here: its one subscriber per dashboard is {@code CatchUp}'s feed, which asks
+ * for everything. A dashboard that falls behind is instead <em>ended</em> by {@code CatchUp} and
+ * re-seeded when its {@code EventSource} reconnects (#241), and a {@link FarmStreamGap} - a
+ * machine's hand-off to this stream overflowed, so every dashboard missed the same event - ends
+ * every subscriber attached at that moment through {@link #gaps}. The farm never waits on a browser
+ * and no browser is left silently stale.
  *
  * <p><strong>No replay either.</strong> {@link #updates()} instead opens with a snapshot built from
  * {@link PrinterReactorManager#runtimeOf(UUID)} for every known machine (offline if there is no
@@ -54,6 +59,10 @@ public class FarmEvents implements FarmView {
     private final Sinks.Many<EventMessage> farm =
             Sinks.many().multicast().directBestEffort();
 
+    /** Fires once per {@link FarmStreamGap}; every subscriber attached at that moment is ended by it. */
+    private final Sinks.Many<FarmStreamGap> gaps =
+            Sinks.many().multicast().directBestEffort();
+
     private final Outbox<Parked> outbox = new Outbox<>(this::publish);
 
     /**
@@ -68,6 +77,9 @@ public class FarmEvents implements FarmView {
 
         record End() implements Parked {
         }
+
+        record Gap(UUID machineId) implements Parked {
+        }
     }
 
     private boolean closed;
@@ -81,7 +93,9 @@ public class FarmEvents implements FarmView {
                         () -> Flux.defer(() -> Flux.fromIterable(directory.all()))
                                 .concatMap(entry -> currentStateOf(entry.id())),
                         farm.asFlux(), SUBSCRIBER_BACKLOG)
-                .doOnSubscribe(s -> log.info("a farm-wide subscriber attached"));
+                .takeUntilOther(gaps.asFlux())
+                .doOnSubscribe(s -> log.info("a farm-wide subscriber attached"))
+                .doFinally(signal -> log.info("a farm-wide subscriber detached ({})", signal));
     }
 
     /** Forty machines auto-reporting once a second is a few seconds of this; further behind than that, a dashboard has stopped reading. */
@@ -106,6 +120,11 @@ public class FarmEvents implements FarmView {
     private static ConnectionStateChanged offline() {
         return new ConnectionStateChanged(
                 MachineConnectionState.OFFLINE, MachineConnectionState.OFFLINE, 0, null);
+    }
+
+    @EventListener
+    public void onGap(FarmStreamGap gap) {
+        outbox.emit(new Parked.Gap(gap.machineId()));
     }
 
     @EventListener
@@ -164,6 +183,13 @@ public class FarmEvents implements FarmView {
                 if (result.isFailure()) {
                     log.warn("the farm stream did not complete ({})", result);
                 }
+            }
+            case Parked.Gap(UUID machineId) -> {
+                if (closed) {
+                    return;
+                }
+                log.warn("the farm stream missed an event of {}, so every dashboard is ended to resync", machineId);
+                gaps.tryEmitNext(new FarmStreamGap(machineId));
             }
             case Parked.Update(EventMessage message) -> {
                 if (closed) {

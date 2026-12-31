@@ -243,8 +243,8 @@ import java.util.function.Consumer;
  * {@code ok N2 P15 B3} and {@code echo:busy:}. An unclaimed line (an {@code M503} dump, the boot
  * banner) is normal and logged on the transport's own traffic logger. {@link #onEvent} fans one
  * event out three ways, each a non-blocking offer that cannot fail: {@link #toFarm} (droppable - a
- * missed dashboard update is a refresh) and {@link #toRoster} (lossless - a missed fact about the
- * machine is gone for good), both via {@link Handoff} on the shared {@code listeners} thread, so a
+ * drop publishes a {@link FarmStreamGap}, which ends every dashboard so it re-reads a snapshot) and
+ * {@link #toRoster} (lossless - a missed fact about the machine is gone for good), both via {@link Handoff} on the shared {@code listeners} thread, so a
  * WARN about a dropped farm event can also mean a stuck JPA write; then this reactor's own
  * subscribers via {@link #emit}. All three see the decision in the order it was made, because the
  * roster's persisted connection state depends on a single-consumer queue delivering it in order.
@@ -391,7 +391,7 @@ public class PrinterReactor {
         this.listeners = listeners;
         this.retries = retries;
         this.toFarm = Handoff.droppable("the farm stream of " + printer.getId(), FARM_STREAM_BACKLOG,
-                listeners, roster::publishEvent);
+                listeners, roster::publishEvent, () -> roster.publishEvent(new FarmStreamGap(printer.getId())));
         this.toRoster = Handoff.lossless("the roster's facts about " + printer.getId(),
                 listeners, roster::publishEvent);
         this.printer.setEmitter(this::onEvent);
@@ -820,6 +820,24 @@ public class PrinterReactor {
      */
     public int blocksInFlight() {
         return printer.getBlocksInFlight();
+    }
+
+    /**
+     * {@link PrinterState#sessionsStarted()} and {@link PrinterState#abandonments()} - <strong>not</strong>
+     * caller-thread reads like the six above: call them only on this machine's own thread, which is
+     * where an {@link #updates()} element is delivered. {@code JobFeeder}'s watchers do exactly that.
+     */
+    long sessionsStarted() {
+        return printer.sessionsStarted();
+    }
+
+    long abandonments() {
+        return printer.abandonments();
+    }
+
+    /** Whether {@link #stop()} has run: an {@link #updates()} that ends after it is ended for good. */
+    boolean isStopped() {
+        return stopped.get();
     }
 
     /**

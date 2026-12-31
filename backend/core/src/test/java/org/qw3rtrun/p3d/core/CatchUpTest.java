@@ -5,10 +5,9 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Sinks;
 import reactor.test.StepVerifier;
 
-import java.util.ArrayList;
+import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * A snapshot, then the live stream, and nothing that happened in between is lost.
@@ -63,29 +62,42 @@ class CatchUpTest {
         assertEquals(0, live.currentSubscriberCount());
     }
 
-    // nothing is requested past the snapshot, so the buffer fills; the emitter is never refused and
-    // never waits - a printer must not wait on a page. How many survive is Reactor's business; what
-    // is pinned is that some were dropped and the oldest kept.
+    // nothing is requested past the snapshot, so a backlog of 8 overflows on the ninth live message
+    // (8, not 4: Queues.get floors a bound at 8 and rounds it up to a power of two). The subscriber is ended at once - none of the five is delivered, even once demand
+    // returns - so its browser reconnects to a fresh snapshot; and its feed is let go.
     @Test
-    void aSubscriberThatStopsReadingLosesMessagesAndHoldsNothingUp() {
-        var stream = CatchUp.snapshotThenLive("test", () -> Flux.just("a"), live.asFlux(), 4);
-        var received = new ArrayList<String>();
+    void aSubscriberThatFallsBehindIsEndedRatherThanShorted() {
+        var stream = CatchUp.snapshotThenLive("test", () -> Flux.just("a"), live.asFlux(), 8);
 
         StepVerifier.create(stream, 1)
                 .expectNext("a")
                 .then(() -> {
-                    for (int i = 0; i < 100; i++) {
-                        assertEquals(Sinks.EmitResult.OK, live.tryEmitNext("live-" + i));
+                    for (int i = 0; i < 9; i++) {
+                        live.tryEmitNext("live-" + i);
                     }
                 })
                 .thenRequest(Long.MAX_VALUE)
-                .then(live::tryEmitComplete)
-                .recordWith(() -> received)
-                .thenConsumeWhile(message -> true)
-                .verifyComplete();
+                .expectComplete()
+                .verify(Duration.ofSeconds(5));
 
-        assertTrue(received.size() >= 4 && received.size() < 100,
-                "the backlog should have been bounded: " + received.size() + " delivered");
-        assertEquals("live-0", received.get(0));
+        assertEquals(0, live.currentSubscriberCount());
+    }
+
+    @Test
+    void aSubscriberThatKeepsUpIsNeverEnded() {
+        var stream = CatchUp.snapshotThenLive("test", Flux::<String>empty, live.asFlux(), 4);
+
+        StepVerifier.create(stream)
+                .then(() -> {
+                    for (int i = 0; i < 20; i++) {
+                        assertEquals(Sinks.EmitResult.OK, live.tryEmitNext("live-" + i));
+                    }
+                })
+                .expectNextCount(20)
+                .expectNoEvent(Duration.ofMillis(50))
+                .thenCancel()
+                .verify(Duration.ofSeconds(5));
+
+        assertEquals(0, live.currentSubscriberCount());
     }
 }

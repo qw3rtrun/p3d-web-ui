@@ -12,6 +12,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.IntStream;
@@ -209,6 +210,7 @@ class HandoffTest {
             seen.add(item);
             whatWasParked.countDown();
             andOneMore.countDown();
+        }, () -> {
         });
 
         handoff.emit(1);
@@ -227,6 +229,89 @@ class HandoffTest {
         assertTrue(andOneMore.await(PATIENCE_SECONDS, TimeUnit.SECONDS), "the hand-off stopped working after an overflow");
         assertEquals(List.of(1, 2, 3, 4, 5, 11), seen);
         assertEquals(5, handoff.dropped(), "nothing was dropped after there was room again");
+    }
+
+    /**
+     * A run of drops is told to the consumer once, on the drain thread - never the offering one,
+     * which is a printer's reply thread - and only after everything parked before the drop has been
+     * published, so the gap lands behind what did make it. Item 1 is held, 2-5 park, 6-10 drop.
+     */
+    @Test
+    void aDropIsReportedOnceOnTheDrainThreadAfterWhatWasParkedBeforeIt() throws InterruptedException {
+        CountDownLatch holding = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch gapped = new CountDownLatch(1);
+        CountDownLatch eleven = new CountDownLatch(1);
+        AtomicInteger gaps = new AtomicInteger();
+        AtomicReference<String> gapThread = new AtomicReference<>();
+
+        Handoff<Integer> handoff = Handoff.droppable("the gapped queue", 4, worker, item -> {
+            if (item == 1) {
+                holding.countDown();
+                awaitQuietly(release);
+            }
+            seen.add(item);
+            if (item == 11) {
+                eleven.countDown();
+            }
+        }, () -> {
+            gaps.incrementAndGet();
+            gapThread.set(Thread.currentThread().getName());
+            seen.add(-1);
+            gapped.countDown();
+        });
+
+        handoff.emit(1);
+        assertTrue(holding.await(PATIENCE_SECONDS, TimeUnit.SECONDS), "the consumer never started");
+        for (int item = 2; item <= 10; item++) {
+            handoff.emit(item);
+        }
+        assertEquals(0, gaps.get(), "the gap is the drain's to report, not the offering thread's");
+
+        release.countDown();
+        assertTrue(gapped.await(PATIENCE_SECONDS, TimeUnit.SECONDS), "the drop was never reported");
+        handoff.emit(11);
+        assertTrue(eleven.await(PATIENCE_SECONDS, TimeUnit.SECONDS), "the hand-off stopped after a gap");
+
+        assertEquals(List.of(1, 2, 3, 4, 5, -1, 11), seen);
+        assertEquals(1, gaps.get(), "five drops in one run are one gap");
+        assertTrue(gapThread.get().startsWith("handoff-test"), "reported on " + gapThread.get());
+        assertEquals(5, handoff.dropped());
+    }
+
+    /** A gap callback that throws costs a WARN, like a throwing consumer, and the drain carries on. */
+    @Test
+    void aThrowingGapCostsNothingButAWarning() throws InterruptedException {
+        CountDownLatch holding = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch two = new CountDownLatch(1);
+        CountDownLatch four = new CountDownLatch(1);
+
+        Handoff<Integer> handoff = Handoff.droppable("the throwing gap", 1, worker, item -> {
+            if (item == 1) {
+                holding.countDown();
+                awaitQuietly(release);
+            }
+            seen.add(item);
+            if (item == 2) {
+                two.countDown();
+            }
+            if (item == 4) {
+                four.countDown();
+            }
+        }, () -> {
+            throw new IllegalStateException("a listener blew up");
+        });
+
+        handoff.emit(1);
+        assertTrue(holding.await(PATIENCE_SECONDS, TimeUnit.SECONDS), "the consumer never started");
+        handoff.emit(2);
+        handoff.emit(3);
+        release.countDown();
+        assertTrue(two.await(PATIENCE_SECONDS, TimeUnit.SECONDS), "the consumer never caught up");
+        handoff.emit(4);
+        assertTrue(four.await(PATIENCE_SECONDS, TimeUnit.SECONDS), "a throwing gap wedged the drain");
+        assertEquals(List.of(1, 2, 4), seen);
     }
 
     // thousands of items held on the first one - a backlog no bounded queue would survive. Breaks

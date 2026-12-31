@@ -39,8 +39,10 @@ import java.util.function.Consumer;
  * facts the roster persists (a firmware report, a capability, a connection transition) - each one a
  * state <em>change</em>, rare enough that an unbounded queue cannot realistically grow, and a lost
  * one is a column wrong for good. {@link #droppable} is for the farm's live stream at a message or
- * two a second per machine, where a missed one is just a refresh: bounded, and a full queue costs
- * only the overflowing item.
+ * two a second per machine: bounded, a full queue costs the overflowing item, and the consumer is
+ * <em>told</em> (#241) - its {@code gap} runs once per run of drops, on the drain thread (never the
+ * offering one), after everything parked before the drop has been published. {@code PrinterReactor}
+ * turns that into a {@link FarmStreamGap}, which ends every dashboard so each re-reads a snapshot.
  *
  * @param <T> what is parked - whatever the consumer was built to publish
  * @see Outbox
@@ -64,26 +66,43 @@ final class Handoff<T> {
 
     private final AtomicLong dropped = new AtomicLong();
 
+    /** Items ever parked, counted after the offer succeeds; a drop marks the gap behind this many. */
+    private final AtomicLong parkedSoFar = new AtomicLong();
+
+    /** {@link #NO_GAP}, or how many items must be published before {@link #gap} runs. */
+    private final AtomicLong gapAfter = new AtomicLong(NO_GAP);
+
+    private static final long NO_GAP = -1;
+
+    /** Items published so far - touched by the one draining thread only. */
+    private long published;
+
     private volatile boolean closed;
 
-    private Handoff(String what, Queue<T> parked, Scheduler on, Consumer<T> publish) {
+    private final Runnable gap;
+
+    private Handoff(String what, Queue<T> parked, Scheduler on, Consumer<T> publish, Runnable gap) {
         this.what = what;
         this.parked = parked;
         this.on = on;
         this.publish = publish;
+        this.gap = gap;
     }
 
     static <T> Handoff<T> lossless(String what, Scheduler on, Consumer<T> publish) {
-        return new Handoff<>(what, new ConcurrentLinkedQueue<>(), on, publish);
+        return new Handoff<>(what, new ConcurrentLinkedQueue<>(), on, publish, () -> {
+        });
     }
 
     /**
      * @param capacity how many items may wait; beyond it an item is dropped and counted. Uses
      *                 {@code offer}, never {@code put} - blocking the offering thread until there is
      *                 room would reinstate the exact stall this class removes.
+     * @param gap      run on the drain thread once per run of drops; see the class block
      */
-    static <T> Handoff<T> droppable(String what, int capacity, Scheduler on, Consumer<T> publish) {
-        return new Handoff<>(what, new ArrayBlockingQueue<>(capacity), on, publish);
+    static <T> Handoff<T> droppable(String what, int capacity, Scheduler on, Consumer<T> publish,
+                                    Runnable gap) {
+        return new Handoff<>(what, new ArrayBlockingQueue<>(capacity), on, publish, gap);
     }
 
     /** Safe from any thread; never blocks, spins or throws - those three are the contract, since this runs on a printer's reply thread. */
@@ -102,6 +121,7 @@ final class Handoff<T> {
             drop(item);
             return;
         }
+        parkedSoFar.incrementAndGet();
         if (wip.getAndIncrement() == 0) {
             schedule();
         }
@@ -155,10 +175,27 @@ final class Handoff<T> {
                 } catch (Throwable failure) {
                     log.warn("{} could not publish {}", what, item, failure);
                 }
+                published++;
+                reportGapIfDue();
             }
+            // a drop of the very last item can be marked after that item was published; the drop
+            // schedules a pass of its own, and this is where it is heard.
+            reportGapIfDue();
             missed = wip.addAndGet(-missed);
             if (missed == 0) {
                 return;
+            }
+        }
+    }
+
+    /** Runs {@link #gap} once everything parked before the drop is published; a throwing one costs a WARN. */
+    private void reportGapIfDue() {
+        long due = gapAfter.get();
+        if (due != NO_GAP && published >= due && gapAfter.compareAndSet(due, NO_GAP)) {
+            try {
+                gap.run();
+            } catch (Throwable failure) {
+                log.warn("{} could not report a gap", what, failure);
             }
         }
     }
@@ -169,6 +206,9 @@ final class Handoff<T> {
      * it is arriving. {@link #dropped()} is the exact count for anyone asking.
      */
     private void drop(T item) {
+        if (gapAfter.compareAndSet(NO_GAP, parkedSoFar.get()) && wip.getAndIncrement() == 0) {
+            schedule();
+        }
         long total = dropped.incrementAndGet();
         if (total == 1 || total % DROPS_PER_WARNING == 0) {
             log.warn("{} is full - {} dropped, {} in total so far", what, item, total);

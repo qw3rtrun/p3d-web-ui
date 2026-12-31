@@ -13,7 +13,6 @@ import org.qw3rtrun.p3d.api.jobs.JobState;
 import org.qw3rtrun.p3d.api.jobs.JobStateChanged;
 import org.qw3rtrun.p3d.api.msg.BlocksAbandoned;
 import org.qw3rtrun.p3d.api.msg.ConnectionStateChanged;
-import org.qw3rtrun.p3d.api.msg.EventMessage;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -22,6 +21,7 @@ import org.springframework.transaction.event.TransactionalEventListener;
 import reactor.core.Disposable;
 import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
 import java.nio.ByteBuffer;
@@ -32,6 +32,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.ToLongFunction;
 
 /**
  * Feeds a running job's file to the machine it is assigned to - plan item C3. Driven by events in
@@ -55,6 +57,18 @@ import java.util.concurrent.atomic.AtomicReference;
  * Since #85 {@link PrinterReactor#updates()} opens with a snapshot rather than a replay, so a new
  * feed's {@link #watchTheLink} can no longer be handed a previous feed's stale
  * {@link BlocksAbandoned} as if it had just happened.
+ *
+ * <p><strong>A watcher outlives its stream being ended under it (#241).</strong> {@link CatchUp}
+ * completes a subscriber 256+256 behind, its backlog discarded - reachable only if the machine's
+ * thread is held that long. A watcher resubscribes while its feed is live and the reactor is not
+ * stopped, at most {@link #MAX_GAPS} times, then fails the job rather than going unwatched; a
+ * disposed one never does. The new snapshot shows a link that is still down, but not one that
+ * dropped and came back in the gap (it reads {@code IDLE}), and never an abandonment - so each
+ * resubscription's first element, delivered on the machine's thread once the new subscription is
+ * already listening, compares {@link PrinterReactor#sessionsStarted()} /
+ * {@link PrinterReactor#abandonments()} with their values when the watch opened. The aggregate
+ * counts before it emits, so an event lost in the gap is always counted by then; one both counted
+ * and delivered fails the job once, since only the first {@link #stop} gets a reading.
  *
  * <h3>The machine's aggregate is told a feed is live (#227)</h3>
  * {@link HostFeed.Begin} goes to the reactor the moment a feed is recorded and {@link HostFeed.End}
@@ -121,6 +135,11 @@ public class JobFeeder {
 
     private final Map<UUID, Feed> feeding = new ConcurrentHashMap<>();
 
+    /** Resubscriptions one watcher may make in one feed before the job is failed instead (#241). */
+    static final int MAX_GAPS = 16;
+
+    private static final long UNSEEN = Long.MIN_VALUE;
+
     /**
      * One job's feed in flight.
      *
@@ -141,47 +160,81 @@ public class JobFeeder {
         }
     }
 
-    private Disposable watchTheLink(JobStateChanged event, PrinterReactor reactor,
-                                    AtomicBoolean cancelled) {
-        return reactor.updates()
-                .map(EventMessage::event)
-                .filter(ConnectionStateChanged.class::isInstance)
-                .cast(ConnectionStateChanged.class)
-                .filter(change -> !change.to().isLinked())
+    private Disposable watchTheLink(JobStateChanged event, PrinterReactor reactor) {
+        return watch(event, reactor, "the link", PrinterReactor::sessionsStarted,
+                message -> message instanceof ConnectionStateChanged lost && !lost.to().isLinked()
+                        ? "the connection to the machine went away while it was printing (" + lost.to()
+                        + (lost.reason() == null ? "" : ": " + lost.reason()) + ")"
+                        : null,
+                "the connection to the machine went away and came back while this host had fallen"
+                        + " behind its events, and a reconnected machine has lost the state the print"
+                        + " needs");
+    }
+
+    private Disposable watchForAbandonedBlocks(JobStateChanged event, PrinterReactor reactor) {
+        return watch(event, reactor, "abandoned blocks", PrinterReactor::abandonments,
+                message -> message instanceof BlocksAbandoned abandoned
+                        ? abandoned.blocks() + " block(s) this host had already framed were abandoned"
+                        + " and never reached the machine: the printer asked to resend line "
+                        + abandoned.lineNumber() + ", which is not a block the send window still held,"
+                        + " so the session had to be renumbered. " + UNREPLAYABLE
+                        : null,
+                "blocks this host had already framed were abandoned while it had fallen behind the"
+                        + " machine's events. " + UNREPLAYABLE);
+    }
+
+    private static final String UNREPLAYABLE = "What was skipped cannot be replayed from the"
+            + " checkpoint, because the checkpoint records what was sent and not what was accepted";
+
+    /**
+     * One watcher: the first message {@code verdict} names a reason for fails the job. Resubscribes
+     * when {@code updates()} completes under it - {@link CatchUp} ends a subscriber that falls its
+     * backlog behind (#241) - and on each resubscription's first message, which is the snapshot and
+     * is delivered on the machine's own thread after the new subscription is already listening,
+     * compares {@code witness} with the value the first subscription opened at: a change means what
+     * this watcher looks for happened in the gap, where its event was lost. See the class javadoc.
+     */
+    private Disposable watch(JobStateChanged event, PrinterReactor reactor, String what,
+                             ToLongFunction<PrinterReactor> witness, Function<Object, String> verdict,
+                             String hiddenInAGap) {
+        var opened = new AtomicLong(UNSEEN);
+        return Flux.defer(() -> {
+                    var first = new AtomicBoolean(true);
+                    return reactor.updates().<String>handle((message, sink) -> {
+                        if (first.getAndSet(false)) {
+                            long now = witness.applyAsLong(reactor);
+                            if (!opened.compareAndSet(UNSEEN, now) && now != opened.get()) {
+                                sink.next(hiddenInAGap);
+                                return;
+                            }
+                        }
+                        var reason = verdict.apply(message.event());
+                        if (reason != null) {
+                            sink.next(reason);
+                        }
+                    });
+                })
+                .repeat(MAX_GAPS, () -> stillWatched(event.jobId(), reactor, what))
                 .next()
-                .subscribe(lost -> {
-                    if (!feeding.containsKey(event.jobId())) {
-                        return;
-                    }
+                .switchIfEmpty(Mono.defer(() -> stillWatched(event.jobId(), reactor, what)
+                        ? Mono.just("this host fell behind the machine's events " + MAX_GAPS
+                        + " times during the print and can no longer vouch for " + what)
+                        : Mono.empty()))
+                .subscribe(reason -> {
                     var reading = stop(event.jobId(), JobState.FAILED);
-                    cancelled.set(true);
-                    fail(event, reading, "the connection to the machine went away while it was"
-                            + " printing (" + lost.to()
-                            + (lost.reason() == null ? "" : ": " + lost.reason()) + ")");
+                    if (reading != null) {
+                        fail(event, reading, reason);
+                    }
                 });
     }
 
-    private Disposable watchForAbandonedBlocks(JobStateChanged event, PrinterReactor reactor,
-                                               AtomicBoolean cancelled) {
-        return reactor.updates()
-                .map(EventMessage::event)
-                .filter(BlocksAbandoned.class::isInstance)
-                .cast(BlocksAbandoned.class)
-                .next()
-                .subscribe(abandoned -> {
-                    if (!feeding.containsKey(event.jobId())) {
-                        return;
-                    }
-                    var reading = stop(event.jobId(), JobState.FAILED);
-                    cancelled.set(true);
-                    fail(event, reading, abandoned.blocks() + " block(s) this host had already"
-                            + " framed were abandoned and never reached the machine: the printer"
-                            + " asked to resend line " + abandoned.lineNumber() + ", which is not a"
-                            + " block the send window still held, so the session had to be"
-                            + " renumbered. What was skipped cannot be replayed from the"
-                            + " checkpoint, because the checkpoint records what was sent and not"
-                            + " what was accepted");
-                });
+    /** Whether a watcher whose stream just ended should listen again: its feed is live and the machine is not gone. */
+    private boolean stillWatched(UUID jobId, PrinterReactor reactor, String what) {
+        if (!feeding.containsKey(jobId) || reactor.isStopped()) {
+            return false;
+        }
+        log.warn("job {}: the watch for {} fell behind the machine's events; listening again", jobId, what);
+        return true;
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
@@ -268,8 +321,8 @@ public class JobFeeder {
                 },
                 error -> finished(event, sent.get(), cancelled.get(), error),
                 () -> finished(event, sent.get(), cancelled.get(), null)));
-        watchingTheLink.update(watchTheLink(event, reactor, cancelled));
-        watchingForAbandonment.update(watchForAbandonedBlocks(event, reactor, cancelled));
+        watchingTheLink.update(watchTheLink(event, reactor));
+        watchingForAbandonment.update(watchForAbandonedBlocks(event, reactor));
     }
 
     /**

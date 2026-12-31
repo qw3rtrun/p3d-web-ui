@@ -39,7 +39,7 @@ interface Row {
     bed: number | null
     // The last `M27` that said something is printing from the card, or null for the other answer -
     // a percentage beside the badge, not a second progress UI (#147). The farm stream's opening
-    // snapshot carries connection and temperature only, so a row reads null until the next `M27`.
+    // snapshot carries the last one if the machine has one; otherwise a row reads null until an `M27`.
     printing: { position: number; size: number } | null
 }
 
@@ -102,14 +102,14 @@ function rowFor(uuid: string): Row {
     return created
 }
 
-function adopt(machine: Descriptor) {
+function adopt(machine: Descriptor, withState = true) {
     const row = rowFor(machine.uuid)
     row.name = machine.name
     row.host = machine.connection.host
     row.port = machine.connection.port
     // The roster's `state` is its own record of the last transition core announced. The stream is
     // more current, so it only fills in a row the stream has not spoken about yet.
-    if (row.state === 'OFFLINE' && machine.state) {
+    if (withState && row.state === 'OFFLINE' && machine.state) {
         row.state = machine.state
     }
 }
@@ -166,9 +166,17 @@ function onMessage(message: EventMessage) {
     }
 }
 
-async function refresh() {
+async function refresh(reconnected = false) {
     try {
-        (await farm.all()).forEach(adopt)
+        const roster = await farm.all()
+        if (reconnected) {
+            const known = new Set(roster.map(machine => machine.uuid))
+            Object.keys(rows.value).filter(uuid => !known.has(uuid)).forEach(uuid => delete rows.value[uuid])
+            // The new connection's snapshot speaks for every machine's state; the roster may lag it.
+            roster.forEach(machine => adopt(machine, false))
+        } else {
+            roster.forEach(machine => adopt(machine))
+        }
         failure.value = null
     } catch (error) {
         if (error instanceof RequestFailed && error.status !== 401) {
@@ -215,7 +223,8 @@ let subscription: Subscription | null = null
 onMounted(async () => {
     // Subscribe before listing: the other order leaves a gap where an event is lost, and the row
     // stays stale until that printer next speaks - which for an idle machine could be never.
-    subscription = watchFarm(onMessage)
+    // A reconnect re-lists: its snapshot cannot carry a MachineLeftFarm missed while disconnected.
+    subscription = watchFarm(onMessage, () => void refresh(true))
     await refresh()
     loading.value = false
 })

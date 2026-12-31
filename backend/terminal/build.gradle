@@ -450,3 +450,19 @@ tasks.register('probeStrictGCode', JavaExec) {
             (findProperty('probeBattery') ?: '').toString(),
     ]
 }
+
+/**
+ * Issue #236: what a cancelled print's cool-down leaves the extruder's E mode in, the old sequence
+ * against the new one. Hand-run only, like the probes above. It extrudes and retracts a few
+ * millimetres with cold extrusion allowed (M302 P1) and sets every heater to 0.
+ */
+tasks.register('probeCoolDown', JavaExec) {
+    group = 'verification'
+    description = 'Measure the E mode a cool-down leaves behind (default localhost:8099).'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'org.qw3rtrun.p3d.terminal.CoolDownProbe'
+    args = [
+            (findProperty('probeHost') ?: 'localhost').toString(),
+            (findProperty('probePort') ?: '8099').toString(),
+    ]
+}

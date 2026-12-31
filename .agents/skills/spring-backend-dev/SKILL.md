@@ -367,7 +367,7 @@ not in the window at all*), which writes `M112` unframed, past the send window, 
 actually reaches the wire once a printer has stopped acknowledging - a `Priority.EMERGENCY` item
 queued the way `interject` queues one is never even pulled in that state, measured
 (`HostTerminalEmergencyTest.anEmergencyQueuedAsAGCodeSourceNeverReachesAShutWindow`). *And* it still
-queues the raw line at `Priority.EMERGENCY` through `commandQueue`, unchanged - that is the only
+queues the raw line at `Priority.EMERGENCY` through the session's queue, unchanged - that is the only
 thing that preempts and fails a flowing exclusive SD transfer's `Mono` with `Preempted`
 (`PublisherQueueExclusivityTest.anEmergencyPreemptsAnUploadAndAbortsIt`), which the unframed write
 does not touch. **That abort is the contract an uploading caller depends on**: the exclusive source
@@ -1066,16 +1066,40 @@ Issues #54 and #80. Three properties, three mechanisms, and they are separate on
   `SdCardControl`, `EEPROMSettingsControl`, `EndstopsControl` and `PidAutotuneControl` - one
   reference assignment each way, no
   read-modify-write anywhere, so `volatile` is the whole edge and a lock would buy nothing.
-  **And two fields have no edge at all**: `PrinterReactor.terminal` and `commandQueue` are written
-  on the executor but read by `feed`, `uploadToCard` and `interject` from whatever thread is feeding
-  a job, so a reader can see a link that has just gone. That is the staleness `linked()`'s own
-  javadoc already declines to cover, it is recorded in the known-debt list, and it is not something
-  a `volatile` would actually close - the answer can be stale either way.
+  **A session's terminal and queue are one immutable `PrinterReactor.Session` behind one
+  `volatile` reference** (#234). Written on the executor by `onConnected` and `disconnect()`, read
+  by `feed`, `uploadToCard`, `binaryTransfer`, `interject`, `sendRaw` and `emergencyStop` from
+  whatever thread asks. One reference rather than two `volatile` fields, so no reader can pair one
+  session's terminal with another's queue, and the aggregate's `GSender` is bound to the session it
+  went online in. The read can still be stale - a link that has just gone - and that is closed by
+  a contract rather than an edge; see the next bullet.
   A visibility race cannot be made to fail deterministically, so do not try: state the ordering
   instead, or - better, and what #80 did - remove the sharing. Confinement is assertable:
   `PrinterReactorThreadingTest.aCommandArrivingOnAForeignThreadIsAppliedOnTheAggregatesThread`
   records the thread the aggregate was actually touched from and compares it to
   `p3d-printer-<uuid>`, which is exactly why that name carries the whole UUID.
+- **IMPORTANT - a block handed to a session that has ended is refused, never carried into the next
+  one, and never reported as taken** (#234). `PrinterReactor.offer` is the one path into a queue
+  for `feed`/`uploadToCard`/`interject`/`sendRaw`, and it answers `PrinterReactor.SessionEnded` (an
+  `IllegalStateException`) when there is no session *or* when the queue completed the source
+  without the source itself having completed - which is only ever a `PublisherQueue` that had
+  already terminated, since a terminated queue answers `addPublisher` with `Mono.empty()`. That was
+  the silent loss: between a dropped link and the redial's `onConnected` - the whole backoff - the
+  dead session's queue stayed in place, reactor-netty's cancel had terminated it, and a job fed in
+  that window **completed with nothing sent and `JobFeeder` reported it `COMPLETED`**. Refuse rather
+  than carry because a reconnected machine has lost the state the next block assumes (the reason
+  `JobFeeder.watchTheLink` fails a job on a drop and resume-after-disconnect is not implemented),
+  and a cool-down or a typed line meant for the old session is stale in the new one. So: `feed`
+  fails the job through `JobFeeder.finished`, `interject` now returns `Mono<Void>` and
+  `JobFeeder.coolDown` logs the refusal at WARN, and `sendRaw` answers `false` (a 409 from
+  `PrinterControlService`) because the refusal arrives synchronously inside its `subscribe`.
+  `PrinterReactorSessionTest` is the specification; its fake outbound cancels on close the way
+  reactor-netty does, which is what terminates the queue - `PrinterReactorRetryTest`'s fake keeps
+  draining a closed link and could not show this. **One gap stays in `:backend:terminal`**:
+  `PublisherQueue.add` checks `terminated` and then adds, so a source added in the instant
+  `terminate` runs can be orphaned with its `Mono` never signalled - a hang, not a false success, and
+  `JobFeeder.watchTheLink` still fails a feed caught by it. That is `reactive-transport-dev`'s to
+  close (an `add` after termination should answer an error, not `Mono.empty()`).
 - **An ordering a caller depends on can come from FIFO rather than from blocking, and that is what
   makes the hop free.** `PrinterReactorManager.onSpecDeclared` runs inside the roster's transaction
   and plan item B4 promises the edit has taken effect by the time the `PUT` answers. It now *queues*
@@ -3086,13 +3110,13 @@ the source, not suspected.
   and that test did not change; and it said fixing `handleConnectCmd` means "a POST would stop
   being able to report a refusal synchronously" - but `publishOn(executor)` completes the `Mono`
   *after* the aggregate has applied the command, so nothing was given up. **Both objections were to
-  blocking, and neither hop blocks.** What genuinely remains is two fields with no edge at all:
-  `PrinterReactor.terminal` and `commandQueue` are written on the executor and read by `feed`,
-  `uploadToCard` and `interject` from whatever thread is feeding a job. Those three are correctly
-  *not* on the aggregate's thread - a 96,000-block feed handing a publisher to a queue has no
-  business queueing behind replies - so the fix is not confinement, and it is not `volatile` either:
-  the answer to "is there a link" can be stale by the time the first block is written whatever the
-  edge, which `linked()`'s javadoc already says. Closing it means asking the lifecycle rather than
-  the field, which is a design question and not a keyword.
+  blocking, and neither hop blocks.** What remained was two fields with no edge at all,
+  `PrinterReactor.terminal` and `commandQueue`, read off the executor by `feed`, `uploadToCard` and
+  `interject` - correctly not confined, since a 96,000-block feed handing a publisher to a queue has
+  no business queueing behind replies. **Closed by #234**, and the estimate here was half right:
+  `volatile` alone would not have closed it, because the answer can be stale whatever the edge. What
+  closed it was one `volatile` `Session` record for the pairing plus a *contract* for the staleness -
+  a block a dead session cannot take is refused with `SessionEnded` - not asking the lifecycle,
+  which is just as stale. See *One aggregate, one thread*.
 - **There is no written spec for this layer.** This skill is the only authority, so a behaviour that
   callers come to depend on gets written down here, in the change that establishes it.

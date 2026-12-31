@@ -400,8 +400,9 @@ class JobFeederTest {
             }
 
             @Override
-            public void interject(List<String> blocks) {
+            public Mono<Void> interject(List<String> blocks) {
                 interjected.add(blocks);
+                return Mono.empty();
             }
         };
         var coolingManager = new PrinterReactorManager(new PrinterDirectory(), uuid -> printer, event -> {

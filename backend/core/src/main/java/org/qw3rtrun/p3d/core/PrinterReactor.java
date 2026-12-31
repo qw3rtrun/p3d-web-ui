@@ -41,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * One printer's running conversation: connection, command queue and reply stream, each handled on
@@ -85,12 +86,16 @@ import java.util.concurrent.atomic.AtomicInteger;
  * callback to hand it to; {@link #connection()} and {@link #state()} hand back a {@code Mono} nobody
  * can get a value out of without going through {@code executor} regardless, and are asked once per
  * page load and once per five-second scheduling sweep.
- * <strong>And {@code terminal} and {@code commandQueue} have no edge
- * at all</strong>: their writes are confined to {@code executor}, but {@link #feed},
- * {@link #uploadToCard}, {@link #binaryTransfer} and {@link #interject} read them from whatever
- * thread is feeding a job or an upload, so
- * a reader can see a link that has just gone (or miss one that has just come up) - the same staleness
- * {@link #linked()} already says it does not cover, and not something this class can close alone.
+ * <strong>The session's terminal and queue are one immutable {@link Session} behind one
+ * {@code volatile} reference (#234)</strong>: written on {@code executor} by {@code onConnected} and
+ * {@code disconnect()}, read by {@link #feed}, {@link #uploadToCard}, {@link #binaryTransfer},
+ * {@link #interject}, {@link #sendRaw} and {@link #emergencyStop} from whatever thread is feeding a
+ * job, an upload or a request. One reference rather than two {@code volatile} fields so a reader
+ * can never pair one session's terminal with another's queue. It can still be stale - a link that
+ * has just gone - which is what {@link #offer} is for: a block handed to a session that has ended
+ * is <strong>refused</strong> with {@link SessionEnded}, never carried into the next session (a
+ * reconnected machine has lost the state a print's next block assumes, which is why
+ * {@code JobFeeder} fails a job on a dropped link rather than resuming it).
  *
  * <p>{@code streamEnded} is a plain field because {@link Outbox} calls its consumer from one thread
  * at a time, which supplies the happens-before it needs. {@code stopped}, {@code liveSubscribers}
@@ -263,8 +268,6 @@ public class PrinterReactor {
     private final PrinterState printer;
     private final ConnectionPolicy policy;
 
-    private HostTerminal terminal;
-
     private final Scheduler executor;
 
     private final Scheduler listeners;
@@ -320,7 +323,27 @@ public class PrinterReactor {
 
     private final Handoff<Object> toRoster;
 
-    private PublisherQueue<String, Priority> commandQueue = new PublisherQueue<>();
+    /**
+     * One connection's terminal and the queue feeding it, published together. Null when there is no
+     * session. See the class javadoc for the edge; the record is immutable so a reader that took it
+     * once holds a consistent pair for the rest of its call.
+     */
+    private record Session(HostTerminal terminal, PublisherQueue<String, Priority> queue) {
+    }
+
+    private volatile Session session;
+
+    /**
+     * What a block handed to a session that has already ended fails with (#234). A terminated
+     * {@code PublisherQueue} answers {@code addPublisher} with {@code Mono.empty()}, so between a
+     * dropped link and the redial's {@code onConnected} - the whole backoff - a feed used to
+     * complete having sent nothing and its job was reported {@code COMPLETED}.
+     */
+    public static final class SessionEnded extends IllegalStateException {
+        SessionEnded(String message) {
+            super(message);
+        }
+    }
 
     // the completion of the most recent block the aggregate handed to the queue, or null.
     // PublisherQueue.addPublisher's Mono "completes when the source is exhausted", i.e. when the
@@ -335,7 +358,7 @@ public class PrinterReactor {
     //
     // Plain, and confined to executor: enqueue() is reached only from the aggregate's GSender and
     // the aggregate is only ever touched on this machine's own thread (#80).
-    // feed/uploadToCard/interject/sendRaw use commandQueue directly and never pass through here.
+    // feed/uploadToCard/interject/sendRaw go through offer() and never pass through here.
     private Mono<Void> lastEnqueued;
 
     public PrinterReactor(TerminalManager manager, PrinterState printer) {
@@ -552,9 +575,10 @@ public class PrinterReactor {
      */
     private void disconnect() {
         log.info("disconnecting from {}", printer.getId());
-        if (terminal != null) {
-            terminal.stop();
-            terminal = null;
+        var ending = session;
+        if (ending != null) {
+            ending.terminal().stop();
+            session = null;
         }
         if (attempts != null) {
             attempts.dispose();
@@ -574,7 +598,7 @@ public class PrinterReactor {
             return;
         }
         log.info("stop()");
-        // queued, not called: disconnect() writes attempts and terminal, which only this machine's
+        // queued, not called: disconnect() writes attempts and session, which only this machine's
         // thread may touch. Submitted before the StreamEnd below, so the FIFO executor runs it
         // ahead of the disposal that marker eventually schedules.
         onExecutor(this::disconnect);
@@ -625,57 +649,72 @@ public class PrinterReactor {
     }
 
     private Mono<Void> onConnected(HostTerminal terminal) {
-        if (this.terminal != null) {
+        var previous = session;
+        if (previous != null) {
             // a redial: the dead one still holds a reply subscriber and a send window.
-            this.terminal.stop();
+            previous.terminal().stop();
         }
-        commandQueue = new PublisherQueue<>();
-        this.terminal = terminal;
+        var current = new Session(terminal, new PublisherQueue<>());
+        session = current;
         // before the zip is composed, so the console sees this session's opening handshake: the
         // observer is a field read inside HostTerminal's own drain loop, not a subscription.
         terminal.observeTraffic(this::onTraffic);
-        Mono<Void> events = gEvent();
-        printer.onOnline(new GSender(this::enqueue));
+        Mono<Void> events = gEvent(current);
+        // typed, not an implicit lambda: GSender also has a Kotlin (String)->Unit constructor. Bound
+        // to this session, so the aggregate's blocks can only ever go to the session it went online in.
+        Consumer<String> out = gcode -> enqueue(current, gcode);
+        printer.onOnline(new GSender(out));
         // defer: Mono.zip happens to subscribe index 0 first, keeping the socket read behind it.
-        return Mono.zip(events, Mono.defer(this::gCode))
+        return Mono.zip(events, Mono.defer(() -> gCode(current)))
                 .then();
     }
 
-    // a method reference, not a lambda: GSender also has a Kotlin (String)->Unit constructor, and
-    // an implicitly-typed lambda is ambiguous between the two.
-    private void enqueue(String gcode) {
-        lastEnqueued = commandQueue.addPublisher(Priority.REGULAR, Mono.just(gcode));
+    private void enqueue(Session into, String gcode) {
+        lastEnqueued = into.queue().addPublisher(Priority.REGULAR, Mono.just(gcode));
     }
 
-    private Mono<Void> gEvent() {
+    private Mono<Void> gEvent(Session of) {
         log.info("gEvent()");
-        return terminal.messageFlux()
+        return of.terminal().messageFlux()
                 .publishOn(executor)
                 .doOnNext(printer::onEvent)
                 .then();
     }
 
-    private Mono<Void> gCode() {
+    private Mono<Void> gCode(Session of) {
         log.info("receiving()");
-        return terminal.start(Flux.from(commandQueue));
+        return of.terminal().start(Flux.from(of.queue()));
+    }
+
+    /**
+     * Hands {@code blocks} to the current session's queue and answers with its completion - or with
+     * {@link SessionEnded} when there is no session, or when the session's queue completed the
+     * source <em>without the source having completed</em>, which is only ever a queue that had
+     * already terminated. Never carried forward: the blocks are this session's or nobody's.
+     */
+    private Mono<Void> offer(Priority priority, Publisher<String> blocks, boolean exclusive, String what) {
+        var s = session;
+        if (s == null) {
+            return Mono.error(new SessionEnded("printer " + printer.getId() + " is not connected, so "
+                    + what + " was not sent"));
+        }
+        var ran = new AtomicBoolean();
+        var source = Flux.from(blocks).doOnComplete(() -> ran.set(true));
+        var taken = exclusive
+                ? s.queue().addExclusivePublisher(priority, source)
+                : s.queue().addPublisher(priority, source);
+        return taken.then(Mono.defer(() -> ran.get()
+                ? Mono.<Void>empty()
+                : Mono.error(new SessionEnded("printer " + printer.getId() + "'s session ended before "
+                        + what + " could be sent; it is not carried into the next session"))));
     }
 
     public Mono<Void> feed(Publisher<String> blocks) {
-        var queue = commandQueue;
-        if (queue == null || terminal == null) {
-            return Mono.error(new IllegalStateException(
-                    "printer " + printer.getId() + " is not connected, so nothing can be fed to it"));
-        }
-        return queue.addPublisher(Priority.BACKGROUND, blocks);
+        return offer(Priority.BACKGROUND, blocks, false, "the feed");
     }
 
     public Mono<Void> uploadToCard(Publisher<String> transfer) {
-        var queue = commandQueue;
-        if (queue == null || terminal == null) {
-            return Mono.error(new IllegalStateException(
-                    "printer " + printer.getId() + " is not connected, so nothing can be written to its card"));
-        }
-        return queue.addExclusivePublisher(Priority.REALTIME, transfer);
+        return offer(Priority.REALTIME, transfer, true, "the card transfer");
     }
 
     /**
@@ -692,12 +731,12 @@ public class PrinterReactor {
      * @param data the entire file, held in memory - see {@code SdUploader}'s ceiling
      */
     public Flux<Long> binaryTransfer(String cardName, byte[] data, Mono<Void> cancel) {
-        var host = terminal;
-        if (host == null) {
-            return Flux.error(new IllegalStateException(
+        var s = session;
+        if (s == null) {
+            return Flux.error(new SessionEnded(
                     "printer " + printer.getId() + " is not connected, so nothing can be written to its card"));
         }
-        return host.binaryTransfer(cardName, data, cancel);
+        return s.terminal().binaryTransfer(cardName, data, cancel);
     }
 
     /**
@@ -714,13 +753,9 @@ public class PrinterReactor {
         onEvent(event);
     }
 
-    public void interject(List<String> blocks) {
-        var queue = commandQueue;
-        if (queue == null || terminal == null) {
-            log.warn("{} is not connected, so {} was not sent", printer.getId(), blocks);
-            return;
-        }
-        queue.addPublisher(Priority.REGULAR, Flux.fromIterable(blocks));
+    /** Queued at once, at {@code REGULAR}; the {@code Mono} is only the completion, or {@link SessionEnded}. */
+    public Mono<Void> interject(List<String> blocks) {
+        return offer(Priority.REGULAR, Flux.fromIterable(blocks), false, blocks.toString());
     }
 
     /**
@@ -758,20 +793,20 @@ public class PrinterReactor {
      * <p>There is <strong>no link check</strong>, unlike {@link #interject} and {@link #sendRaw}: a
      * stop at a socket that has just died costs nothing, and one withheld because the host doubted
      * the link is the failure this exists to prevent. A machine with no session has nothing to stop,
-     * which is not an error - the queued copy goes to a queue nothing is draining and is discarded
-     * with it on the next connect. {@code HostTerminal.emergencyStop()}'s {@code boolean} is not
+     * which is not an error, and queues nothing. Both copies go to the one session read once, so the
+     * unframed write and the queued one cannot land in different sessions. {@code HostTerminal.emergencyStop()}'s {@code boolean} is not
      * propagated for the same reason {@code PrinterControlService.emergencyStop} answers
      * {@code Accepted} once it has found the machine.
      */
     public void emergencyStop() {
         log.warn("emergency stop for {}", printer.getId());
-        var host = terminal;
-        if (host != null) {
-            host.emergencyStop();                                          // reaches the wire with the window shut
-        } else {
+        var s = session;
+        if (s == null) {
             log.warn("{} has no session, so there is no wire to stop it on", printer.getId());
+            return;
         }
-        commandQueue.addPublisher(Priority.EMERGENCY, Mono.just("M112")); // aborts and fails a flowing exclusive transfer
+        s.terminal().emergencyStop();                                          // reaches the wire with the window shut
+        s.queue().addPublisher(Priority.EMERGENCY, Mono.just("M112")); // aborts and fails a flowing exclusive transfer
     }
 
     /**
@@ -928,7 +963,10 @@ public class PrinterReactor {
      * <p>That completion is subscribed with a log-only arm rather than dropped on the floor: it is a
      * {@code Sinks.One} that errors when the queue terminates mid-source - the ordinary end of a
      * session - and an unsubscribed error becomes an {@code onErrorDropped}. The shape is
-     * {@code applyConnectCmd}'s goodbye flush, for the same reason.
+     * {@code applyConnectCmd}'s goodbye flush, for the same reason. The one refusal it can know at
+     * once is a session that had already ended (#234): a terminated queue answers with an empty
+     * {@code Mono}, so {@link #offer}'s {@link SessionEnded} arrives inside {@code subscribe} and this
+     * answers false rather than a 200 for a line that went nowhere.
      *
      * @param line the exact bytes to send, without an {@code N} field or checksum - the send window
      *             frames it and reports the framed block on {@link #traffic()}
@@ -936,15 +974,16 @@ public class PrinterReactor {
      *         the caller turns that into a refusal rather than this throwing into a REST call
      */
     public boolean sendRaw(String line) {
-        var queue = commandQueue;
-        if (queue == null || terminal == null) {
-            return false;
-        }
-        queue.addPublisher(Priority.REGULAR, Mono.just(line))
+        var refused = new AtomicBoolean();
+        offer(Priority.REGULAR, Mono.just(line), false, "the typed line")
                 .subscribe(ignored -> {
-                }, cause -> log.info("the line typed at {} ended in {}",
-                        printer.getId(), cause.toString()));
-        return true;
+                }, cause -> {
+                    if (cause instanceof SessionEnded) {
+                        refused.set(true);
+                    }
+                    log.info("the line typed at {} ended in {}", printer.getId(), cause.toString());
+                });
+        return !refused.get();
     }
 
     /**

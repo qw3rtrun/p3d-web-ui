@@ -59,6 +59,13 @@ class MockEventSource {
             listener(event)
         }
     }
+
+    // Test-only: play the `open` a connection (or a reconnection) fires.
+    open(): void {
+        for (const listener of this.listeners.get('open') ?? []) {
+            listener({} as MessageEvent)
+        }
+    }
 }
 
 beforeEach(() => {
@@ -136,6 +143,38 @@ describe('watchPrinter', () => {
         watchPrinter('printer-1', () => {
         })
         expect(MockEventSource.instances).toHaveLength(2)
+    })
+})
+
+describe('watchFarm', () => {
+    it('calls onReopen on every open after the first, never on the first', async () => {
+        const {watchFarm} = await import('./client')
+        const onReopen = vi.fn()
+
+        watchFarm(() => {
+        }, onReopen)
+        const source = MockEventSource.instances[0]
+
+        source.open()
+        expect(onReopen).not.toHaveBeenCalled()
+
+        source.open()
+        source.open()
+        expect(onReopen).toHaveBeenCalledTimes(2)
+    })
+
+    it('reopens quietly when no onReopen is given', async () => {
+        const {watchFarm} = await import('./client')
+        const received: EventMessage[] = []
+
+        watchFarm(m => received.push(m))
+        const source = MockEventSource.instances[0]
+        source.open()
+        source.open()
+
+        const message: EventMessage = {id: 'printer-1', type: 'ConnectionStateChanged', event: {}}
+        source.emit(message)
+        expect(received).toEqual([message])
     })
 })
 

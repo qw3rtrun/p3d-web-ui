@@ -434,7 +434,7 @@ export interface Subscription {
     close(): void
 }
 
-function subscribe(url: string, onMessage: Listener): Subscription {
+function subscribe(url: string, onMessage: Listener, onReopen?: () => void): Subscription {
     const source = new EventSource(url, {withCredentials: true})
 
     const listener = (e: MessageEvent) => {
@@ -445,6 +445,15 @@ function subscribe(url: string, onMessage: Listener): Subscription {
         }
     }
     source.addEventListener('message', listener)
+    // Every `open` after the first is EventSource's own reconnect, after the server ended the stream.
+    let opened = false
+    const reopened = () => {
+        if (opened) {
+            onReopen?.()
+        }
+        opened = true
+    }
+    source.addEventListener('open', reopened)
     source.addEventListener('error', () => {
         // EventSource reconnects by itself; a closed one means the server refused us, which after
         // a session expiry is what a logged-out browser gets.
@@ -456,6 +465,7 @@ function subscribe(url: string, onMessage: Listener): Subscription {
     return {
         close() {
             source.removeEventListener('message', listener)
+            source.removeEventListener('open', reopened)
             source.close()
         },
     }
@@ -465,8 +475,8 @@ function subscribe(url: string, onMessage: Listener): Subscription {
 // the mistake this prevents, since /api-printer/{id}/stream instantiates a reactor as a side
 // effect. Begins with a snapshot of every machine, so a page draws itself from the stream alone
 // rather than listing first and subscribing after, which leaves a gap where an event goes missing.
-export function watchFarm(onMessage: Listener): Subscription {
-    return subscribe('/api-farm/stream', onMessage)
+export function watchFarm(onMessage: Listener, onReopen?: () => void): Subscription {
+    return subscribe('/api-farm/stream', onMessage, onReopen)
 }
 
 // ---------------------------------------------------------------- the printer stream pool

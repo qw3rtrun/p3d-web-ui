@@ -877,9 +877,9 @@ The rules that follow, each paid for:
   farm stream belongs to the farm rather than to a machine and nothing ever ends it, so a subscriber
   leaves by cancelling.
 - **A drop for backpressure and a drop for a collision must not read alike in the log.** The farm
-  sink is `directBestEffort` and is *meant* to drop - one slow browser, one event, for that
-  subscriber only - so `the farm stream dropped X (FAIL_NON_SERIALIZED)` read exactly like the
-  design working, while it was in fact costing *every* dashboard the same event. Once the drain
+  sink is `directBestEffort` and was *meant* to drop - one slow browser, one event, for that
+  subscriber only (since #241 a slow subscriber is ended instead; see *every SSE endpoint beats*) -
+  so `the farm stream dropped X (FAIL_NON_SERIALIZED)` read exactly like the design working, while it was in fact costing *every* dashboard the same event. Once the drain
   loop is in, `FAIL_NON_SERIALIZED` is unreachable and `FAIL_ZERO_SUBSCRIBER` is the ordinary case
   on a farm nobody is watching; anything else says something real and the wording has to say so.
 - **A late subscriber gets a snapshot, never a replay.** `PrinterReactor.updates` is a multicast
@@ -986,7 +986,8 @@ Issues #54 and #80. Three properties, three mechanisms, and they are separate on
 - **The two hand-offs have opposite overflow policies, and that is the decision rather than an
   accident.** *A browser missing an event is a refresh; the roster missing one is a fact about the
   machine that is gone for good.* So the **farm SSE stream** (`EventMessage`, ~1-2/s/machine) is
-  `Handoff.droppable` at 256 - bounded, drops, and counts the drop so it is visible - and the
+  `Handoff.droppable` at 256 - bounded, drops, counts the drop, and since #241 *tells its consumer*
+  (a `FarmStreamGap` that ends every dashboard; see *every SSE endpoint beats*) - and the
   **roster facts** (`MFirmwareReportedEvent`, `MCapabilityReportedEvent`, `MConnectionChangedEvent`)
   are `Handoff.lossless`. 256 is `publishOn`'s prefetch, which is the bound this replaces; what
   changed is the consequence, because overflowing `publishOn` raised an `onError` that **terminated
@@ -1777,8 +1778,36 @@ The design, and the two places it deliberately differs from its neighbours:
   `Sinks.many().multicast().directBestEffort()`: `onBackpressureBuffer` **warms up**, buffering
   everything emitted while nothing is subscribed and handing the whole backlog to the first
   subscriber to arrive. On a farm that runs for days with no dashboard open that is every
-  temperature reading since boot. Lossy is also correct downstream - a browser that stops reading
-  must never stall the reactor feeding it.
+  temperature reading since boot. A browser that stops reading must never stall the reactor
+  feeding it - and since #241 it is *ended*, never silently shorted (next bullet).
+- **IMPORTANT - every SSE endpoint beats, and a snapshot-opened stream that falls behind is
+  completed, never silently shorted** (#241). These are contracts callers depend on:
+  - **`SseHeartbeat` wraps every SSE endpoint** - `/api-farm/stream`, `/api-printer/{id}/stream`,
+    `/api-printer/{id}/terminal/stream`, and any new one. It writes the comment `:heartbeat` every
+    `p3d.sse.heartbeat` (default 15 s); an event stays a bare `data:{json}` frame, byte-identical to
+    an unwrapped `Flux` (no `event:`, no `id:`); the beat ends when the events end, by completion or
+    error, and a downstream cancel cancels the events. A write is the only way WebFlux finds a
+    client gone, and a quiet stream (an offline printer) never wrote, so its subscription was held
+    for ever. On a printer stream it is applied *inside* `Outcomes.stream`'s found-or-404 decision,
+    so #230 holds: 404 before a byte, snapshot first.
+  - **A subscriber that falls its backlog behind is completed at once** (`CatchUp`: 1024 for the
+    farm, 256 for `PrinterReactor.updates()`), its unread backlog discarded and its feed disposed,
+    with one WARN. Both streams open with a snapshot, so **completion is the resync**: an
+    `EventSource` reconnects to a 200 that ended and is re-seeded. A `resync` *event* was rejected
+    because it would queue behind the backlog of a client that has stopped reading. No new
+    browser-visible type exists for this.
+  - **A drop in a machine's farm hand-off ends every dashboard.** `Handoff.droppable`'s `gap` runs
+    once per run of drops, on the drain thread, after what was parked before the drop;
+    `PrinterReactor` publishes `FarmStreamGap(machineId)` (package-private, deliberately not an
+    `EventMessage`, so no browser sees it) and `FarmEvents` completes every subscriber attached at
+    that moment. The reconnect's snapshot is read off the aggregates, so it is current however far
+    the bus lags. `FarmEvents` logs `a farm-wide subscriber detached (<signal>)`; `:app`'s
+    `SseHeartbeatIntegrationTest` greps for `(cancel)`.
+  - **An in-process subscriber of `PrinterReactor.updates()` is ended by the same rule**, and it is
+    not a browser that reconnects: `JobFeeder.watchTheLink`/`watchForAbandonedBlocks` end their
+    watch silently (`.next()` completes empty) if they fall 256+256 (CatchUp plus `publishOn`'s
+    prefetch) behind - possible only if the machine's own thread, which delivers to them, is held
+    for that many emissions. Named, not fixed; before #241 the same overflow cost them one event silently.
 
 ## Shutdown - the farm lets go before the web layer waits for it
 

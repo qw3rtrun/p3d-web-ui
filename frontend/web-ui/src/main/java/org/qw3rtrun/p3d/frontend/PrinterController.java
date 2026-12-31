@@ -44,6 +44,7 @@ import org.qw3rtrun.p3d.frontend.command.UploadToCard;
 import org.qw3rtrun.p3d.g.marlin.event.HeaterReading;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -159,6 +160,9 @@ import java.util.UUID;
  * {@code POST} here; its companion {@code /terminal/stream} is readable by a {@code VIEWER}, like
  * every other {@code GET} - so a viewer may watch the console and may not type into it, which
  * {@code FarmSecurityTest} asserts rather than assumes.
+ *
+ * <p>Both streams are wrapped by {@link SseHeartbeat} inside the found-or-404 decision, so an unknown
+ * machine is still 404 before a byte is written and a known one still opens with its snapshot.
  */
 @RestController
 @RequestMapping("/api-printer/{id}")
@@ -166,6 +170,7 @@ import java.util.UUID;
 public class PrinterController {
 
     private final PrinterControl printers;
+    private final SseHeartbeat heartbeat;
 
     // A known machine that has reported nothing is 200 with an empty body, as it always was.
     @GetMapping(produces = MediaType.APPLICATION_JSON_VALUE)
@@ -181,8 +186,8 @@ public class PrinterController {
     }
 
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Mono<ResponseEntity<Flux<EventMessage>>> getUpdates(@PathVariable UUID id) {
-        return Outcomes.stream(printers.updates(id));
+    public Mono<ResponseEntity<Flux<ServerSentEvent<EventMessage>>>> getUpdates(@PathVariable UUID id) {
+        return Outcomes.stream(Mono.from(printers.updates(id)).map(heartbeat::beat));
     }
 
     @PostMapping("/set-temp")
@@ -462,8 +467,8 @@ public class PrinterController {
     // no decoder claimed and the acknowledgements the monitor stream withholds as flow control.
     // Unlike /stream it replays a bounded scrollback, because a console's content is its scrollback.
     @GetMapping(value = "/terminal/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Mono<ResponseEntity<Flux<EventMessage>>> terminal(@PathVariable UUID id) {
-        return Outcomes.stream(printers.traffic(id));
+    public Mono<ResponseEntity<Flux<ServerSentEvent<EventMessage>>>> terminal(@PathVariable UUID id) {
+        return Outcomes.stream(Mono.from(printers.traffic(id)).map(heartbeat::beat));
     }
 
     private Mono<ResponseEntity<?>> send(UUID id, Mono<? extends PrinterCommand> command) {

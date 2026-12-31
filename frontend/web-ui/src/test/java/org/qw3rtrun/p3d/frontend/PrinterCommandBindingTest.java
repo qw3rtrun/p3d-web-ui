@@ -17,6 +17,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -25,6 +26,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -160,7 +163,7 @@ class PrinterCommandBindingTest {
                 return Mono.just(answer == null ? ControlOutcome.accepted(id) : answer);
             }
         };
-        return WebTestClient.bindToController(new PrinterController(control)).build();
+        return WebTestClient.bindToController(new PrinterController(control, new SseHeartbeat(Duration.ofSeconds(15)))).build();
     }
 
     private void post(String path, String json) {
@@ -256,6 +259,21 @@ class PrinterCommandBindingTest {
                 .exchange().expectStatus().isNotFound();
         client().get().uri("/api-printer/" + nobody + "/terminal/stream").accept(MediaType.TEXT_EVENT_STREAM)
                 .exchange().expectStatus().isNotFound();
+    }
+
+    // #241 wraps the stream in SseHeartbeat; the data frame on the wire must not change with it -
+    // data and nothing else, no event: or id: line - and a stream that ends still ends the response.
+    @Test
+    void aKnownMachinesStreamIsStillBareDataFrames() {
+        var body = client().get().uri("/api-printer/" + id + "/stream").accept(MediaType.TEXT_EVENT_STREAM)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).returnResult().getResponseBody();
+
+        assertNotNull(body);
+        assertTrue(body.startsWith("data:{"), body);
+        assertTrue(body.contains("\"a snapshot\""), body);
+        assertFalse(body.contains("event:") || body.contains("id:") || body.contains(":heartbeat"), body);
     }
 
     /** A known machine that has reported nothing: 200 and an empty body, as before #230. */

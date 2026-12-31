@@ -283,6 +283,35 @@ class FarmEventsTest {
         return new HeaterReading(BigDecimal.valueOf(current), BigDecimal.valueOf(current), 100);
     }
 
+    // ---------------------------------------------------------------- a gap - issue #241
+
+    // a machine's hand-off to the farm stream overflowed, so every dashboard attached then missed
+    // an event: each is ended, and its EventSource reconnects to a snapshot read off the aggregate.
+    // One that attaches afterwards is already current and stays open.
+    @Test
+    void aGapEndsEverySubscriberAttachedWhenItHappened() {
+        var alpha = theFarmHas("alpha");
+
+        var first = StepVerifier.create(Flux.from(farm.updates()))
+                .assertNext(FarmEventsTest::assertState)
+                .expectComplete()
+                .verifyLater();
+        var second = StepVerifier.create(Flux.from(farm.updates()))
+                .assertNext(FarmEventsTest::assertState)
+                .expectComplete()
+                .verifyLater();
+
+        farm.onGap(new FarmStreamGap(alpha));
+
+        first.verify(Duration.ofSeconds(5));
+        second.verify(Duration.ofSeconds(5));
+        StepVerifier.create(Flux.from(farm.updates()))
+                .assertNext(FarmEventsTest::assertState)
+                .expectNoEvent(Duration.ofMillis(100))
+                .thenCancel()
+                .verify(Duration.ofSeconds(5));
+    }
+
     // ---------------------------------------------------------------- close() - issue #87
 
     // lets GET /api-farm/stream stop being an in-flight request when the farm is told to stop - an

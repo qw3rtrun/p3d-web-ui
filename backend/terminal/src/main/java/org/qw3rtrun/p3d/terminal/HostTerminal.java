@@ -1244,6 +1244,7 @@ public class HostTerminal {
          */
         private final AtomicBoolean sourceComplete = new AtomicBoolean();
 
+        // Only ever handed to the fluent API's addArgument(Supplier): formatted per line logged, never per call (#235).
         private final Supplier<String> report = () -> format("(s=%s, r=%s u=%s w=%s n=%d/%d b=%s)",
                 subscriptionRequested, requestedFromGCode, awaitingFrame, sentWithoutAck,
                 window.getInFlight(), window.getCapacity(), backpressure);
@@ -1270,12 +1271,13 @@ public class HostTerminal {
                 acknowledged = advanced.getLineNumber();
             }
             if (rewinding.compareAndSet(true, false)) {
-                log.info("OUT: ok closing a resend - credit only, it acknowledges no block: {} {}",
-                        ok.encode(), report.get());
+                log.atDebug().setMessage("OUT: ok closing a resend - credit only, it acknowledges no block: {} {}")
+                        .addArgument(ok::encode).addArgument(report).log();
             } else {
                 sentWithoutAck.dec();
                 windowEvents.add(WindowEvent.acknowledged(acknowledged));
-                log.info("OUT: backpressure applied: {} {}", ok.encode(), report.get());
+                log.atTrace().setMessage("OUT: backpressure applied: {} {}")
+                        .addArgument(ok::encode).addArgument(report).log();
             }
             outSide.processRequest();
         }
@@ -1362,7 +1364,8 @@ public class HostTerminal {
                     if (canProcess > 0 && subscription != null) {
                         requestedFromGCode.inc(canProcess);
                         subscriptionRequested.dec(canProcess);
-                        log.info("Process request {} of {} but {}", canProcess, subscriptionRequested, report.get());
+                        log.atTrace().setMessage("Process request {} of {} but {}")
+                                .addArgument(canProcess).addArgument(subscriptionRequested).addArgument(report).log();
                         subscription.request(canProcess);
                     }
                 }
@@ -1419,14 +1422,17 @@ public class HostTerminal {
                         : window.acknowledge(event.number());
 
                 if (released == null) {
-                    log.debug("OUT: ok acknowledging no block this window holds {} {}",
-                            event.number() == null ? "(unnumbered)" : "N" + event.number(), report.get());
+                    Integer named = event.number();
+                    log.atDebug().setMessage("OUT: ok acknowledging no block this window holds {} {}")
+                            .addArgument(() -> named == null ? "(unnumbered)" : "N" + named)
+                            .addArgument(report).log();
                     continue;
                 }
                 int releasedCount = before - window.getInFlight();
                 if (releasedCount > 1) {
-                    log.info("OUT: ok N{} released {} blocks - {} acknowledgement(s) were lost {}",
-                            released, releasedCount, releasedCount - 1, report.get());
+                    log.atInfo().setMessage("OUT: ok N{} released {} blocks - {} acknowledgement(s) were lost {}")
+                            .addArgument(released).addArgument(releasedCount).addArgument(releasedCount - 1)
+                            .addArgument(report).log();
                 }
                 emit(new BlockAcknowledged(released, window.getInFlight()));
             }
@@ -1448,7 +1454,8 @@ public class HostTerminal {
             }
             sentWithoutAck.reset();
             sentWithoutAck.inc(replay.size());
-            log.warn("OUT: Resend: {} - replaying {} block(s) {}", from, replay.size(), report.get());
+            log.atWarn().setMessage("OUT: Resend: {} - replaying {} block(s) {}")
+                    .addArgument(from).addArgument(replay.size()).addArgument(report).log();
             replaying.addAll(replay);
         }
 
@@ -1476,9 +1483,9 @@ public class HostTerminal {
             int abandoned = window.getInFlight();
             opening = window.reset(0);
             sentWithoutAck.reset();
-            log.warn("OUT: Resend: {} - not held by the send window, so the session is out of sync;"
-                            + " resynchronising with {} and abandoning {} block(s) {}",
-                    from, opening, abandoned, report.get());
+            log.atWarn().setMessage("OUT: Resend: {} - not held by the send window, so the session is out of sync;"
+                            + " resynchronising with {} and abandoning {} block(s) {}")
+                    .addArgument(from).addArgument(opening).addArgument(abandoned).addArgument(report).log();
             if (abandoned > 0) {
                 emit(new BlocksAbandoned(from, abandoned));
             }
@@ -1535,7 +1542,8 @@ public class HostTerminal {
                 String framed = window.send(payload);
                 if (framed == null) {
                     pending.addFirst(payload);
-                    log.warn("OUT: the send window refused a command already pulled {}", report.get());
+                    log.atWarn().setMessage("OUT: the send window refused a command already pulled {}")
+                            .addArgument(report).log();
                     return;
                 }
                 awaitingFrame.dec();
@@ -1636,7 +1644,7 @@ public class HostTerminal {
         @Override
         public void request(long n) {
             subscriptionRequested.inc(n);
-            log.info("Subscription Request {} {}", n, report.get());
+            log.atTrace().setMessage("Subscription Request {} {}").addArgument(n).addArgument(report).log();
             processRequest();
         }
 
@@ -1655,7 +1663,7 @@ public class HostTerminal {
                 return;
             }
             subscriptionRequested.reset();
-            log.info("Subscription Cancel {}", report.get());
+            log.atDebug().setMessage("Subscription Cancel {}").addArgument(report).log();
             if (subscription != null) {
                 subscription.cancel();
             }
@@ -1663,7 +1671,7 @@ public class HostTerminal {
 
         @Override
         public void onSubscribe(Subscription s) {
-            log.info("OUT onSubscription {}", s);
+            log.debug("OUT onSubscription {}", s);
             this.subscription = s;
         }
 
@@ -1679,13 +1687,13 @@ public class HostTerminal {
             awaitingFrame.inc();
             requestedFromGCode.dec();
             pending.addLast(gCode);
-            log.info("GCode Next {} {}", gCode, report.get());
+            log.atTrace().setMessage("GCode Next {} {}").addArgument(gCode).addArgument(report).log();
             processRequest();
         }
 
         @Override
         public void onError(Throwable t) {
-            log.warn("GCode Error {}", report.get(), t);
+            log.atWarn().setMessage("GCode Error {}").addArgument(report).setCause(t).log();
             if (!terminated.compareAndSet(false, true)) {
                 return;
             }
@@ -1701,7 +1709,7 @@ public class HostTerminal {
          */
         @Override
         public void onComplete() {
-            log.info("GCode Complete {}", report.get());
+            log.atDebug().setMessage("GCode Complete {}").addArgument(report).log();
             sourceComplete.set(true);
             processRequest();
         }
@@ -1724,7 +1732,8 @@ public class HostTerminal {
             if (!terminated.compareAndSet(false, true)) {
                 return;
             }
-            log.info("OUT: the source is exhausted and everything it gave us is written {}", report.get());
+            log.atDebug().setMessage("OUT: the source is exhausted and everything it gave us is written {}")
+                    .addArgument(report).log();
             subscriber.onComplete();
         }
     }
@@ -1772,7 +1781,7 @@ public class HostTerminal {
          */
         @Override
         public void onNext(GRs<?> reply) {
-            log.info("IN: onNext({})", reply);
+            log.trace("IN: onNext({})", reply);
             superviseFrom(reply);
             MbpTransferDriver driver = binaryDriver;
             if (driver != null) {

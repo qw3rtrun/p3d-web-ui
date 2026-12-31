@@ -1037,6 +1037,27 @@ that wire bytes can be turned on without the rest. Put `-> ` and `<- ` lines the
 `TerminalManager` currently has three `System.out.println` calls in its `doOn*` hooks and a
 `printStackTrace` in the fourth: those are debris, and new ones are not acceptable.
 
+### Logging costs nothing per block at INFO
+
+Issue #235: a print used to log several INFO lines per block, each with a `String.format`'d window
+report built whatever the level - measured, 206 INFO lines for a 50-block print against 26 for a
+5-block one, and 175 eagerly formatted arguments across the two. The rules now:
+
+- **Per-block, per-`ok`, per-reply and per-request lines are TRACE or DEBUG**; once-per-stream
+  lifecycle lines are DEBUG. INFO is for what happens once a session or once a transfer, and for the
+  rare anomaly (`ok N.. released .. blocks - .. acknowledgement(s) were lost`).
+- **An argument that costs formatting is lazy, through the SLF4J 2 fluent API** -
+  `log.atTrace().setMessage(..).addArgument(report).log()`, `addArgument(ok::encode)`,
+  `setCause(t)` for a throwable. No `isXxxEnabled()` guards; one idiom in the file. A plain object
+  argument (`log.debug("-> {}", block)`) is already lazy and stays a parameterised call.
+- **WARN stays WARN** for a `Resend:` replay, a resynchronisation, a refused send and a source error
+  - their report is lazy too, it just happens to be wanted.
+- **`#traffic` is the wire log**, DEBUG, one line per wire line, and is not part of this rule.
+
+`HostTerminalLoggingTest` is the guard: a Logback `TurboFilter` (consulted before the level check,
+so it sees an eager call's built arguments even when the line is off) proves no call was handed a
+pre-formatted report or a pre-encoded `ok`, and the INFO+ count must not grow from 5 blocks to 50.
+
 ### Prefer an operator to a hand-written Subscriber
 
 Every hand-rolled `Subscriber` is another copy of the rules above. If a change can be expressed

@@ -910,7 +910,7 @@ public class PrinterReactor {
         return CatchUp.snapshotThenLive("the update stream of " + printer.getId(),
                         this::snapshot, updates.asFlux(), SUBSCRIBER_BACKLOG)
                 .publishOn(executor)
-                .doOnNext(rep -> log.info("<- {}", rep))
+                .doOnNext(rep -> log.trace("<- {}", rep))
                 .doOnSubscribe(subscription -> liveSubscribers.incrementAndGet())
                 .doFinally(signal -> subscriberGone());
     }

@@ -2150,9 +2150,10 @@ a **1.59 MiB** upload created the process's first `spring-multipart-*` directory
   `Optional<WebFilter>`, qualified by bean name, so its absence changes nothing about the chain - and
   it touches no other rule: CSRF is still enforced on a write, so this is an anonymous-read and
   anonymous-login convenience, not a way to skip the CSRF token too. Start the application with
-  `-Dspring.profiles.active=local` (or `SPRING_PROFILES_ACTIVE=local`); there is no
-  `application-local.properties` shipped, by choice - adding one is an `:app` assembly decision and
-  not this layer's to make.
+  `-Dspring.profiles.active=local` (or `SPRING_PROFILES_ACTIVE=local`). `:app` ships
+  `application-local.properties` (#235) carrying only `logging.level.org.qw3rtrun=TRACE`; the
+  default in `application.properties` is INFO, so a per-block or per-event log line in this layer
+  belongs at DEBUG/TRACE, with any argument that costs formatting made lazy.
 
 ### Testing it
 

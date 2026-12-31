@@ -81,6 +81,11 @@ public class GcodeFileServiceImpl implements GcodeFileService {
                         .subscribeOn(Schedulers.boundedElastic()));
     }
 
+    @Override
+    public long maxBytes() {
+        return blobs.maxBytes();
+    }
+
     /**
      * The row for these bytes: the one already held, or a new one with its short name chosen here
      * (issue #214). The short name is checked against the table before the insert, and the unique

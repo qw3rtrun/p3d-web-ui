@@ -1,6 +1,7 @@
 package org.qw3rtrun.p3d.files.service;
 
 import lombok.extern.slf4j.Slf4j;
+import org.qw3rtrun.p3d.api.files.FileTooLarge;
 import org.reactivestreams.Publisher;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -34,6 +35,13 @@ import java.util.Arrays;
  * while the digest and line count update in the same pass, and the result carries only the three
  * numbers. The temp file exists because the hash is not known until the last byte is seen, and the
  * final path is named after the hash.
+ *
+ * <p><strong>The ceiling is counted as the bytes arrive, never checked afterwards</strong> (#239):
+ * the chunk that would take the file past {@code p3d.files.max-bytes} fails the write with
+ * {@link FileTooLarge} before a byte of it reaches the disk, which cancels the body - a chunked
+ * upload with no length is cut off at that chunk rather than read to its end. The failure takes
+ * the same path as any other: the channel is closed, {@code usingWhen} deletes the temp file, and
+ * {@link #publish} is never reached, so no blob exists under any hash and the service writes no row.
  */
 @Slf4j
 public class GcodeBlobStore {
@@ -49,8 +57,28 @@ public class GcodeBlobStore {
 
     private final Path root;
 
+    /**
+     * 1 GiB. Generous on purpose: a large part sliced fine runs to a few hundred megabytes, so this is
+     * several times the biggest real file while still being a number one request cannot fill a disk
+     * past. It is a guard against a runaway or hostile client, not a judgement on any print.
+     */
+    public static final long DEFAULT_MAX_BYTES = 1L << 30;
+
+    /** {@code p3d.files.max-bytes}: the largest blob {@link #write} will take, inclusive. */
+    private final long maxBytes;
+
+    /** Unbounded - for tests that are not about the ceiling. */
     public GcodeBlobStore(Path root) {
+        this(root, Long.MAX_VALUE);
+    }
+
+    public GcodeBlobStore(Path root, long maxBytes) {
         this.root = root;
+        this.maxBytes = maxBytes;
+    }
+
+    public long maxBytes() {
+        return maxBytes;
     }
 
     /** What a stored blob turned out to be. The bytes are on disk; these are all that is kept. */
@@ -103,8 +131,14 @@ public class GcodeBlobStore {
             this.channel = FileChannel.open(temp, StandardOpenOption.WRITE);
         }
 
-        /** Counts, digests and writes the same bytes over three separate {@code duplicate} views - independent positions, shared memory, so no copy and no interference between the three passes. */
+        /**
+         * Counts, digests and writes the same bytes over three separate {@code duplicate} views - independent positions, shared memory, so no copy and no interference between the three passes.
+         * A chunk that would take the file past {@link #maxBytes} is refused before any of it is written, so the temp file never holds more than the limit.
+         */
         Long accept(ByteBuffer chunk) throws IOException {
+            if (chunk.remaining() > maxBytes - size) {
+                throw new FileTooLarge(maxBytes);
+            }
             var counting = chunk.duplicate();
             while (counting.hasRemaining()) {
                 byte b = counting.get();

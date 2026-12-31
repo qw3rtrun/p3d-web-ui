@@ -2,6 +2,7 @@ package org.qw3rtrun.p3d.frontend;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.qw3rtrun.p3d.api.files.FileTooLarge;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.qw3rtrun.p3d.api.jobs.Job;
@@ -23,6 +24,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ContentTooLargeException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -33,6 +35,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Supplier;
 
 /**
@@ -64,12 +67,19 @@ import java.util.function.Supplier;
  *       {@code Form field value exceeded the memory usage limit of 0 bytes}. The property bounds
  *       both kinds of part with one number and only the file kind can spill.</li>
  *   <li>Nothing deletes that temp file when the part's content is read - {@code Part#delete} is the
- *       only thing that does ({@code DefaultParts.FileContent#delete}). Hence {@code usingWhen}:
- *       every part is released on success, on refusal and on cancellation.</li>
+ *       only thing that does ({@code DefaultParts.FileContent#delete}). Hence {@code usingWhen}
+ *       over the parts <em>as they arrive</em>: every part is released on success, on refusal, on
+ *       cancellation, and when a later part fails the request - which a {@code collectList}
+ *       resource never saw, since the list is not acquired until the body has been read whole.</li>
  * </ul>
  *
+ * <p><strong>A part is never spilled past {@code p3d.files.max-bytes}</strong> (#239): {@link
+ * UploadLimits} caps the reader's per-part disk usage and part count at the store's own limit, the
+ * reader's disk refusal and the store's {@code FileTooLarge} both answer 413 with OctoPrint's
+ * {@code {"error": ...}}, and a refused upload leaves no spilled part, no blob and no job.
+ *
  * <p>Because the reader buffers rather than streams, a {@code Part} is emitted only once it is
- * whole, so {@code collectList} holds file <em>handles</em> and not file <em>bytes</em> - and
+ * whole, so the held list holds file <em>handles</em> and not file <em>bytes</em> - and
  * routing by {@link Part#name()} is then order-independent, which matters because the three slicers
  * do not agree on whether {@code print} precedes {@code file}. The cost is named rather than fixed:
  * a spilled part is re-read in <strong>1024-byte</strong> chunks ({@code FileContent#content}), so
@@ -199,7 +209,15 @@ public class OctoPrintController {
             consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
             produces = MediaType.APPLICATION_JSON_VALUE)
     public Mono<ResponseEntity<?>> upload(@RequestBody Flux<Part> parts) {
-        return Mono.usingWhen(parts.collectList(), this::accept, OctoPrintController::release);
+        // Every part is held as it arrives rather than once the list is complete, so a part that
+        // already spilled is still released when a later one fails the request (#239).
+        List<Part> received = new CopyOnWriteArrayList<>();
+        return Mono.usingWhen(Mono.just(received),
+                        held -> parts.doOnNext(held::add).then(Mono.defer(() -> accept(List.copyOf(held)))),
+                        OctoPrintController::release)
+                .onErrorMap(ContentTooLargeException.class, spilled -> new FileTooLarge(files.maxBytes()))
+                .onErrorResume(FileTooLarge.class,
+                        refused -> Mono.just(Outcomes.tooLarge(new Failed(refused.getMessage()))));
     }
 
     /**

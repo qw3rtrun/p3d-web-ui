@@ -54,6 +54,11 @@ import java.util.function.Function;
  * forms, a read and a stream that answered no element - and both
  * {@code of} methods put the {@code Refused} record itself in the body.
  *
+ * <p><strong>413 is the one status decided from an error signal</strong>, and only from
+ * {@code FileTooLarge}: a store can only stop reading a body half way through by failing, so that
+ * one refusal travels as an error and each upload controller converts it here, at its own edge -
+ * one named type caught where it is read, not a table keyed on exception classes.
+ *
  * <p>The two {@code of} methods are exhaustive {@code switch}es over their sealed types with no
  * {@code default}, so a third variant added later fails the build here rather than falling through
  * to whatever the last arm happened to be.
@@ -114,6 +119,13 @@ final class Outcomes {
         return found(answer, stream -> ResponseEntity.ok()
                 .contentType(MediaType.TEXT_EVENT_STREAM)
                 .body(Flux.from(stream)));
+    }
+
+    // 413, for the one refusal the file store makes while bytes stream (#239) - FileTooLarge, the only
+    // error on this surface a service signals on purpose. The status is decided here; the body is the
+    // caller's protocol's: the farm's {reason, limitBytes}, or OctoPrint's {error}.
+    static <B> ResponseEntity<B> tooLarge(B body) {
+        return ResponseEntity.status(HttpStatus.CONTENT_TOO_LARGE).body(body);
     }
 
     private static <T> ResponseEntity<T> notFound() {

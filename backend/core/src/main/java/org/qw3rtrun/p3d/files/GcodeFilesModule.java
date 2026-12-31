@@ -26,9 +26,15 @@ public class GcodeFilesModule {
      * that one defaults to {@code ./data} - a development machine should need no configuration at
      * all.
      */
+    /*
+     * p3d.files.max-bytes caps every stored file, whichever door it came through; the default is
+     * spelled once, in GcodeBlobStore.DEFAULT_MAX_BYTES, and concatenated in so the two cannot drift.
+     */
     @Bean
-    public GcodeBlobStore gcodeBlobStore(@Value("${p3d.files.root:./data/gcode}") Path root) {
-        return new GcodeBlobStore(root);
+    public GcodeBlobStore gcodeBlobStore(@Value("${p3d.files.root:./data/gcode}") Path root,
+                                         @Value("${p3d.files.max-bytes:"
+                                                 + GcodeBlobStore.DEFAULT_MAX_BYTES + "}") long maxBytes) {
+        return new GcodeBlobStore(root, maxBytes);
     }
 
     @Bean

@@ -1330,6 +1330,25 @@ show.
 - **Bulk bytes go on a filesystem, not in a column.** Content-addressed by SHA-256, two levels of
   fan-out, which also makes storing idempotent: the same bytes produce the same path, so the dedupe
   is the naming rather than a check.
+- **IMPORTANT - every stored file is capped by `p3d.files.max-bytes`, counted while it streams**
+  (#239; default `GcodeBlobStore.DEFAULT_MAX_BYTES`, 1 GiB - several times the largest real sliced
+  part, small enough that one request cannot fill a disk). The contract callers depend on:
+  `GcodeFileService.store` fails with **`api.files.FileTooLarge`** at the chunk that would cross the
+  limit, *before* any of it is written, which cancels the body; the limit is inclusive; and nothing
+  is left - `usingWhen` deletes the temp file, `publish` is never reached so no blob exists under
+  any hash, and the service's `flatMap` never writes a row. `GcodeFileService.maxBytes()` states the
+  number (default method, unbounded, for test doubles) so the web layer asks the store rather than
+  re-reading the property. **`FileTooLarge` is the one refusal on this surface that is an error
+  signal rather than a value**, because a `Publisher` can only stop reading a body half way through
+  by failing; each upload controller converts it to 413 at its own edge through `Outcomes.tooLarge`.
+  It is a named type in the service's contract, not the start of an exception-to-status table.
+  Two doors, each refused at the earliest point it can be: **`POST /api-files`** refuses a declared
+  `Content-Length` over the limit without subscribing the body, and a chunked body by the store's
+  count - 413 with `{reason, limitBytes}`, `reason` because `client.ts` shows it; **`POST
+  /octoprint/api/files/local`** has its multipart spill capped by `UploadLimits` (next section) and
+  answers 413 with OctoPrint's `{"error": ...}` whether the reader or the store refused.
+  `GcodeBlobStoreTest`, `GcodeFileSizeLimitTest` (real service and schema: no row, no blob),
+  `UploadSizeLimitTest` and `UploadLimitsWiringTest` are the specification.
 - **There is exactly one `byte[]` on a bulk path, it is stated rather than hidden, and it has a
   configured ceiling.** A *binary* SD-card transfer (#122) hands the whole file to `MbpTransfer` in
   `:gcode`, which does no I/O and so cannot be fed a block at a time; `SdUploader.wholeOf` collects
@@ -1669,7 +1688,9 @@ The design, and the two places it deliberately differs from its neighbours:
   nothing) or merely *about* it (200, because the outcome is the same either way).
 - **The module's status mapping is stated once, in `Outcomes`, and nowhere else.**
   `ABSENT`/absent -> **404**, `WRONG_STATE` -> **409** with a legible body,
-  `MALFORMED` -> **400**, accepted -> 200. 409 and not 400 for the first two because the request was
+  `MALFORMED` -> **400**, a stored file over `p3d.files.max-bytes` -> **413** (`Outcomes.tooLarge`,
+  the one status decided from an error signal - see *Large content never touches the heap*),
+  accepted -> 200. 409 and not 400 for the first two because the request was
   well formed and the caller was entitled to make it - the job, the file or the machine simply is not
   where they thought. A refused *command* carries the `Refused` record as its body, because it has a
   sentence worth putting in front of a person; an absent *query* carries nothing, because its status
@@ -2106,10 +2127,21 @@ be got wrong:
 - **Nothing deletes the temp file when the part's content is read** - `Part#delete` is the only
   thing that does (`DefaultParts.FileContent#delete`). Hence `Mono.usingWhen`, which releases every
   part on success, on refusal **and** on cancellation. Without it every slicer upload leaves a
-  second copy of the file on disk for ever.
+  second copy of the file on disk for ever. **The resource is the parts as they arrive, not a
+  `collectList`** (#239): a list resource is only acquired once the body is read whole, so a part
+  that had already spilled was leaked when a *later* part failed the request.
+- **The spill is capped by the store's limit, and `p3d.files.max-bytes` wins over Boot's
+  properties** (#239). `UploadLimits` is a `CodecCustomizer` setting `maxDiskUsagePerPart` to
+  `GcodeFileService.maxBytes()` and `maxParts` to 16, so a request spills at most 16 x the limit.
+  It is ordered `LOWEST_PRECEDENCE` because Boot's own multipart customizer is `@Order(0)` and
+  writes `-1` (unbounded) for both on every boot - so `spring.webflux.multipart.max-disk-usage-per-part`
+  and `max-parts` are overridden, not merged. The reader's refusal (`count <= max` passes, so the
+  limit is inclusive as in the store; it deletes its own temp file) arrives as Spring's
+  `ContentTooLargeException` on the parts flux, which the controller maps to `FileTooLarge` and
+  then to 413. Too many parts is Spring's own 400, not OctoPrint-shaped.
 
 Because the reader buffers rather than streams, a `Part` is emitted only once it is whole, so
-`collectList` holds file *handles* and not file *bytes* - and routing by `part.name()` is then
+the held list holds file *handles* and not file *bytes* - and routing by `part.name()` is then
 order-independent, which matters because the three slicers do not agree on whether `print` precedes
 `file`. The cost is named rather than fixed: a spilled part is re-read in **1024-byte** chunks
 (`FileContent#content`), so a 200 MiB upload crosses the pipeline in ~205,000 pieces where
@@ -2983,16 +3015,12 @@ the source, not suspected.
   between writing the bytes and committing the row leaves bytes nothing refers to. That order is
   deliberate - the other one leaves a row pointing at content that is not there, which is a file
   that lists fine and fails when a print starts - so the debt is the sweep, not the ordering.
-- **An upload has no size limit, and since #181 it costs temp space as well as blob space.** Nothing
-  stops a client filling the disk; the memory is bounded and the storage is not. A limit wants to be
-  a configured maximum checked while streaming, which is a few lines in `GcodeBlobStore.write` and a
-  decision about what the number should be. The slicer upload adds a second, *earlier* unbounded
-  write: `spring.webflux.multipart.max-disk-usage-per-part` and `max-parts` are both `-1` by
-  default, so a multipart part is spilled whole to `${java.io.tmpdir}` before `GcodeBlobStore` sees
-  a byte of it, and there can be any number of parts. Both are one property each, and the number
-  they should be is the same unmade decision - so when the blob limit is chosen, these get it too.
-  The one thing that *is* bounded is the lifetime: every part is deleted when the request ends
-  (measured - a 1.59 MiB upload leaves zero `.multipart` files).
+- ~~**An upload has no size limit, and since #181 it costs temp space as well as blob space.**~~
+  **Fixed** by #239 - see *every stored file is capped by `p3d.files.max-bytes`*. What is left: the
+  limit is per file, not per farm, so many uploads under it can still fill a disk (a quota is a
+  different feature); and a body cut off mid-stream is answered 413 while the client may still be
+  sending, so a client that does not read the response before it finishes writing can see a reset
+  instead - the same trade every server that refuses a large body makes.
 - **A binary SD-card transfer cannot carry a file larger than the heap, so it refuses one instead.**
   `MbpTransfer` in `:gcode` holds the whole file by construction - it does no I/O, which is what
   keeps `:gcode` portable - so `SdUploader` collects a `byte[]` and caps it at

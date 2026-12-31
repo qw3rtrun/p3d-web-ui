@@ -29,10 +29,26 @@ public interface GcodeFileService {
      * discarded, and returns the existing record under its original name - so two jobs on
      * identical bytes refer to one file rather than forcing recovery to guess which copy printed.
      *
-     * @param content the bytes, streamed. Consumed exactly once
+     * <p>A file longer than {@link #maxBytes} is refused while it streams: the publisher fails with
+     * {@link FileTooLarge} at the chunk that crosses the limit, the body is cancelled rather than
+     * read to its end, and nothing of it is kept - no blob, no temp file, no row. That is the one
+     * error this publisher answers on purpose.
+     *
+     * @param content the bytes, streamed. Consumed at most once, and only as far as the limit
      * @return the stored file, new or already held
      */
     Publisher<GcodeFile> store(String name, Publisher<ByteBuffer> content);
+
+    /**
+     * The largest file {@link #store} takes, in bytes - {@code p3d.files.max-bytes}. Asked by the web
+     * layer so that a declared {@code Content-Length} over it is refused before a byte is read, and so
+     * a multipart part is never spilled to disk past it; the store's own count is the enforcement.
+     *
+     * <p>Defaults to unbounded, so a test double that is not about the ceiling need not state one.
+     */
+    default long maxBytes() {
+        return Long.MAX_VALUE;
+    }
 
     /**
      * One file's record, or empty when the farm holds no such file.

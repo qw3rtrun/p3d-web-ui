@@ -2,6 +2,7 @@ package org.qw3rtrun.p3d.frontend;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.qw3rtrun.p3d.api.files.FileTooLarge;
 import org.qw3rtrun.p3d.api.files.GcodeFile;
 import org.qw3rtrun.p3d.api.files.GcodeFileService;
 import org.springframework.core.io.buffer.DataBuffer;
@@ -65,11 +66,20 @@ public class GcodeFileController {
     // and says so in X-File-Name-Encoding: uri. The marker, rather than decoding every name, is
     // what keeps an older caller's literal "%41.gcode" its own name: without it the header is taken
     // as it arrives, which is what every caller before #218 relied on.
+    //
+    // Over p3d.files.max-bytes is 413 (#239), decided twice: a declared Content-Length over it is
+    // refused before a byte is read (the body is never subscribed, so netty discards it), and a body
+    // with no length - chunked - is refused by the store's own count at the chunk that crosses the
+    // limit, which cancels the body and leaves no blob and no row.
     @PostMapping(consumes = MediaType.ALL_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    public Mono<ResponseEntity<GcodeFile>> upload(
+    public Mono<ResponseEntity<?>> upload(
             @RequestHeader(value = "X-File-Name", defaultValue = "upload.gcode") String name,
             @RequestHeader(value = "X-File-Name-Encoding", required = false) String encoding,
+            @RequestHeader(value = HttpHeaders.CONTENT_LENGTH, required = false) Long declared,
             @RequestBody Flux<DataBuffer> body) {
+        if (declared != null && declared > files.maxBytes()) {
+            return Mono.just(tooLarge(new FileTooLarge(files.maxBytes())));
+        }
         String decoded = UploadNames.decode(name, encoding);
         if (decoded == null) {
             // Not stored under a name nobody chose; the body is drained and released unread.
@@ -77,7 +87,16 @@ public class GcodeFileController {
                     Mono.just(ResponseEntity.badRequest().build()));
         }
         return Mono.from(files.store(decoded, body.map(DataBuffers::copyAndRelease)))
-                .map(ResponseEntity::ok);
+                .<ResponseEntity<?>>map(ResponseEntity::ok)
+                .onErrorResume(FileTooLarge.class, refused -> Mono.just(tooLarge(refused)));
+    }
+
+    private static ResponseEntity<TooLarge> tooLarge(FileTooLarge refused) {
+        return Outcomes.tooLarge(new TooLarge(refused.getMessage(), refused.limitBytes()));
+    }
+
+    /** The 413's body. {@code reason}, because that is the field {@code client.ts} shows. */
+    public record TooLarge(String reason, long limitBytes) {
     }
 
     @GetMapping(produces = MediaType.APPLICATION_JSON_VALUE)

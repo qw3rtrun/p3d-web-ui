@@ -2,6 +2,7 @@ package org.qw3rtrun.p3d.files;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.qw3rtrun.p3d.api.files.FileTooLarge;
 import org.qw3rtrun.p3d.files.service.GcodeBlobStore;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
@@ -11,6 +12,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
@@ -191,6 +194,57 @@ class GcodeBlobStoreTest {
         try (Stream<Path> files = Files.walk(root)) {
             assertEquals(0, files.filter(Files::isRegularFile).count(),
                     "a half-written upload must not be left in the store or in the temp directory");
+        }
+    }
+
+    // ---------------------------------------------------------------- the ceiling (#239)
+
+    /** Over the limit by one byte: refused, and nothing on disk - not the blob, not the temp file. */
+    @Test
+    void aFileOverTheLimitIsRefusedAndLeavesNothingBehind() throws Exception {
+        StepVerifier.create(new GcodeBlobStore(root, 10).write(Flux.just(chunk("G28\n"), chunk("G1 X10\n"))))
+                .expectErrorSatisfies(refused -> {
+                    assertTrue(refused instanceof FileTooLarge, "refused with " + refused);
+                    assertEquals(10, ((FileTooLarge) refused).limitBytes());
+                })
+                .verify();
+
+        try (Stream<Path> files = Files.walk(root)) {
+            assertEquals(0, files.filter(Files::isRegularFile).count(),
+                    "an over-limit upload must leave neither a blob nor a temporary file");
+        }
+    }
+
+    /** The limit is inclusive: a file of exactly {@code max-bytes} is a file this farm stores. */
+    @Test
+    void aFileExactlyAtTheLimitIsStored() {
+        StepVerifier.create(new GcodeBlobStore(root, 11).write(Flux.just(chunk("G28\n"), chunk("G1 X10\n"))))
+                .assertNext(stored -> assertEquals(11, stored.sizeBytes()))
+                .verifyComplete();
+    }
+
+    /**
+     * A body with no length - chunked, or a client that never stops - is refused at the chunk that
+     * crosses the limit, and the store stops asking for more. That is what "while streaming" means:
+     * the refusal costs at most {@code max-bytes} of disk and one chunk past it of reading.
+     */
+    @Test
+    void anEndlessBodyIsCutOffAtTheChunkThatCrossesTheLimit() throws Exception {
+        var delivered = new AtomicLong();
+        var cancelled = new AtomicBoolean();
+        Flux<ByteBuffer> endless = Flux.<ByteBuffer>generate(sink -> sink.next(chunk("G1 X1\n")))
+                .take(1000)  // a bound for the test, not for the store: unbounded, a regression would hang
+                .doOnNext(chunk -> delivered.incrementAndGet())
+                .doOnCancel(() -> cancelled.set(true));
+
+        StepVerifier.create(new GcodeBlobStore(root, 60).write(endless))
+                .expectError(FileTooLarge.class)
+                .verify(Duration.ofSeconds(10));
+
+        assertEquals(11, delivered.get(), "ten six-byte chunks fit in 60 bytes; the eleventh crosses it");
+        assertTrue(cancelled.get(), "the body must be cancelled, not read to its end");
+        try (Stream<Path> files = Files.walk(root)) {
+            assertEquals(0, files.filter(Files::isRegularFile).count());
         }
     }
 

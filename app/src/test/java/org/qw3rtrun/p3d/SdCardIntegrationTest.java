@@ -1224,6 +1224,12 @@ class SdCardIntegrationTest extends FarmIntegrationTest {
                 "the comma list must be read as a list, not sent whole: " + hotends.getFirst());
         assertFalse(hotends.getFirst().contains("215,215"),
                 "the per-extruder list reached the wire as one value: " + hotends.getFirst());
+        // #236: the preheat is decided by the aggregate now and carried in the transfer's own
+        // source, so these exact bytes - the aggregate's M104/M140 format - must be the last two
+        // commands the machine executed before its file sink opened.
+        assertEquals(List.of("M104 S215.00 T0", "M140 S60.00"),
+                executed.subList(executed.size() - 2, executed.size()),
+                "the preheat's bytes, immediately ahead of the M28: " + executed);
     }
 
     /**

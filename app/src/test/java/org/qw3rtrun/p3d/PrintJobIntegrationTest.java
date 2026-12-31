@@ -47,9 +47,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class PrintJobIntegrationTest extends FarmIntegrationTest {
 
-    /** What a cancelled or failed print leaves the machine in - {@code JobFeeder.coolDown}. */
+    /**
+     * What a cancelled or failed print leaves a one-tool machine in - {@code PrinterState.handle(CoolDown)}
+     * since #236. Every hotend the machine has is set to 0, at the two decimals every temperature
+     * this farm sends carries, and the retract is {@code G92 E0} then {@code G1 E-2}: 2 mm in either
+     * E mode and a change to neither, where the old {@code M83} retract left E relative for whatever
+     * ran next ({@code CoolDownProbe}, MarlinSim 2026-12-31).
+     */
     private static final List<String> COOL_DOWN =
-            List.of("M107", "M104 S0", "M140 S0", "M83", "G1 E-2 F2400");
+            List.of("M107", "M104 S0.00 T0", "M140 S0.00", "G92 E0", "G1 E-2 F2400");
+
+    /** The same on a two-tool machine: tool 1 is cooled too, which {@code M104 S0} alone never did. */
+    private static final List<String> COOL_DOWN_TWO_TOOLS =
+            List.of("M107", "M104 S0.00 T0", "M104 S0.00 T1", "M140 S0.00", "G92 E0", "G1 E-2 F2400");
 
     private final List<UUID> queued = new ArrayList<>();
 
@@ -385,7 +395,7 @@ class PrintJobIntegrationTest extends FarmIntegrationTest {
 
     /**
      * The cool-down is queued at {@code REGULAR} rather than appended, so it does not wait behind
-     * the rest of a six-hour print - the five blocks go in front, and what is left of the file
+     * the rest of a six-hour print - the cool-down goes in front, and what is left of the file
      * never goes. It does not home, park or disable the steppers either (homing drags the nozzle
      * across the part, dropping steppers drops Z with no brake), both recorded as debt in
      * {@code JobFeeder.coolDown} rather than guessed at; a change doing either should come through
@@ -393,9 +403,24 @@ class PrintJobIntegrationTest extends FarmIntegrationTest {
      */
     @Test
     void cancellingAPrintStopsItAndCoolsTheMachineDown() {
-        var printer = machine(MockPrinter.marlin());
-        var id = register("cancelled", printer);
-        var file = GcodeFixture.unsliced("cancelled").named("cancelled.gcode").withBodyLines(12);
+        cancelAndExpectTheCoolDown(MockPrinter.marlin(), COOL_DOWN);
+    }
+
+    /**
+     * #236: the cool-down is the aggregate's, so it knows how many hotends there are -
+     * {@code EXTRUDER_COUNT:2} from the machine's own {@code M115}. Before, {@code M104 S0} cooled
+     * tool 0 and left tool 1 at print temperature on a cancelled job.
+     */
+    @Test
+    void cancellingAPrintOnATwoToolMachineCoolsBothHotends() {
+        cancelAndExpectTheCoolDown(MockPrinter.dualExtruder(), COOL_DOWN_TWO_TOOLS);
+    }
+
+    private void cancelAndExpectTheCoolDown(MockPrinter.Profile profile, List<String> coolDown) {
+        var printer = machine(profile);
+        var id = register("cancelled-" + profile.label(), printer);
+        var file = GcodeFixture.unsliced("cancelled-" + profile.label())
+                .named("cancelled-" + profile.label() + ".gcode").withBodyLines(12);
         var blocks = file.blocks();
         printer.holdRepliesFrom(blocks.get(5));
 
@@ -413,7 +438,7 @@ class PrintJobIntegrationTest extends FarmIntegrationTest {
         quiet();
 
         var received = withoutSdStatusPoll(printer);
-        assertEquals(COOL_DOWN, received.subList(onTheWire, received.size()),
+        assertEquals(coolDown, received.subList(onTheWire, received.size()),
                 "the cool-down must go in front of what is left of the file, and nothing else"
                         + " after it: " + received);
         assertFalse(received.contains(blocks.getLast()),

@@ -10,7 +10,6 @@ import org.qw3rtrun.p3d.api.jobs.JobState;
 import org.qw3rtrun.p3d.api.msg.SdUploadProgressed;
 import org.qw3rtrun.p3d.api.msg.SdUploadState;
 import org.qw3rtrun.p3d.g.code.core.GEncoder;
-import org.qw3rtrun.p3d.g.marlin.MarlinG;
 import org.qw3rtrun.p3d.g.marlin.command.StartSDWrite;
 import org.qw3rtrun.p3d.g.protocol.GRq;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -75,10 +74,13 @@ import java.util.function.Function;
  *       knows.</li>
  *   <li><strong>A preheat has to beat the {@code M28} onto the wire, and only being <em>inside</em>
  *       the transfer's own source gets it there.</strong> Issue #186 overlaps the transfer with
- *       heating the nozzle, so {@link #preheatLinesFor} builds the two lines and
- *       {@link #transferOf}/{@link #binaryTransferOf} emit them first. <strong>Applying the
- *       commands to the aggregate instead orders nothing on the wire</strong>, which is what the
- *       first implementation did and what PR #189's CI disproved:
+ *       heating the nozzle. The aggregate decides the blocks - {@code PrinterState.handle(CardPreheat,
+ *       GSender)}, reached through {@link PrinterReactor#preheatOf}, writes them into a sender this
+ *       class collects rather than into the session's queue (#236) - and
+ *       {@link #transferOf}/{@link #binaryTransferOf} emit them first. <strong>Crossing the
+ *       aggregate orders a command against other commands, not against an exclusive source</strong>:
+ *       sending them as ordinary commands in front of the transfer is what the first implementation
+ *       did and what PR #189's CI disproved:
  *       {@code PrinterReactor.enqueue} makes <em>every</em> command its own {@code REGULAR} source
  *       in the {@code PublisherQueue}, an upload is one {@code REALTIME} <em>exclusive</em> source,
  *       {@code REALTIME} outranks {@code REGULAR}, and {@code PublisherQueue.headThatMayRun} holds
@@ -93,13 +95,10 @@ import java.util.function.Function;
  *       <strong>685</strong> - {@code N7 M28 ctl2.gco}, {@code N8 G90}, {@code N9 M140 S40}, exactly
  *       the ten bytes of an {@code M140 S40} line, stored in the G-code. Nothing reported it: the
  *       firmware answered {@code ok N9 P15 B2} for the line it had filed, the transfer completed, and
- *       only the byte count said the bed had never heated. The cost of putting the lines here is
- *       that they do not cross {@link PrinterState} - deliberate, because this route is already the
- *       exception {@code PrinterState.onCommand} names when it refuses {@code M28}/{@code M29}, and
- *       because {@code handle(SetHotendTemperature)}/{@code handle(SetBedTemperature)} record no
- *       state: they validate the extruder index, which tool 0 always passes, and send. What they
- *       <em>did</em> contribute is the wire format, which {@link PrinterState#wireTemp} still
- *       supplies.</li>
+ *       only the byte count said the bed had never heated. The decision is the same one
+ *       {@code handle(SetHotendTemperature)}/{@code handle(SetBedTemperature)} make - tool index,
+ *       wire scale - with a second destination, so the bytes stay {@code M104 S240.00 T0},
+ *       {@code M140 S75.00}.</li>
  * </ol>
  *
  * <p><strong>A preheat is {@code M104}/{@code M140} and never {@code M109}/{@code M190}</strong>,
@@ -413,11 +412,12 @@ public class SdUploader {
      * {@code boundedElastic}, having been reached from inside the {@code flatMap} the file lookup was
      * scheduled on.
      *
-     * <p><strong>The preheat is turned into lines here and handed to the transfer</strong>, after
-     * {@code running.putIfAbsent} has succeeded and after the binary ceiling below - every refusal
-     * is behind it, so a machine is never heated for a transfer that is then declined. See the class
-     * javadoc for why the lines go <em>inside</em> the transfer's own source rather than being
-     * applied to the aggregate in front of it.
+     * <p><strong>The aggregate is asked for the preheat's lines here and they are handed to the
+     * transfer</strong>, after {@code running.putIfAbsent} has succeeded and after the binary
+     * ceiling below - every refusal is behind it, so a machine is never heated for a transfer that is
+     * then declined, and a preheat that cannot be decided gives the slot back. The answer arrives on
+     * the machine's aggregate thread, so the rest of this hops back to {@code boundedElastic}. See
+     * the class javadoc for why the lines go <em>inside</em> the transfer's own source.
      *
      * @param cardName the file's short name, already known to be one a block can carry
      * @param preheat  the first-layer targets to set while the transfer runs, or null for none
@@ -449,10 +449,23 @@ public class SdUploader {
                 preheat == null ? "" : ", preheating to " + preheat.hotend() + "C/"
                         + preheat.bed() + "C meanwhile");
 
-        var preheatLines = preheatLinesFor(preheat);
+        // the aggregate decides the preheat's blocks, then off its thread before anything else here.
+        // map only assembles the transfer, so the onErrorResume catches the preheat and nothing else.
+        return reactor.preheatOf(preheat)
+                .publishOn(Schedulers.boundedElastic())
+                .map(preheatLines -> transferWith(reactor, machineId, fileId, file, transfer, preheatLines))
+                .onErrorResume(undecided -> {
+                    running.remove(machineId, transfer);
+                    return Mono.just(Mono.just(ControlOutcome.wrongState(machineId, "printer "
+                            + machineId + " could not decide the preheat: " + undecided)));
+                })
+                .flatMap(started -> started);
+    }
 
-        return binary
-                ? (trim ? trimmedWholeOf(fileId) : wholeOf(fileId, file))
+    private Mono<ControlOutcome> transferWith(PrinterReactor reactor, UUID machineId, UUID fileId,
+                                              GcodeFile file, Transfer transfer, List<String> preheatLines) {
+        return transfer.binary
+                ? (transfer.trimmed ? trimmedWholeOf(fileId) : wholeOf(fileId, file))
                         .flatMap(bytes -> Mono.fromCallable(
                                 () -> startedBinary(reactor, machineId, transfer, bytes, preheatLines)))
                         // the slot is claimed before the read, so a read that fails has to give it
@@ -693,25 +706,6 @@ public class SdUploader {
                 Mono.just(openingLineFor(cardName)),
                 content.takeUntilOther(stop),
                 Mono.just("M29"));
-    }
-
-    /**
-     * The preheat as the lines it means, or nothing at all - {@code M104} for tool 0 and
-     * {@code M140}, built by the DSL and rendered by the same encoder {@link #openingLineFor} uses,
-     * at the two decimals {@link PrinterState#wireTemp} puts on every temperature this farm sends.
-     * Pure and package-private for the same reason {@link #transferOf} takes its pieces: the order
-     * is the feature, so it has to be assertable without a printer on the end of it.
-     *
-     * <p><strong>Never {@code M109}/{@code M190}</strong> - see the class javadoc's measured
-     * latencies.
-     */
-    static List<String> preheatLinesFor(Preheat preheat) {
-        if (preheat == null) {
-            return List.of();
-        }
-        return List.of(
-                lineFor(MarlinG.INSTANCE.m104(PrinterState.wireTemp(preheat.hotend()), 0)),
-                lineFor(MarlinG.INSTANCE.m140(PrinterState.wireTemp(preheat.bed()))));
     }
 
     /** One command as the bytes it becomes - the one construction every built line in here goes through. */
